@@ -30,7 +30,7 @@ import { request as httpsRequest } from 'node:https';
 import { Agent as HttpAgent } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { join, dirname, isAbsolute, basename, resolve } from 'node:path';
-import { homedir, userInfo, tmpdir } from 'node:os';
+import { homedir, userInfo, tmpdir, networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -544,7 +544,14 @@ const httpsAgent = new HttpsAgent({
 const agentFor = (endpoint) => (String(endpoint).startsWith('https:') ? httpsAgent : httpAgent);
 
 const PORT = numEnv('WORKBUDDY_PORT', 8790, { min: 1, max: 65535 });
-const HOST = process.env.WORKBUDDY_HOST || '127.0.0.1';
+/**
+ * 局域网（手机）模式。**默认关**。
+ *
+ * 桥持有登录凭据，一条请求就能消耗账号额度；绑到 0.0.0.0 等于把同网段的
+ * 任何设备都变成潜在调用方。所以必须由用户显式打开。
+ */
+const LAN_MODE = ['1', 'true', 'yes', 'on'].includes(String(process.env.WORKBUDDY_LAN || '').trim().toLowerCase());
+const HOST = process.env.WORKBUDDY_HOST || (LAN_MODE ? '0.0.0.0' : '127.0.0.1');
 /**
  * 本地回环令牌。**永远非空** —— 这是认证闸门的前提。
  *
@@ -13726,13 +13733,58 @@ async function readJsonBody(req, res, protocol = 'openai') {
  * 判据：本机 CLI / SDK（curl、dsh 插件、控制台）**不发 Origin**，一律放行；
  * 带 Origin 的只放行**回环来源**（本机网页版客户端照常可用），其余一律拒绝。
  */
+/**
+ * 本机所有非回环 IPv4 地址。局域网模式下用于：
+ *   · Origin 白名单（只认自己的网卡地址，不认任意 IP）；
+ *   · 启动横幅打印手机可访问的 URL。
+ *
+ * 结果**缓存**：网卡变动是分钟级的事，而这函数会被每个请求的 Origin 校验调用。
+ */
+let lanAddressesCache = { at: 0, list: [] };
+function lanAddresses() {
+  if (Date.now() - lanAddressesCache.at < 60_000) return lanAddressesCache.list;
+  const out = [];
+  try {
+    for (const [name, addrs] of Object.entries(networkInterfaces())) {
+      if (!addrs) continue;
+      for (const a of addrs) {
+        if (a.family !== 'IPv4' || a.internal) continue;
+        if (a.address.startsWith('169.254.')) continue; // 链路本地，连不通
+        out.push({ address: a.address, name });
+      }
+    }
+  } catch { /* 拿不到就当没有 */ }
+  /*
+   * 排掉虚拟网卡：VMware / VirtualBox / Hyper-V 那些地址手机连不上，
+   * 而启动横幅只展示第一项作为推荐值。按关键词降权，其余保持系统顺序。
+   */
+  const VIRTUAL_RE = /vmware|virtualbox|hyper-v|vethernet|loopback|tap[-\s]?windows|tailscale|zerotier|docker|wsl/i;
+  out.sort((a, b) => {
+    const av = VIRTUAL_RE.test(a.name) ? 1 : 0;
+    const bv = VIRTUAL_RE.test(b.name) ? 1 : 0;
+    return av - bv;
+  });
+  lanAddressesCache = { at: Date.now(), list: out };
+  return out;
+}
+
 function originAllowed(req) {
   const origin = req.headers.origin;
   if (!origin) return true; // 非浏览器调用（CLI / SDK / 内部代理）
   let host;
   try { host = new URL(origin).hostname; } catch { return false; } // 含 `Origin: null`
   const bare = String(host).replace(/^\[|\]$/g, '');
-  return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
+  if (bare === '127.0.0.1' || bare === 'localhost' || bare === '::1') return true;
+  /*
+   * 局域网模式：额外放行**本机自己的网卡地址**。
+   *
+   * 不是"放行任意 Origin" —— 只认这台机器实际持有的 IP。这样手机用
+   * `http://10.7.8.191:8790` 打开页面时，浏览器发的 Origin 能被认出来；
+   * 而 evil.example 把域名解析到同一 IP 时，Origin 仍然是 evil.example，
+   * 照样被拒（DNS rebinding 挡在门外）。
+   */
+  if (LAN_MODE && lanAddresses().some((a) => a.address === bare)) return true;
+  return false;
 }
 
 /**
@@ -16682,6 +16734,26 @@ server.listen(PORT, HOST, async () => {
    * 10 秒等不到这一行）。这两行是纯本地信息，先说出来不需要任何代价。
    */
   console.log(`workbuddy-bridge listening on http://${HOST}:${PORT}/v1`);
+  /*
+   * 局域网模式：把手机该填的地址直接打出来。
+   *
+   * 用户不必自己去 ipconfig 里找网卡 IP —— 那一步最容易填错（VPN / 虚拟网卡
+   * 一堆地址，选错了手机连不上）。
+   */
+  if (LAN_MODE) {
+    const addrs = lanAddresses();
+    if (!addrs.length) {
+      console.log('LAN mode: no non-loopback IPv4 address found (network down?)');
+    } else {
+      for (const a of addrs) {
+        console.log('手机/平板  → http://' + a.address + ':' + PORT + '/v1' + '   [' + a.name + ']');
+      }
+      console.log('客户端填:');
+        console.log('  base URL : http://' + addrs[0].address + ':' + PORT + '/v1');
+        console.log('  api key  : ' + LOCAL_TOKEN);
+      console.log('提示：手机需与本机在同一 Wi-Fi；令牌就是上面这串。');
+    }
+  }
   console.log(`auth file  : ${AUTH_PATH}`);
   /*
    * 读回上次落盘的限流 / 触顶状态（见 loadRateState 的注释）。
