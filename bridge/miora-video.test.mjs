@@ -687,7 +687,8 @@ test('产物地址：downloadUrl / 裸字符串 / 嵌套 file 都认，不能误
     assert.deepEqual(result.output.urls, [expected]);
   }
 
-  // 非 https / 重复项要被过滤，且不产生重复 url
+  // 重复项要去重；被包成对象、没有地址的条目要丢掉；**http 产物要留下**
+  // （hunyuan 系产物就放在 http 的 COS 签名地址上，过滤掉会误报 NO_OUTPUT）
   resetTempKeyCache();
   const fetchImpl = async (url) => {
     if (String(url).endsWith('/v2/api-keys')) {
@@ -702,7 +703,8 @@ test('产物地址：downloadUrl / 裸字符串 / 嵌套 file 都认，不能误
           resultFiles: [
             { url: 'https://cdn.example/a.mp4' },
             { url: 'https://cdn.example/a.mp4' },
-            { url: 'http://cdn.example/insecure.mp4' },
+            { url: 'http://cdn.example/cos.mp4' },
+            { url: 'ftp://cdn.example/other.mp4' },
             { mimeType: 'video/mp4' },
           ],
         },
@@ -710,7 +712,7 @@ test('产物地址：downloadUrl / 裸字符串 / 嵌套 file 都认，不能误
     });
   };
   const filtered = await queryVideo(AUTH, 'task-out', { fetchImpl, baseUrl: BASE });
-  assert.deepEqual(filtered.output.urls, ['https://cdn.example/a.mp4']);
+  assert.deepEqual(filtered.output.urls, ['https://cdn.example/a.mp4', 'http://cdn.example/cos.mp4']);
 });
 
 test('图片输入：公网域名不再被私有地址规则误杀，内网字面量仍拒绝', async () => {

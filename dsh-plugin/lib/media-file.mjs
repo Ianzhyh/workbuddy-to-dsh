@@ -53,6 +53,36 @@ const URL_EXT = new Set(['.mp4', '.mov', '.webm', '.mkv', '.png', '.jpg', '.jpeg
 const DEFAULT_KIND_EXT = { video: '.mp4', image: '.png' };
 
 /**
+ * 按文件头前几个字节判断真实容器类型（magic bytes）。
+ *
+ * **为什么必须看内容而不是只信 URL/mime**：hy-image 的产物 URL 结尾是 `.png`，
+ * 但实测下回来的是 JPEG（FF D8 FF）—— 于是 `present` 拿到的图片预览、以及用户
+ * 在资源管理器里的双击行为都和扩展名对不上。反过来 COS 也可能把 `.jpg` 的内容
+ * 放在 `.png` 路径下。这里只在**能确定**时纠正，认不出来就保留原判据。
+ *
+ * @param {Buffer|Uint8Array|string} head 文件开头的若干字节
+ * @returns {string|null} 归一后的扩展名（含点），或 null（无法判定）
+ */
+export function sniffExtension(head) {
+  const buf = Buffer.isBuffer(head) ? head : Buffer.from(head || '');
+  if (buf.length < 12) return null;
+  const hex = buf.subarray(0, 12).toString('hex');
+  if (hex.startsWith('89504e470d0a1a0a')) return '.png';
+  if (hex.startsWith('ffd8ff')) return '.jpg';
+  if (hex.startsWith('47494638')) return '.gif';
+  if (hex.startsWith('52494646') && hex.slice(16, 24) === '57454250') return '.webp';
+  // MP4/MOV：`....ftyp` 在偏移 4 处，brand 决定具体后缀
+  if (hex.slice(8, 16) === '66747970') {
+    const brand = buf.subarray(8, 12).toString('latin1');
+    if (brand === 'qt  ') return '.mov';
+    return '.mp4';
+  }
+  if (hex.startsWith('1a45dfa3')) return null; // EBML：webm/mkv 需读 DocType 才能区分，12 字节不够
+  if (hex.startsWith('424d')) return '.bmp';
+  return null;
+}
+
+/**
  * taskId → 文件名里能用的片段。
  *
  * 上游 id 形如 `1312831544-WandVideo-3a0edea9…`，但也见过带 `:` 的。
@@ -147,7 +177,14 @@ async function uniqueTarget(file, statImpl, { from = 2, limit = 100 } = {}) {
 }
 
 /**
- * 下载地址只接受公网 https。产物 URL 由上游给出，正常情况下是 COS 签名地址；
+ * 下载地址只接受 http(s)，且必须是公网主机。
+ *
+ * **为什么放行 http**：hunyuan 系模型的产物落在 COS 上，签名地址本身就是
+ * `http://…/xxx.png`（实测 hy-image-3.5-wb）。早先这里硬要求 https，于是
+ * 桥说「completed 且有产物」、下载器却拒收，用户拿到的是「生成成功但下载失败」。
+ * 调用方（saveMediaFile）会**先尝试同名 https**，只有 https 不可用才回落 http：
+ * 该 COS 主机实测两者都能通，优先走加密链路。
+ *
  * 这里再挡一道明显的本机/内网字面量，避免一个被篡改的响应把工具变成内网探测器。
  * （域名解析到内网（DNS rebinding）无法在这里完全防住，详见安全文档。）
  */
@@ -155,7 +192,9 @@ function assertDownloadUrl(raw) {
   const text = String(raw || '').trim();
   let url;
   try { url = new URL(text); } catch { throw new Error(`invalid artifact URL: ${text.slice(0, 80)}`); }
-  if (url.protocol !== 'https:') throw new Error(`refusing to download a non-https artifact URL: ${text.slice(0, 80)}`);
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error(`refusing to download a non-http(s) artifact URL: ${text.slice(0, 80)}`);
+  }
   if (url.username || url.password) throw new Error('refusing to download an artifact URL with credentials');
   // 根点（`localhost.`）不是另一个主机，归一后再判，避免绕过。
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
@@ -187,6 +226,20 @@ function assertDownloadUrl(raw) {
   return url;
 }
 
+/** 读文件开头 12 字节做魔数判定（只读这么点，200 MB 的视频也不会被整段读进内存）。 */
+async function sniffFileExtension(path) {
+  const { open } = await import('node:fs/promises');
+  const handle = await open(path, 'r');
+  try {
+    const head = Buffer.alloc(12);
+    const { bytesRead } = await handle.read(head, 0, 12, 0);
+    if (bytesRead < 12) return null;
+    return sniffExtension(head);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 /**
  * 把产物 URL 下载到本地。
  *
@@ -206,7 +259,16 @@ export async function saveMediaFile(request, options = {}) {
   const {
     url, saveTo, id, kind = 'video', mimeType, index: requestIndex,
   } = request || {};
-  const target = assertDownloadUrl(String(url || '').trim()).toString();
+  const requested = assertDownloadUrl(String(url || '').trim()).toString();
+  /*
+   * 上游给 http 时**先试 https**：同一台 COS 主机两种协议都可用（实测），
+   * 走加密链路更好；https 不可用（证书/端口不通）再回落到原始 http。
+   * 反过来（http → https）不做静默降级，避免把「本该加密」的下载变成明文。
+   */
+  const attemptUrls = requested.startsWith('http://')
+    ? [`https://${requested.slice('http://'.length)}`, requested]
+    : [requested];
+  const target = attemptUrls[0];
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
   const timeoutMs = options.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
   const fetchImpl = options.fetchImpl || fetch;
@@ -256,10 +318,35 @@ export async function saveMediaFile(request, options = {}) {
 
   try {
     let response;
-    try {
-      response = await fetchImpl(target, { method: 'GET', signal: controller.signal });
-    } catch (error) {
-      throw new Error(`download failed: ${error?.message || error}`, { cause: error });
+    let target = attemptUrls[0];
+    let lastError = null;
+    for (let attempt = 0; attempt < attemptUrls.length; attempt += 1) {
+      target = attemptUrls[attempt];
+      if (controller.signal.aborted) break;
+      try {
+        const candidate = await fetchImpl(target, { method: 'GET', signal: controller.signal });
+        if (!candidate.ok && attemptUrls.length > 1 && attempt < attemptUrls.length - 1) {
+          /*
+           * 首个（https）尝试拿到 4xx/5xx：把响应体收掉再换下一个协议，
+           * 否则打开着的连接会挂到 GC。
+           */
+          try { await candidate.body?.cancel?.(); } catch { /* 已关闭/不可取消 */ }
+          lastError = new Error(`download failed: HTTP ${candidate.status}`);
+          continue;
+        }
+        response = candidate;
+        break;
+      } catch (error) {
+        // 取消/超时不该被“换协议”掩盖；只有网络层失败才值得再试另一个协议。
+        if (controller.signal.aborted) throw new Error(`download failed: ${error?.message || error}`, { cause: error });
+        lastError = error;
+        if (attempt >= attemptUrls.length - 1) {
+          throw new Error(`download failed: ${error?.message || error}`, { cause: error });
+        }
+      }
+    }
+    if (!response) {
+      throw new Error(`download failed: ${lastError?.message || 'no usable protocol'}`);
     }
     if (!response.ok) {
       throw new Error(`download failed: HTTP ${response.status}`);
@@ -309,7 +396,19 @@ export async function saveMediaFile(request, options = {}) {
         await pipeline(source, out);
       }
       if (written === 0) throw new Error('artifact is empty');
+      /*
+       * 扩展名按**真实内容**校正：上游 mime 说是 png、URL 也以 .png 结尾，
+       * 实际字节却可能是 JPEG（实测 hy-image 就这样）。扩展名错了虽然图片还能
+       * 打开，但 present 的预览、双击行为、以及用户拿去二次处理都会被误导。
+       *
+       * 只在「判得出来 + 与当前扩展名不同」时改名；目录模式仍走去重，绝不覆盖。
+       */
       const { rename } = await import('node:fs/promises');
+      const actualExt = await sniffFileExtension(partial).catch(() => null);
+      if (actualExt && extname(file).toLowerCase() !== actualExt) {
+        const corrected = `${file.slice(0, file.length - extname(file).length)}${actualExt}`;
+        file = isDir ? await uniqueTarget(corrected, statImpl) : corrected;
+      }
       await rename(partial, file);
       return { path: file, bytes: written };
     } catch (error) {

@@ -102,8 +102,8 @@ GET /v1/images/{id}/content    # completed 且有产物 → 302 签名 URL
   "mode": "generate",
   "size": "1024x1024",
   "quality": "hd",
-  "result_files": [{ "signedUrl": "https://…", "mimeType": "image/png", "fileKey": "file/…" }],
-  "output": { "url": "https://…", "urls": ["https://…"] },
+  "result_files": [{ "signedUrl": "http://…", "mimeType": "image/png", "fileKey": "file/…" }],
+  "output": { "url": "http://…", "urls": ["http://…"] },
   "error": null
 }
 ```
@@ -116,8 +116,14 @@ GET /v1/images/{id}/content    # completed 且有产物 → 302 签名 URL
   `failed` 不是上游的生成结论，别照着它重试。
 - 任务与**提交时的账号**绑定。切换账号后再查同一个 id 会得到 `404 IMAGE_NOT_FOUND`，
   切回原账号（同一 endpoint + userId；无 userId 的 API key 模式按 token 指纹）才能命中缓存/上游任务。
-- `/content`：未完成 → `409 IMAGE_NOT_READY`；已完成但上游没给 https 产物 →
+- `/content`：未完成 → `409 IMAGE_NOT_READY`；已完成但上游没给产物地址 →
   `502 IMAGE_NO_OUTPUT`（重查也许能拿到，**不要重提**）。
+
+> **产物地址可能是 `http`**：hunyuan 系模型把结果放在 COS 上，签名地址就是
+> `http://hunyuan-image-result-tob-….cos.ap-guangzhou.myqcloud.com/…png`。
+> `output` 与 `/content` 对 `http` / `https` 一视同仁（输入 URL 仍只收 https，
+> 见下一节）。插件落盘时会**先试同名 https、失败再回落 http**，并按文件头
+> magic bytes 校正扩展名（该 COS 返回的内容实际是 JPEG，路径却以 `.png` 结尾）。
 
 ## 3. 参数与校验
 
@@ -149,7 +155,7 @@ GET /v1/images/{id}/content    # completed 且有产物 → 302 签名 URL
 | `IMAGE_KEY_RATE_LIMITED` | 429 | **申请临时 key** 被限流 | 任务尚未提交、不会计费；稍后直接重试 |
 | `IMAGE_PAYLOAD_TOO_LARGE` | 413 | 请求体超限 | 改用 fileKey/URL，或调大 `WORKBUDDY_MAX_BODY_BYTES` |
 | `IMAGE_UPSTREAM_REJECTED` | 400 | 上游业务拒绝（内容安全、尺寸不支持等） | 按上游 message / `upstream_code` 改参数 |
-| `IMAGE_NO_OUTPUT` | 502 | 完成但没有 https 产物 | 稍后重查，不要重提 |
+| `IMAGE_NO_OUTPUT` | 502 | 完成但没有产物地址 | 稍后重查，不要重提 |
 | `IMAGE_UNAVAILABLE` | 502 | 连不上网关 / Miora | 检查网络与桥；先查任务再决定 |
 | `IMAGE_UPSTREAM` | 502 | 非 JSON / 缺字段 / 其它 5xx | 只重试查询，不重试提交 |
 | `IMAGE_ERROR` | 5xx | 未分类错误 | 看桥日志 |

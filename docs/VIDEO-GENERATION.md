@@ -200,7 +200,8 @@ Authorization: Bearer <本地桥令牌>
 `created_at` 是提交时间（秒）；没有本地记录时为 `null`（桥不伪造时间）。
 
 `result_files` 保留上游原始字段（通常是 `signedUrl` / `mimeType` / `fileKey`）。
-`output.url` 是第一个 https 产物地址；签名 URL 有时效，拿到后请尽快下载。
+`output.url` 是第一个产物地址（`http` 或 `https` —— hunyuan 系的 COS 签名地址是 `http`，
+下面 `collectOutputUrls` 两种协议都收，只过滤非 http(s)）。签名 URL 有时效，拿到后请尽快下载。
 视频产物也可能带 `fileKey`，但它不是图片，**不能直接当首帧/参考图**；链式复用请使用
 图片工具返回的 fileKey（例如先出图、再拿它的 `resultFiles[].fileKey` 做图生视频）。
 
@@ -212,9 +213,9 @@ GET /v1/videos/{upstreamTaskId}/content
 
 | 任务状态 | 返回 |
 |---|---|
-| `completed` 且有 https 产物 | `302` 跳转到上游签名 URL |
+| `completed` 且有产物（http/https） | `302` 跳转到上游签名 URL |
 | `queued` / `in_progress` | `409 VIDEO_NOT_READY` |
-| `completed` 但没有 https 产物 | `502 VIDEO_NO_OUTPUT`（重查也许能拿到，**不要重提**） |
+| `completed` 但没有产物地址 | `502 VIDEO_NO_OUTPUT`（重查也许能拿到，**不要重提**） |
 | `failed` / `cancelled` | `409 VIDEO_NOT_READY`（先查状态拿 `error.message`） |
 
 `/content` 也接受 `?wait=N`（先等再跳转）。

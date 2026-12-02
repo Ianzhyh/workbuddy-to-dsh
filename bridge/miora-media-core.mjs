@@ -151,11 +151,19 @@ export function isFailedMediaStatus(status) {
 }
 
 /**
- * 上游产物文件列表 → https 地址。
+ * 上游产物文件列表 → 可下载地址。
  *
  * 上游给的不只是 `signedUrl`：实测里还见过 `url` / `downloadUrl` / 裸字符串，
  * 以及被包在 `{file:{...}}` 里的形态。只认 `signedUrl || url` 会让「任务已完成、
  * 也有产物」被报成 `*_NO_OUTPUT`（用户看到的是「上游没给产物」，其实给了）。
+ *
+ * **http 也是产物**：hunyuan 系模型把结果放在 COS 上，签名地址是 `http://…`
+ * （实测 hy-image-3.5-wb）。早先这里只放行 `https://`，于是 completed + 有产物
+ * 的任务被归一成 `output: null`，工具层只好说「上游没给可下载产物」—— 用户看到的是
+ * 「生成成功但拿不到图」，agent 则会绕去手动查桥/curl 下载，白白多出一长串步骤。
+ *
+ * 输入 URL 仍只认 https（见 publicHttpsUrl）：那条路径上 URL 由调用方给，
+ * 放宽会扩大 SSRF 面；这里只是**回传**上游自己产出的地址，风险面完全不同。
  */
 export function collectOutputUrls(files) {
   if (!Array.isArray(files)) return [];
@@ -173,7 +181,7 @@ export function collectOutputUrls(files) {
   const urls = [];
   for (const item of files) {
     const url = pick(item).trim();
-    if (/^https:\/\//i.test(url) && !urls.includes(url)) urls.push(url);
+    if (/^https?:\/\//i.test(url) && !urls.includes(url)) urls.push(url);
   }
   return urls;
 }
@@ -350,15 +358,27 @@ function isPrivateIpv6(host) {
   return false;
 }
 
-export function publicHttpsUrl(raw, field, invalidCode) {
+/**
+ * 公网 URL 校验的共用实现（`publicHttpsUrl` / `publicArtifactUrl` 都走这里）。
+ *
+ * @param {string} raw
+ * @param {string} field 错误文案里的字段名
+ * @param {string} invalidCode 400 时用的错误码（带 VIDEO_/IMAGE_ 前缀）
+ * @param {{ protocols: string[], requireHttps?: boolean }} rules
+ */
+function assertPublicUrl(raw, field, invalidCode, protocols) {
   let url;
   try {
     url = new URL(raw);
   } catch {
     throw new MioraMediaError(invalidCode, `${field} is not a valid URL.`, { status: 400 });
   }
-  if (url.protocol !== 'https:') {
-    throw new MioraMediaError(invalidCode, `${field} must be a public https URL.`, { status: 400 });
+  if (!protocols.includes(url.protocol)) {
+    throw new MioraMediaError(
+      invalidCode,
+      `${field} must be a public ${protocols.map((p) => p.replace(':', '')).join('/')} URL.`,
+      { status: 400 },
+    );
   }
   if (url.username || url.password) {
     throw new MioraMediaError(invalidCode, `${field} must not contain credentials.`, { status: 400 });
@@ -384,11 +404,26 @@ export function publicHttpsUrl(raw, field, invalidCode) {
   if (rejected) {
     throw new MioraMediaError(
       invalidCode,
-      `${field} must be a public https URL (private/reserved hosts are rejected).`,
+      `${field} must be a public URL (private/reserved hosts are rejected).`,
       { status: 400 },
     );
   }
   return url.toString();
+}
+
+export function publicHttpsUrl(raw, field, invalidCode) {
+  return assertPublicUrl(raw, field, invalidCode, ['https:']);
+}
+
+/**
+ * 上游**产物**地址的校验：允许 http，因为 hunyuan 系的 COS 签名地址就是 http。
+ *
+ * 与 `publicHttpsUrl` 的区别在**输入来源**：那个用于调用方提交的图片输入
+ * （放宽会扩大 SSRF 面），这个只用于回传上游自己产出的产物地址。
+ * 两者共用的内网/本机拦截一字不减。
+ */
+export function publicArtifactUrl(raw, field, invalidCode) {
+  return assertPublicUrl(raw, field, invalidCode, ['http:', 'https:']);
 }
 
 function safeFileKey(raw, field, invalidCode) {

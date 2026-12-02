@@ -25,15 +25,20 @@ test('视频与图片共用同一个 describeArtifacts（视频不会漏）', ()
 });
 
 test('不传 save_to 也会落盘（默认目录）', () => {
-  assert.match(source, /const downloadDir = explicit \|\| join\(process\.cwd\(\), ARTIFACT_DIR\)/,
-    '没传 save_to 时必须回落到默认目录，否则没有本地文件可供 present');
   assert.match(source, /const ARTIFACT_DIR = 'workbuddy-artifacts'/, '默认目录常量应存在');
+  assert.match(source, /function resolveArtifactDir\(\)/, '默认目录必须由一个可覆盖的决策点产出');
+  assert.match(source, /process\.env\.WORKBUDDY_ARTIFACT_DIR/, '允许用环境变量把产物挪出工作区（测试也能注入临时目录）');
+  assert.match(source, /const downloadDir = explicit \|\| artifactTarget\.dir/,
+    '没传 save_to 时必须回落到默认目录，否则没有本地文件可供 present');
 });
 
 test('回执里明确指示调用 present', () => {
   assert.match(source, /请立即调用 present/, '文案必须明确让模型去调 present');
   assert.match(source, /present\(\{ files: /, '文案必须给出可照抄的 present 调用');
-  assert.match(source, /path: ARTIFACT_DIR \+ '\/' \+ basename\(item\.path\)/,
+  // present 按 Session 工作目录解析 → 默认目录下必须给相对路径
+  assert.match(source, /const presentBase = artifactTarget\.relativeToWorkspace \? ARTIFACT_DIR : artifactTarget\.dir/,
+    'present 的路径基准要跟落盘目录一致');
+  assert.match(source, /path: join\(presentBase, basename\(item\.path\)\)/,
     'present 的 path 应用相对路径，才能被 Session 工作目录解析');
 });
 

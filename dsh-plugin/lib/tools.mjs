@@ -8,7 +8,7 @@
  */
 import { humanDuration } from './models.mjs';
 import { formatBytes, saveMediaFile } from './media-file.mjs';
-import { join, basename } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 
 /** 把一次调用包装成 TextBlock 数组。 */
 const asText = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
@@ -115,6 +115,23 @@ function imageInputList(value, field) {
  */
 const ARTIFACT_DIR = 'workbuddy-artifacts';
 
+/**
+ * 产物落盘目录的**唯一决策点**。
+ *
+ * 默认 `<cwd>/workbuddy-artifacts/`；`WORKBUDDY_ARTIFACT_DIR` 给一个绝对路径可覆盖。
+ * 加这个开关的直接原因：合约测试跑 status 工具时没传 save_to，于是真把假产物
+ * （8 字节的 `00 01 02 …`）写进了用户工作区的 `workbuddy-artifacts/` —— 测试污染
+ * 真实目录，用户看到一堆打不开的「视频」。测试现在注入临时目录，用户也多了个
+ * 「产物别放代码仓库里」的出口。
+ *
+ * @returns {{ dir: string, relativeToWorkspace: boolean }}
+ */
+function resolveArtifactDir() {
+  const override = String(process.env.WORKBUDDY_ARTIFACT_DIR || '').trim();
+  if (override && isAbsolute(override)) return { dir: override, relativeToWorkspace: false };
+  return { dir: join(process.cwd(), ARTIFACT_DIR), relativeToWorkspace: true };
+}
+
 /** 反引号：拼代码块用，避免在模板字符串里转义。 */
 const Q = String.fromCharCode(96);
 
@@ -139,8 +156,10 @@ async function describeArtifacts({ urls, kind, id, saveTo, mimeType, signal }) {
    * 不落盘 = 用户永远看不到成品，只能自己复制链接去下载。
    */
   const explicit = typeof saveTo === "string" && saveTo.trim();
-  /* 下载目标：绝对路径（基于 cwd）—— 写文件需要真实路径 */
-  const downloadDir = explicit || join(process.cwd(), ARTIFACT_DIR);
+  /* 下载目标：绝对路径 —— 写文件需要真实路径；默认目录见 resolveArtifactDir() */
+  const artifactTarget = resolveArtifactDir();
+  const downloadDir = explicit || artifactTarget.dir;
+  const presentBase = artifactTarget.relativeToWorkspace ? ARTIFACT_DIR : artifactTarget.dir;
   const saved = [];
   const failed = [];
   const saveBudgetMs = 120_000;
@@ -170,16 +189,22 @@ async function describeArtifacts({ urls, kind, id, saveTo, mimeType, signal }) {
     /*
      * 直接告诉模型去调 present —— 这是 dsh 把文件变成"对话里可见交付物"的唯一
      * 官方通道。不写这句，模型只会把路径当普通文本念一遍（issue #35）。
+     *
+     * **不要再读回产物确认内容/格式**：文件已经在本地了，`read_image` 之类的
+     * 复核只会多一轮、多烧一次上下文，而且对交付没有任何改变。这一步曾经把
+     * 「出图」拖成「出图 + 读图 + 改名 + 再读图」，用户看到的就是「思考流程很长」。
      */
     lines.push("");
-    lines.push("**请立即调用 present 工具把它们展示给用户**（一次调用即可）：");
+    lines.push("**请立即调用 present 工具把它们展示给用户**（一次调用即可，不要先读回文件内容）：");
     lines.push(Q + Q + Q);
     /*
-     * present 用**相对路径**：它按 Session 工作目录解析，而 downloadDir 基于
-     * process.cwd() —— 两者可能不同。相对路径 + 同名目录，两种解析都指得对。
+     * present 用**相对路径**（默认目录时）：它按 Session 工作目录解析，而
+     * downloadDir 基于 process.cwd() —— 两者可能不同。相对路径 + 同名目录，
+     * 两种解析都指得对。用户/测试给了绝对产物目录时没有可用的相对形态，
+     * 直接给绝对路径。
      */
     lines.push('present({ files: ' + JSON.stringify(saved.map((item) => ({
-      path: ARTIFACT_DIR + '/' + basename(item.path),
+      path: join(presentBase, basename(item.path)),
       description: noun + '（WorkBuddy 生成）',
     }))) + ' })');
     lines.push(Q + Q + Q);
@@ -208,7 +233,7 @@ function mediaFailureText(error, { action = 'submit', label = '视频' } = {}) {
   const statusTool = noun === '图片' ? 'workbuddy_image_status' : 'workbuddy_video_status';
   const actionText = action === 'submit' ? '提交' : '查询';
   if (code.endsWith('_NO_OUTPUT')) {
-    return `任务已标记完成，但上游没有返回可下载的 https 产物。稍后再调用 ${statusTool} 查一次；`
+    return `任务已标记完成，但上游这次没有返回可下载的产物地址。稍后再调用 ${statusTool} 查一次；`
       + '不要重新提交（会再扣一次积分）。';
   }
   if (code.endsWith('_KEY_RATE_LIMITED')) {
@@ -753,10 +778,10 @@ export function createTools(deps) {
             signal: exec?.signal,
           }));
         } else if (video.sync) {
-          lines.push('上游同步标记完成，但没有返回可下载的 https 产物；这个任务按 id 查不到更多信息。'
+          lines.push('上游同步标记完成，但没有返回可下载的产物地址；这个任务按 id 查不到更多信息。'
             + '不要再按 id 重查；需要产物请向用户确认后重新生成（会再次计费）。');
         } else {
-          lines.push('上游标记完成，但这次响应没有可下载的 https 产物。稍后可用 workbuddy_video_status 再查一次（查询不计费）。');
+          lines.push('上游标记完成，但这次响应没有可下载的产物地址。稍后可用 workbuddy_video_status 再查一次（查询不计费）。');
         }
         lines.push('同一需求不要重复生成（会再次计费）。');
         return lines.join('\n');
@@ -849,10 +874,10 @@ export function createTools(deps) {
             signal: exec?.signal,
           }));
         } else if (video.sync) {
-          lines.push('上游同步标记完成，但没有返回 https 产物。同步任务按 id 查不到更多信息；'
+          lines.push('上游同步标记完成，但没有返回产物地址。同步任务按 id 查不到更多信息；'
             + '不要再重查，需要产物请向用户确认后重新生成（会再次计费）。');
         } else {
-          lines.push('上游标记完成，但没有返回 https 产物 URL。稍后再查一次，或到 WorkBuddy 客户端查看该任务。');
+          lines.push('上游标记完成，但没有返回产物 URL。稍后再查一次，或到 WorkBuddy 客户端查看该任务。');
         }
       } else if (video.sync_result_unavailable
         || /INVALID_TASK_ID_FOR_SYNC_MODE/i.test(video.error?.message || '')) {
@@ -964,10 +989,10 @@ export function createTools(deps) {
             signal: exec?.signal,
           }));
         } else if (image.sync) {
-          lines.push('上游同步标记完成，但没有返回可下载的 https 产物；这个任务按 id 查不到更多信息。'
+          lines.push('上游同步标记完成，但没有返回可下载的产物地址；这个任务按 id 查不到更多信息。'
             + '不要再按 id 重查；需要产物请向用户确认后重新生成（会再次计费）。');
         } else {
-          lines.push('上游标记完成，但这次响应没有可下载的 https 产物。稍后可用 workbuddy_image_status 再查一次（查询不计费）。');
+          lines.push('上游标记完成，但这次响应没有可下载的产物地址。稍后可用 workbuddy_image_status 再查一次（查询不计费）。');
         }
         const keys = fileKeyLine(image.result_files, 'image');
         if (keys) lines.push(keys);
@@ -1061,10 +1086,10 @@ export function createTools(deps) {
             signal: exec?.signal,
           }));
         } else if (image.sync) {
-          lines.push('上游同步标记完成，但没有返回 https 产物。同步任务按 id 查不到更多信息；'
+          lines.push('上游同步标记完成，但没有返回产物地址。同步任务按 id 查不到更多信息；'
             + '不要再重查，需要产物请向用户确认后重新生成（会再次计费）。');
         } else {
-          lines.push('上游标记完成，但没有返回 https 产物 URL。稍后再查一次，或到 WorkBuddy 客户端查看该任务。');
+          lines.push('上游标记完成，但没有返回产物 URL。稍后再查一次，或到 WorkBuddy 客户端查看该任务。');
         }
         const keys = fileKeyLine(image.result_files, 'image');
         if (keys) lines.push(keys);

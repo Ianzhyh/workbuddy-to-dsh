@@ -19,6 +19,7 @@ import {
   resolveTargetPath,
   safeIdFragment,
   saveMediaFile,
+  sniffExtension,
 } from '../../dsh-plugin/lib/media-file.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'wb-media-file-'));
@@ -112,13 +113,16 @@ test('落盘：成功时内容完整、目录自动创建、不留 .part', async
   }
 });
 
-test('落盘：非 https / 上游错误 / 空产物 都不留垃圾文件', async () => {
+test('落盘：非 http(s) / 上游错误 / 空产物 都不留垃圾文件', async () => {
   const dir = tmp();
   try {
-    await assert.rejects(
-      () => saveMediaFile({ url: 'ftp://x/y.mp4', saveTo: dir }, { fetchImpl: stubFetch('x') }),
-      /non-https/,
-    );
+    for (const bad of ['ftp://x/y.mp4', 'file:///etc/passwd', 'data:video/mp4;base64,AAAA']) {
+      await assert.rejects(
+        () => saveMediaFile({ url: bad, saveTo: dir }, { fetchImpl: stubFetch('x') }),
+        /non-http/,
+        bad,
+      );
+    }
     await assert.rejects(
       () => saveMediaFile({ url: 'https://x/y.mp4', saveTo: dir }, { fetchImpl: stubFetch('no', { status: 403 }) }),
       /HTTP 403/,
@@ -276,13 +280,18 @@ test('下载地址：本机/内网字面量在发请求前就被拒绝', async (
       'https://192.168.1.10/a.mp4',
       'https://10.0.0.2/a.mp4',
       'https://224.0.0.1/a.mp4',
+      // http 也要走同一套内网拦截：放行的是「公网 http 产物」，不是本机 http
+      'http://127.0.0.1/a.mp4',
+      'http://localhost/a.mp4',
+      'http://192.168.1.10/a.mp4',
+      'ftp://cdn.example/a.mp4',
       'https://[::1]/a.mp4',
       'https://[ff02::1]/a.mp4',
       'https://[::ffff:127.0.0.1]/a.mp4',
     ]) {
       await assert.rejects(
         () => saveMediaFile({ url, saveTo: dir }, { fetchImpl: neverFetch }),
-        /private\/local host|non-https/,
+        /private\/local host|non-http/,
       );
     }
     assert.equal(fetched, 0, '拒绝发生在 fetch 之前');
@@ -311,10 +320,137 @@ test('下载地址：跟随重定向后的最终 URL 也要复核', async () => 
     await assert.rejects(
       () => saveMediaFile(
         { url: 'https://cdn.example/redirect2.mp4', saveTo: dir },
-        { fetchImpl: fakeResponse('http://cdn.example/insecure.mp4') },
+        { fetchImpl: fakeResponse('http://127.0.0.1/insecure.mp4') },
       ),
-      /non-https/,
+      /private\/local host/,
     );
+    await assert.rejects(
+      () => saveMediaFile(
+        { url: 'https://cdn.example/redirect3.mp4', saveTo: dir },
+        { fetchImpl: fakeResponse('ftp://cdn.example/f.mp4') },
+      ),
+      /non-http/,
+    );
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sniffExtension：PNG/JPEG/GIF/WebP/MP4/MOV 由字节判断，认不出返回 null', () => {
+  const head = (...bytes) => Buffer.from(bytes);
+  assert.equal(sniffExtension(head(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d)), '.png');
+  assert.equal(sniffExtension(head(0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1)), '.jpg');
+  assert.equal(sniffExtension(head(0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0, 0, 0, 0, 0, 0)), '.gif');
+  assert.equal(
+    sniffExtension(head(0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x45, 0x42, 0x50)),
+    '.webp',
+  );
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom', 'latin1'), Buffer.alloc(4)]);
+  assert.equal(sniffExtension(mp4), '.mp4');
+  const mov = Buffer.concat([Buffer.from([0, 0, 0, 0x14]), Buffer.from('ftypqt  ', 'latin1'), Buffer.alloc(4)]);
+  assert.equal(sniffExtension(mov), '.mov');
+  // 太短 / 未知（例如 EBML 的 webm、纯文本）
+  assert.equal(sniffExtension(Buffer.alloc(4)), null);
+  assert.equal(sniffExtension(head(0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0)), null);
+  assert.equal(sniffExtension(Buffer.from('hello world!', 'latin1')), null);
+});
+
+test('落盘：http 产物先试 https，https 不通时回落到 http 并成功落盘', async () => {
+  const dir = tmp();
+  const payload = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]), // 真 JPEG 头
+    Buffer.from('JPEGBODY'.repeat(100)),
+  ]);
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (String(url).startsWith('https://')) throw new Error('getaddrinfo ENOTFOUND for https');
+    return new Response(payload, { status: 200, headers: { 'content-type': 'image/png' } });
+  };
+  try {
+    const result = await saveMediaFile(
+      { url: 'http://cdn.example/a.png', saveTo: dir, id: 'task-http', kind: 'image', mimeType: 'image/png' },
+      { fetchImpl, now: () => new Date(2026, 11, 2, 18, 7, 43).getTime() },
+    );
+    assert.equal(seen.length, 2, `先 https 再 http：${seen.join(' → ')}`);
+    assert.equal(seen[0], 'https://cdn.example/a.png');
+    assert.equal(seen[1], 'http://cdn.example/a.png');
+    // mime/URL 都说是 .png，但字节是 JPEG → 扩展名按真实内容纠正
+    assert.match(result.path, /\.jpg$/);
+    assert.equal(readFileSync(result.path).length, payload.length);
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith('.part')), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('落盘：http 产物 https 可用时优先走 https（不回落到明文）', async () => {
+  const dir = tmp();
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    return new Response(Buffer.from('MP4'.repeat(20)), { status: 200 });
+  };
+  try {
+    await saveMediaFile(
+      { url: 'http://cdn.example/v.mp4', saveTo: dir, id: 'task-up', kind: 'video' },
+      { fetchImpl },
+    );
+    assert.deepEqual(seen, ['https://cdn.example/v.mp4']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('落盘：https 返回 4xx 时也回落 http（签名地址偶发只对 http 放行）', async () => {
+  const dir = tmp();
+  const seen = [];
+  let cancelledFirst = false;
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (String(url).startsWith('https://')) {
+      const body = { cancel: async () => { cancelledFirst = true; } };
+      return { ok: false, status: 403, url: String(url), headers: new Headers(), body };
+    }
+    return new Response(Buffer.from('OK'.repeat(10)), { status: 200 });
+  };
+  try {
+    const result = await saveMediaFile(
+      { url: 'http://cdn.example/a.mp4', saveTo: dir, id: 'task-403', kind: 'video' },
+      { fetchImpl },
+    );
+    assert.equal(seen.length, 2);
+    assert.equal(cancelledFirst, true, '被拒绝的响应体必须 cancel，不能挂到 GC');
+    assert.equal(result.bytes, 20);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('落盘：调用方取消时不因「换协议」而把取消变成重试', async () => {
+  const dir = tmp();
+  const ac = new AbortController();
+  let calls = 0;
+  const fetchImpl = (_url, init) => {
+    calls += 1;
+    return new Promise((_, reject) => {
+      init.signal.addEventListener('abort', () => {
+        const error = new Error('caller aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true });
+    });
+  };
+  try {
+    const task = saveMediaFile(
+      { url: 'http://cdn.example/slow.mp4', saveTo: dir },
+      { fetchImpl, signal: ac.signal },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    ac.abort();
+    await assert.rejects(task, /download failed/);
+    assert.equal(calls, 1, '取消之后不能再打第二个协议');
     assert.deepEqual(readdirSync(dir), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });

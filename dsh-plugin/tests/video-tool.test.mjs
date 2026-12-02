@@ -6,6 +6,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { createTools } from '../lib/tools.mjs';
 
@@ -384,11 +387,18 @@ test('生成工具：同步完成时 save_to 当场落盘，不必再查一次',
 
 test('查询工具：不给 save_to 也会落到默认目录，并指示 present 展示（issue #35）', async () => {
   const original = globalThis.fetch;
+  const originalDir = process.env.WORKBUDDY_ARTIFACT_DIR;
+  /*
+   * 默认目录写进**临时目录**：早先这个用例真把 8 字节假产物写进了仓库/工作区的
+   * workbuddy-artifacts/，跑一次测试就多一个打不开的 .mp4。测试不该污染真实目录。
+   */
+  const dir = mkdtempSync(join(tmpdir(), 'wb-artifact-default-'));
   const bytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
   globalThis.fetch = async () => new Response(bytes, {
     status: 200,
     headers: { 'content-type': 'video/mp4', 'content-length': String(bytes.length) },
   });
+  process.env.WORKBUDDY_ARTIFACT_DIR = dir;
   try {
     const status = tool('workbuddy_video_status', async () => ({}), async () => ({
       status: 'completed',
@@ -396,10 +406,14 @@ test('查询工具：不给 save_to 也会落到默认目录，并指示 present
       output: { urls: ['https://cdn.example/v.mp4'] },
     }));
     const output = await status.execute({ id: 'task-1' });
-    assert.match(output, /workbuddy-artifacts/, '没传 save_to 也应落到默认目录');
+    assert.match(output, /已保存到本地/, '没传 save_to 也应落到默认目录');
     assert.match(output, /present/, '必须指示模型调用 present，否则对话里看不到成品');
+    assert.equal(readdirSync(dir).length, 1, `假产物应只落在注入的临时目录：${readdirSync(dir).join(', ')}`);
   } finally {
     globalThis.fetch = original;
+    if (originalDir === undefined) delete process.env.WORKBUDDY_ARTIFACT_DIR;
+    else process.env.WORKBUDDY_ARTIFACT_DIR = originalDir;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

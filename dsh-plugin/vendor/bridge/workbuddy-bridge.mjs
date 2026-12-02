@@ -48,7 +48,7 @@ import {
 } from './busy.mjs';
 import { submitVideo, queryVideo, MioraVideoError, MAX_VIDEO_WAIT_MS } from './miora-video.mjs';
 import { submitImage, queryImage } from './miora-image.mjs';
-import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicHttpsUrl } from './miora-media-core.mjs';
+import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
 
 /**
  * 本桥源码的构建指纹。
@@ -5743,7 +5743,12 @@ function openAIImageError(res, status, message, code = 'IMAGE_INVALID_INPUT') {
 }
 
 async function imageUrlToBase64(url) {
-  const safe = publicHttpsUrl(url, 'image output URL', 'IMAGE_NO_OUTPUT');
+  /*
+   * 产物地址可能是 http（COS 签名地址）：上游给的就是 http，这里不能按
+   * 「输入 URL 必须 https」去拦，否则 b64_json 响应格式直接 502。
+   * 内网/本机拦截仍由 publicArtifactUrl 保证。
+   */
+  const safe = publicArtifactUrl(url, 'image output URL', 'IMAGE_NO_OUTPUT');
   const res = await fetch(safe, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`image download failed HTTP ${res.status}`);
   const declared = Number(res.headers.get('content-length') || 0);
