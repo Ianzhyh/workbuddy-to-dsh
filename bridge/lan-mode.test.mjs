@@ -145,7 +145,14 @@ test('开启局域网：绑 0.0.0.0 / 打印手机地址 / 放行本机网卡 Or
         headers: { ...auth, origin: `http://${lan}:${bridge.port}` },
         signal: AbortSignal.timeout(5000),
       });
-      assert.equal(ok.status, 200, `本机网卡 Origin（${lan}）应被放行`);
+      /*
+       * 判据是「不是 403」而不是「=== 200」：
+       *   · 200 = 桥正常 + 凭据可用
+       *   · 503 = 桥正常 + 凭据不可用（CI 里没有真实登录，这是正确行为）
+       *   · 403 = Origin 被拒（唯一要区分的）
+       */
+      assert.notEqual(ok.status, 403,
+        `本机网卡 Origin（${lan}）应被放行，实际 403 —— Origin 白名单没生效`);
 
       /* 另一个任意 IP：仍被拒（DNS rebinding 挡在门外） */
       const bad = await fetch(`http://127.0.0.1:${bridge.port}/health`, {
