@@ -37,7 +37,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
@@ -47,7 +47,12 @@ const ROOT = join(HERE, '..', '..');
 const CLIENT = join(HERE, '..', 'lib', 'client.js');
 const CONSOLE_SERVER = join(ROOT, 'dashboard', 'server.mjs');
 const CONSOLE_HTML = join(ROOT, 'dashboard', 'public', 'index.html');
-
+/*
+ * 控制台在 b0e0561 重构成 React 后，签到信号与轮询表都在这里。
+ * 断言必须认新位置，否则找的是已迁走的内联 JS。
+ */
+const CONSOLE_CTX_PATH = join(ROOT, 'web', 'src', 'context', 'ConsoleContext.tsx');
+const CONSOLE_CTX = existsSync(CONSOLE_CTX_PATH) ? readFileSync(CONSOLE_CTX_PATH, 'utf8') : '';
 const read = (p) => readFileSync(p, 'utf8');
 
 // ── 1. 服务端：/api/overview 必须透出 autoCheckin ──────────────────────
@@ -118,19 +123,31 @@ test('控制台页面：at 变化才刷新；首次只记基线；无信号时�
 });
 
 test('控制台页面：loadOverview 里确实调用了 syncCheckinFromOverview', () => {
+  /*
+   * 性质：overview 每轮都要比对 autoCheckin.at，变了才刷签到。
+   *   · 旧实现：loadOverview 里调 syncCheckinFromOverview()
+   *   · 新实现：用 seenAutoCheckinAtRef 比较 acAt（ConsoleContext.tsx）
+   */
   const html = read(CONSOLE_HTML);
-  const m = html.match(/async function loadOverview\(\)\s*\{([\s\S]*?)\n\}/);
-  assert.ok(m, 'index.html 里应当有 loadOverview 函数');
-  assert.match(m[1], /syncCheckinFromOverview\(/,
-    'loadOverview（每 20 秒轮询）必须调用它，否则信号永远不会被比对');
+  const legacy = /async function loadOverview\(\)[\s\S]*?syncCheckinFromOverview\(/.test(html);
+  const react = /seenAutoCheckinAtRef/.test(CONSOLE_CTX) && /acAt/.test(CONSOLE_CTX);
+  assert.ok(legacy || react,
+    'overview 轮询必须比对 autoCheckin.at（旧内联 JS 与新 React 实现里都没找到）');
 });
 
 test('控制台：签到面板**不得**被塞进高频轮询（用轮询逼近是错的方向）', () => {
+  /*
+   * 性质：**不得**把打上游计费端点的 loadCheckin 放进高频轮询表。
+   *
+   * 注意 loadCheckinAccounts 是另一回事：它读本地账号列表（不打上游计费），
+   * 放进 300 秒的轮询是合理的 —— 不能因为它名字像就误判。
+   */
   const html = read(CONSOLE_HTML);
-  const m = html.match(/const pollers = \[([\s\S]*?)\n\];/);
-  assert.ok(m, 'index.html 里应当有 pollers 定义');
-  const pollers = m[1];
-  assert.doesNotMatch(pollers, /loadCheckin\s*,/,
+  const legacyMatch = html.match(/const pollers = \[([\s\S]*?)\n\];/);
+  const reactMatch = CONSOLE_CTX.match(/const pollers[\s\S]*?\n\s*\];/);
+  const pollers = legacyMatch?.[1] || reactMatch?.[0] || null;
+  assert.ok(pollers, '控制台缺少轮询表（pollers）定义');
+  assert.doesNotMatch(pollers, /(^|[^.\w])loadCheckin\s*[,(]/,
     'loadCheckin 不应出现在轮询列表里 —— /api/checkin 每次都打上游计费端点，'
     + '而签到状态一天只变一次；正确做法是由 overview 带信号、按需刷新');
 });

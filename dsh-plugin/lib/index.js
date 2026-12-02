@@ -949,6 +949,11 @@ export function collectBridgeSecretEnv(projectEnv = {}, env = process.env) {
  */
 export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   // 运行期数据目录（测试 / 便携部署）
+  /*
+   * 局域网（手机）访问。写在 .env 里必须真的到桥，否则用户以为开了、实际只监听回环。
+   * 与 WORKBUDDY_HOST 同类：都是监听地址相关的开关。
+   */
+  'WORKBUDDY_LAN',
   'WORKBUDDY_DATA_DIR',
   // 插件登录身份
   'WORKBUDDY_PLUGIN_IDENTITY',

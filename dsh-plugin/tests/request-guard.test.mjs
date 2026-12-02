@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -17,6 +17,12 @@ const PLUGIN = join(HERE, '..');
 const REPO = join(PLUGIN, '..');
 const CLIENT = readFileSync(join(PLUGIN, 'lib', 'client.js'), 'utf8');
 const DASHBOARD = readFileSync(join(REPO, 'dashboard', 'public', 'index.html'), 'utf8');
+/*
+ * 控制台在 b0e0561 重构成 React 后，登录 poll / 轮询表 / 晚到响应守卫都在这里。
+ * 断言必须认**新位置**，否则永远找的是已迁走的旧内联 JS。
+ */
+const CONSOLE_CTX_PATH = join(REPO, 'web', 'src', 'context', 'ConsoleContext.tsx');
+const CONSOLE_CTX = existsSync(CONSOLE_CTX_PATH) ? readFileSync(CONSOLE_CTX_PATH, 'utf8') : '';
 
 function loadClient(fetchImpl) {
   let registration;
@@ -65,7 +71,23 @@ test('轮询在途排队、登录 poll 去重 / 晚到响应守卫', () => {
   assert.match(CLIENT, /const pollInFlight = useRef\(false\)/, '登录 poll 缺少在途标记');
   assert.match(CLIENT, /pendingRef\.current\?\.state !== state/, '登录 poll 没有丢弃晚到响应');
   assert.match(DASHBOARD, /const API_TIMEOUT_MS = 20000/, '控制台 api() 缺少超时');
-  assert.match(DASHBOARD, /pluginLoginState\.polling/, '控制台登录 poll 缺少在途标记');
+  /*
+   * 登录 poll 的守卫：**认性质，不认文件**。
+   *
+   * React 重构前它在 dashboard/public/index.html 的内联 JS 里（pluginLoginState.polling）；
+   * 现在在 web/src/context/ConsoleContext.tsx。两处任一满足即可 —— 断言的是
+   * "存在在途标记与晚到响应守卫"，而不是某个变量名。
+   */
+  const legacyPolling = /pluginLoginState\.polling/.test(DASHBOARD);
+  const reactPolling = /identityPollingRef/.test(CONSOLE_CTX)
+    && /lastIdentityKeyRef/.test(CONSOLE_CTX);
+  assert.ok(legacyPolling || reactPolling,
+    '控制台登录 poll 缺少在途标记 / 晚到响应守卫（旧内联 JS 与新 React 实现里都没找到）');
+
+  /* 轮询表必须存在（visibility-aware 调度的前提），同样认性质不认文件 */
+  const hasPollers = /const pollers:\s*Array<\{ every: number; run: \(\) => void \}>/.test(CONSOLE_CTX)
+    || /pollers\s*=\s*\[/.test(DASHBOARD);
+  assert.ok(hasPollers, '控制台缺少轮询表（pollers）');
 });
 
 test('超时文案明确、默认 20 秒，不把 TimeoutError 原样甩给用户', () => {
