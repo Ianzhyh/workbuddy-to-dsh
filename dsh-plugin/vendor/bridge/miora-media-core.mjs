@@ -364,7 +364,7 @@ function isPrivateIpv6(host) {
  * @param {string} raw
  * @param {string} field 错误文案里的字段名
  * @param {string} invalidCode 400 时用的错误码（带 VIDEO_/IMAGE_ 前缀）
- * @param {{ protocols: string[], requireHttps?: boolean }} rules
+ * @param {string[]} protocols 允许的协议列表（如 ['https:']）
  */
 function assertPublicUrl(raw, field, invalidCode, protocols) {
   let url;
