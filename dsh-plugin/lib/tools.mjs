@@ -8,6 +8,7 @@
  */
 import { humanDuration } from './models.mjs';
 import { formatBytes, saveMediaFile } from './media-file.mjs';
+import { join, basename } from 'node:path';
 
 /** 把一次调用包装成 TextBlock 数组。 */
 const asText = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
@@ -99,51 +100,61 @@ function imageInputList(value, field) {
 }
 
 /**
+ * 产物默认落盘目录：`<工作区>/workbuddy-artifacts/`。
+ *
+ * 为什么不用系统 Downloads：present 只接受 Session 文件系统可访问的普通文件，
+ * 工作区内的路径最稳妥；用户也能在文件管理器里直接找到。
+ */
+/**
+ * 产物默认落盘目录（相对 Session 工作目录）。
+ *
+ * `dsh-tool-present` 的文档明确：相对路径按 Session 工作目录解析。工具执行上下文
+ * 拿不到工作区绝对路径（`exec` 只有 `signal`），用 `process.cwd()` 猜又会指错地方
+ * —— dsh 的 cwd 不一定等于用户工作区。所以下载时按 cwd 解析成绝对路径，
+ * 而 present 提示里给这个相对路径。
+ */
+const ARTIFACT_DIR = 'workbuddy-artifacts';
+
+/** 反引号：拼代码块用，避免在模板字符串里转义。 */
+const Q = String.fromCharCode(96);
+
+/**
  * 产物交付文案（视频 / 图片共用）。
  *
- * 默认只给 URL 并说明它会过期；用户传了 `save_to` 就**当场落盘**，回执给的是
- * 本地绝对路径 —— 那才是用户能双击打开、能拖进剪辑软件的东西。下载失败不抛错，
- * 而是把原因写进文案再退回 URL：产物已经生成、钱已经花了，绝不能因为
- * 「存不下来」就让这次查询看起来失败。
+ * **一律落盘**（issue #35）：dsh 只能通过 present 展示本地文件，签名 URL 会过期、
+ * 也不是普通文件。用户传了 save_to 就用它，没传就落到 <工作区>/workbuddy-artifacts/。
  *
- * @param {{ urls: string[], kind: 'video'|'image', id: string, saveTo?: unknown, mimeType?: string,
- *   signal?: AbortSignal }} input
+ * 落盘后直接在文案里给出 present 调用示例 —— 模型看到就会调，产物才会显示在对话里。
+ * 下载失败不抛错：产物已经生成、钱已经花了，不能因为存不下来就让这次查询看起来失败。
+ *
+ * @param {{ urls: string[], kind: 'video'|'image', id: string, saveTo?: unknown,
+ *   mimeType?: string, signal?: AbortSignal, workdir?: string }} input
  */
 async function describeArtifacts({ urls, kind, id, saveTo, mimeType, signal }) {
   const noun = kind === 'image' ? '图片' : '视频';
-  const list = urls.map((url) => `- ${url}`).join('\n');
-  const wantSave = typeof saveTo === 'string' && saveTo.trim();
-  if (!wantSave) {
-    return `${noun}已生成。以下签名 URL 有时效，请尽快下载或转存：\n${list}\n`
-      + '（要直接拿到不过期的文件，下次查询时传 save_to=<绝对路径>，工具会帮你下载到本地。）';
-  }
-
+  /*
+   * 没给 save_to 也要落盘（issue #35）。
+   *
+   * 原因：dsh 只能通过 present 展示本地文件；签名 URL 既会过期、也不是"普通文件"。
+   * 不落盘 = 用户永远看不到成品，只能自己复制链接去下载。
+   */
+  const explicit = typeof saveTo === "string" && saveTo.trim();
+  /* 下载目标：绝对路径（基于 cwd）—— 写文件需要真实路径 */
+  const downloadDir = explicit || join(process.cwd(), ARTIFACT_DIR);
   const saved = [];
   const failed = [];
-  // 最多存 4 个：一次生成返回几十个产物时不该把工具调用拖成批量下载。
-  // 整次落盘共享 120 秒预算：单文件也限 120 秒，4 个大视频不会把工具拖到
-  // 宿主超时被杀（那会让用户只看到“查询失败”，却不知道文件已经下了一半）。
   const saveBudgetMs = 120_000;
   const saveStartedAt = Date.now();
-  // 序号跟着**成功保存的个数**走：显式文件名下若第一个产物下载失败，
-  // 第二个仍用用户给的原名，而不是莫名变成 -2。
   for (const url of urls.slice(0, 4)) {
-    /*
-     * 用户已经取消（dsh 里点「停止」）：产物已经生成、钱已经花了，但没必要继续
-     * 占用带宽把文件拖下来。剩下的如实列进回执，让用户知道还能手动取。
-     */
-    if (signal?.aborted) {
-      failed.push({ url, reason: '已取消，未继续下载' });
-      continue;
-    }
+    if (signal?.aborted) { failed.push({ url, reason: "已取消，未继续下载" }); continue; }
     const remaining = saveBudgetMs - (Date.now() - saveStartedAt);
     if (remaining <= 0) {
-      failed.push({ url, reason: '本次落盘的 120 秒预算已用完（产物较多/较大），可减少一次保存的产物再试' });
+      failed.push({ url, reason: "本次落盘的 120 秒预算已用完（产物较多/较大），可减少一次保存的产物再试" });
       continue;
     }
     try {
       const result = await saveMediaFile(
-        { url, saveTo, id, kind, mimeType, index: saved.length },
+        { url, saveTo: downloadDir, id, kind, mimeType, index: saved.length },
         { timeoutMs: Math.min(120_000, remaining), signal },
       );
       saved.push(result);
@@ -154,14 +165,30 @@ async function describeArtifacts({ urls, kind, id, saveTo, mimeType, signal }) {
 
   const lines = [];
   if (saved.length) {
-    lines.push(`${noun}已生成，并已保存到本地（不会过期）：`);
-    for (const item of saved) lines.push(`- ${item.path}（${formatBytes(item.bytes)}）`);
+    lines.push(noun + '已生成，并已保存到本地（不会过期）：');
+    for (const item of saved) lines.push("- " + item.path + "（" + formatBytes(item.bytes) + "）");
+    /*
+     * 直接告诉模型去调 present —— 这是 dsh 把文件变成"对话里可见交付物"的唯一
+     * 官方通道。不写这句，模型只会把路径当普通文本念一遍（issue #35）。
+     */
+    lines.push("");
+    lines.push("**请立即调用 present 工具把它们展示给用户**（一次调用即可）：");
+    lines.push(Q + Q + Q);
+    /*
+     * present 用**相对路径**：它按 Session 工作目录解析，而 downloadDir 基于
+     * process.cwd() —— 两者可能不同。相对路径 + 同名目录，两种解析都指得对。
+     */
+    lines.push('present({ files: ' + JSON.stringify(saved.map((item) => ({
+      path: ARTIFACT_DIR + '/' + basename(item.path),
+      description: noun + '（WorkBuddy 生成）',
+    }))) + ' })');
+    lines.push(Q + Q + Q);
   }
   if (saved.length < urls.length) {
-    lines.push(saved.length ? `另外 ${urls.length - saved.length} 个产物未保存：` : `${noun}已生成，但下载到本地失败：`);
-    for (const item of failed) lines.push(`- ${item.reason}`);
-    lines.push('以下签名 URL 仍可临时访问（有时效，请尽快处理）：');
-    for (const url of urls) lines.push(`- ${url}`);
+    lines.push(saved.length ? "另外 " + (urls.length - saved.length) + " 个产物未保存：" : noun + "已生成，但下载到本地失败：");
+    for (const item of failed) lines.push("- " + item.reason);
+    lines.push("以下签名 URL 仍可临时访问（有时效，请尽快处理）：");
+    for (const url of urls) lines.push("- " + url);
   }
   return lines.join('\n');
 }

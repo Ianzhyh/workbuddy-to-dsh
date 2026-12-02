@@ -382,16 +382,25 @@ test('生成工具：同步完成时 save_to 当场落盘，不必再查一次',
   }
 });
 
-test('查询工具：不给 save_to 时仍只回 URL，并提示可以直接落盘', async () => {
-  const status = tool('workbuddy_video_status', async () => ({}), async () => ({
-    status: 'completed',
-    upstream_status: 'completed',
-    output: { urls: ['https://cdn.example/v.mp4'] },
-  }));
-  const output = await status.execute({ id: 'task-1' });
-  assert.match(output, /有时效/);
-  assert.match(output, /https:\/\/cdn\.example\/v\.mp4/);
-  assert.match(output, /save_to/);
+test('查询工具：不给 save_to 也会落到默认目录，并指示 present 展示（issue #35）', async () => {
+  const original = globalThis.fetch;
+  const bytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
+  globalThis.fetch = async () => new Response(bytes, {
+    status: 200,
+    headers: { 'content-type': 'video/mp4', 'content-length': String(bytes.length) },
+  });
+  try {
+    const status = tool('workbuddy_video_status', async () => ({}), async () => ({
+      status: 'completed',
+      upstream_status: 'completed',
+      output: { urls: ['https://cdn.example/v.mp4'] },
+    }));
+    const output = await status.execute({ id: 'task-1' });
+    assert.match(output, /workbuddy-artifacts/, '没传 save_to 也应落到默认目录');
+    assert.match(output, /present/, '必须指示模型调用 present，否则对话里看不到成品');
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test('查询工具：save_to 下载失败时不报错，退回 URL 并说明原因', async () => {
