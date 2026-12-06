@@ -9,6 +9,11 @@
 import { humanDuration } from './models.mjs';
 import { formatBytes, saveMediaFile } from './media-file.mjs';
 import { basename, isAbsolute, join } from 'node:path';
+import {
+  WB_PROJECTS,
+  importSessions,
+  listWorkBuddySessions,
+} from './workbuddy-import.mjs';
 
 /** 把一次调用包装成 TextBlock 数组。 */
 const asText = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
@@ -1162,8 +1167,126 @@ export function createTools(deps) {
     },
   });
 
+  /**
+   * WorkBuddy 对话导入。
+   *
+   * 为什么单独做一个工具：两边的会话格式完全不互通（WorkBuddy 是单层
+   * `{type:"message",role,content[]}` 的 jsonl；dsh 是**多帧 zstd** 的
+   * `session.v4.jsonl.zstd`，事件类型是 `user/message` / `assistant/message` /
+   * `tool/call` 这一套）。转换逻辑在 `workbuddy-import.mjs` 里，这里只做入口。
+   */
+  const importTool = textTool({
+    name: 'workbuddy_import',
+    description:
+      '把本机 WorkBuddy 的历史对话导入 dsh，让它们在 dsh 的会话列表里可见、可继续。'
+      + 'action=list 先盘点（不写盘）：列出每个会话的标题 / 消息数 / 工作目录 / 是否已导入；'
+      + 'action=import 执行导入（默认跳过已存在的；dryRun=true 只统计不落盘）。'
+      + '导入的是对话内容，不含项目代码和运行环境。写完后需要重启 dsh 才能在会话列表里看到。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'import'],
+          description: 'list=只盘点不写盘；import=执行导入。',
+        },
+        sessionIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '只处理这些会话 id（不传=全部）。',
+        },
+        cwd: {
+          type: 'string',
+          description: '只处理这个工作目录下的会话（如 E:/workbuddy-to-dsh）。',
+        },
+        minMsgs: {
+          type: 'number',
+          description: '少于此消息数的会话忽略（默认 1，用于过滤空会话）。',
+        },
+        force: {
+          type: 'boolean',
+          description: '覆盖已存在的同名会话（默认 false）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: 'import 时只统计不落盘（默认 false）。',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    timeoutMs: 300_000,
+    async execute(args) {
+      const action = String(args?.action || 'list');
+      const sessionIds = Array.isArray(args?.sessionIds) ? args.sessionIds.map(String) : undefined;
+      const cwd = args?.cwd ? String(args.cwd) : undefined;
+      const minMsgs = Number.isFinite(Number(args?.minMsgs)) ? Number(args.minMsgs) : 1;
+
+      if (action === 'list') {
+        const list = listWorkBuddySessions({ minMsgs });
+        if (!list.length) {
+          return '没有找到 WorkBuddy 会话。确认本机装过 WorkBuddy 并且有历史对话'
+            + `（数据目录：${WB_PROJECTS}）。`;
+        }
+        const already = list.filter((x) => x.exists).length;
+        const lines = [
+          `共 ${list.length} 个会话，其中 ${already} 个已导入过，${list.length - already} 个可导入。`,
+          '',
+          '按工作目录分组：',
+        ];
+        const groups = new Map();
+        for (const s of list) {
+          const key = s.cwd || '(未知)';
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(s);
+        }
+        for (const [key, arr] of [...groups.entries()].sort((a, b) => b[1].length - a[1].length)) {
+          const total = arr.reduce((n, x) => n + x.msgs, 0);
+          lines.push(`  ${key}  —— ${arr.length} 个会话 / ${total} 条消息`);
+          for (const s of arr.slice(0, 3)) {
+            lines.push(`      ${s.exists ? '[已导入] ' : ''}${(s.title || '(无标题)').slice(0, 50)}  (${s.msgs} 条)`);
+          }
+          if (arr.length > 3) lines.push(`      …还有 ${arr.length - 3} 个`);
+        }
+        lines.push('');
+        lines.push('要导入的话用 action=import，可用 cwd 或 sessionIds 限定范围。');
+        return lines.join('\n');
+      }
+
+      if (action === 'import') {
+        const result = importSessions({
+          sessionIds,
+          cwd,
+          minMsgs,
+          force: Boolean(args?.force),
+          dryRun: Boolean(args?.dryRun),
+        });
+        const verb = args?.dryRun ? '可导入' : '已导入';
+        const lines = [
+          `${args?.dryRun ? '[试运行] ' : ''}扫描 ${result.scanned} 个会话：${verb} ${result.imported}，`
+          + `跳过 ${result.skipped}（已存在），失败 ${result.failed}，共 ${result.msgs} 条消息。`,
+        ];
+        if (result.failed) {
+          lines.push('');
+          lines.push('失败的：');
+          for (const it of result.items.filter((x) => x.status === 'failed').slice(0, 5)) {
+            lines.push(`  ${it.sessionId}: ${it.error}`);
+          }
+        }
+        if (!args?.dryRun && result.imported) {
+          lines.push('');
+          lines.push('**重启 dsh 之后**，这些会话才会出现在会话列表里。');
+        }
+        return lines.join('\n');
+      }
+
+      return `未知 action：${action}（支持 list / import）`;
+    },
+  });
+
   return [
     statusTool, modelsTool, usageTool, checkinTool, webSearchTool,
     videoSubmitTool, videoStatusTool, imageSubmitTool, imageStatusTool, bridgeTool,
+    importTool,
   ];
 }

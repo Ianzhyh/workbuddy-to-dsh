@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-to-dsh",
-  "version": "1.24.9",
+  "version": "1.24.10",
   "private": false,
   "description": "把 WorkBuddy 的模型（桌面端登录或插件内浏览器授权）经本地桥暴露为 OpenAI 兼容接口，供 DeepSeek Harness 或任意 OpenAI 客户端调用。根包即 dsh bundle：dsh「添加插件」填 github:Ianzhyh/workbuddy-to-dsh 可直装；发布到 npm 后也可填 workbuddy-to-dsh。",
   "type": "module",
@@ -103,7 +103,9 @@
     "publish:npm": "npm run release:check && npm publish --access public",
     "check:i18n": "node tools/dev/check-i18n-coverage.mjs",
     "check:ports": "node --test tools/dev/test-port-bands.test.mjs",
-    "check:opencode": "node tools/check-opencode-config.mjs"
+    "check:opencode": "node tools/check-opencode-config.mjs",
+    "import:workbuddy": "node tools/dev/workbuddy-import.mjs",
+    "import:workbuddy:write": "node tools/dev/workbuddy-import.mjs --write"
   },
   "keywords": [
     "deepseek-harness",

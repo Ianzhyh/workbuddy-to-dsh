@@ -15,6 +15,7 @@ import { writeFileSync } from 'node:fs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
+import { importSessions, listWorkBuddySessions } from './workbuddy-import.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
@@ -1113,6 +1114,64 @@ export function createRouteTable(deps) {
         onUpstreamMutation,
         onAccountSwitch: refreshModelCatalog,
       }),
+    },
+
+    /*
+     * WorkBuddy 对话导入。
+     *
+     * GET  /workbuddy/import           盘点（标题 / 消息数 / cwd / 是否已导入）
+     * POST /workbuddy/import           执行导入，body: {sessionIds?, cwd?, force?, dryRun?}
+     *
+     * 只读保护靠 readOnly()（和别的写路由一致）：只读模式下不允许 POST。
+     */
+    {
+      kind: 'exact',
+      path: '/workbuddy/import',
+      async handler(req, res) {
+        try {
+          if (req.method === 'GET') {
+            const list = listWorkBuddySessions();
+            const groups = new Map();
+            for (const s of list) {
+              const key = s.cwd || '(未知)';
+              if (!groups.has(key)) groups.set(key, { cwd: key, count: 0, msgs: 0, imported: 0, sessions: [] });
+              const g = groups.get(key);
+              g.count += 1;
+              g.msgs += s.msgs;
+              if (s.exists) g.imported += 1;
+              g.sessions.push({
+                sessionId: s.sessionId,
+                title: s.title,
+                msgs: s.msgs,
+                exists: s.exists,
+              });
+            }
+            return sendJson(res, 200, {
+              ok: true,
+              total: list.length,
+              imported: list.filter((s) => s.exists).length,
+              groups: [...groups.values()].sort((a, b) => b.count - a.count),
+            });
+          }
+
+          if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+          if (readOnly(req, res)) return;
+
+          const body = await readJsonBody(req);
+          const result = importSessions({
+            sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds.map(String) : undefined,
+            cwd: body?.cwd ? String(body.cwd) : undefined,
+            force: body?.force === true,
+            minMsgs: Number.isFinite(Number(body?.minMsgs)) ? Number(body.minMsgs) : 1,
+            dryRun: body?.dryRun === true,
+          });
+          log(`对话导入 ${body?.dryRun ? '(dry-run) ' : ''}导入 ${result.imported} / 跳过 ${result.skipped} / 失败 ${result.failed}`);
+          return sendJson(res, 200, { ok: true, ...result, needRestart: !body?.dryRun && result.imported > 0 });
+        } catch (error) {
+          log('对话导入失败', error);
+          return sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+        }
+      },
     },
   ];
 }

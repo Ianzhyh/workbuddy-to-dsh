@@ -91,6 +91,69 @@
 `test:lib` 254 → 272 条，`test:plugin` 332 条不变，`test:ui` 40 → 41 个脚本全过、
 `panel:check` 全绿、`release:check` 绿。
 
+## [1.24.10] - 2026-12-06
+
+### Fixed
+
+- **WorkBuddy 再升级也不会让插件失效（issue #36 的根治）。** 上一版（1.24.9）修的是
+  "5.12.3 把主程序挪进 `versions\<版本>\`"，但探测本质上还在**猜名字**：目录名含
+  workbuddy、exe 叫 `WorkBuddy.exe`……
+
+  实测用户机器上是：
+
+  ```text
+  E:\App\WB\CN\versions\5.12.3\WorkBuddy-app.exe
+  ```
+
+  `WB` / `CN` **都不含** workbuddy，exe 名还带 `-app`。结果按名字的扫描全部落空，
+  只能靠"进程正在运行"这个信号在工作 —— **客户端一关，桥就取不到密钥**。
+
+  现在加一条**完全不看名字**的通道：按结构识别版本化安装。
+
+  判据：`<某目录>/versions/<semver>/<任意>.exe` —— 这个形状极少有别的软件会用。
+  于是不管客户端把目录改成什么名、exe 改成什么名，只要还是这个版本化布局就能找到。
+
+  三个关键细节（都实测踩过）：
+
+  1. **第二层不再按名字过滤**。`E:\App` 判为应用目录后，它下面叫什么由用户决定。
+     写成 `DESCEND_RE.test(name2) || DIR_KEYWORD_RE.test(name2)` 会把 `WB` 漏掉
+     （两个名单都不在）—— 本机就是这么漏的。
+  2. **每个盘用独立预算**。共用一份 `SCAN_DIR_BUDGET=400` 时，实测本机
+     C 盘 28 + D 盘 83 个一级目录就把额度吃光，`E:\App\WB\CN\versions\` 永远
+     轮不到，扫描**静默返回空**（排查了半天才发现是预算，不是路径）。
+  3. **exe 名不做关键词限制**，只挡掉 `uninstall*` / `repair*` / `update*` / `setup*`。
+     产品下次改名仍能命中。
+
+  `lib/find-workbuddy.mjs` 与 `bridge/workbuddy-bridge.mjs` 两份同步（桥不 import lib）。
+
+  实测（本机真实布局，**不启动客户端**）：
+
+  ```text
+  === 1) 直接测安装根 E:\App\WB\CN ===
+    E:\App\WB\CN\versions\5.12.3\WorkBuddy-app.exe
+  === 2) 走完整结构通道（E 盘 → seeds → 扫描）===
+    E:\App\WB\CN\versions\5.12.3\WorkBuddy-app.exe
+  ✓ 真实机器上命中
+  ```
+
+  新增 `bridge/structural-discovery.test.mjs`（5 条）：匿名目录也能找到、
+  `lib`/`bridge` 两侧函数齐全且真的接进 `doScan`、第二层不按名字过滤、
+  每盘独立预算。
+
+  `test:bridge` 400 → 405 条，全绿。
+
+### Changed
+
+- **`verify:release` 增加发布状态检查。** 之前只验产物哈希与包内文件，
+  **没验 `isDraft`** —— v1.24.8 / v1.24.9 连着两次 release 躺在 draft 里，
+  别人根本升级不到，而我这边一切"验证通过"。
+
+  根因是 **re-tag**：`git push :refs/tags/X` 再重建同名 tag 时，GitHub 会把
+  关联的 release 标记回 draft。
+
+  现在 `verify:release` 会先读 `isDraft` / `isPrerelease`，是 draft 直接非零退出
+  并给出修复命令（`gh release edit <tag> --draft=false --latest`）。
+
 ## [1.24.9] - 2026-12-06
 
 ### Fixed

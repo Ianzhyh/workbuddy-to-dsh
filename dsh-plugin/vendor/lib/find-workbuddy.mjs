@@ -43,6 +43,162 @@ const DESCEND_RE = /^(?:app|apps|application|applications|program|programs|progr
 /** 扫描预算：一次扫描最多列这么多目录，防止在超大目录树上失控。 */
 const SCAN_DIR_BUDGET = 400;
 
+/**
+ * 「版本化安装」的结构特征 —— **不依赖任何名字**。
+ *
+ * ## 为什么需要它
+ *
+ * 前三层（默认路径 / 关键词目录扫描 / 注册表）本质上都在**猜名字**：
+ * 目录名含 workbuddy、exe 叫 WorkBuddy.exe……而实测用户机器上：
+ *
+ *   E:\App\WB\CN\versions\5.12.3\WorkBuddy-app.exe
+ *
+ * `WB` / `CN` 两个目录名都不含 workbuddy，exe 名还带个 `-app`。
+ * 结果前三层**全部落空**，只能靠"进程正在运行"这个信号在工作 ——
+ * 客户端一关，桥就取不到密钥。
+ *
+ * ## 判据：只看结构
+ *
+ * WorkBuddy 5.12.3+ 的布局有一个**与名字无关**的特征：
+ *
+ *   <安装根>/
+ *   ├── <某个 exe>                  ← launcher，名字可能变
+ *   └── versions/
+ *       └── <semver>/               ← 形如 5.12.3
+ *           └── <某个>-app.exe      ← 真正的 Electron 主程序
+ *
+ * `versions/<semver>/` 这一层极少有别的软件会用，且同目录下有
+ * 200MB 量级的 exe。满足这两点基本可以确定就是它。
+ *
+ * 所以探测不再问"目录叫什么"，而是问"**结构长什么样**"。
+ */
+const SEMVER_RE = /^\d+\.\d+(?:\.\d+)?(?:[.\-_]\d+)?$/;
+
+/**
+ * 判断 base 是否是「版本化安装根」。
+ *
+ * @param {string} base 候选安装根目录
+ * @returns {string[]} 找到的 `versions\<semver>\*-app.exe` 列表（按版本降序）；不是则空数组
+ */
+function versionedInstallExes(base) {
+  const versionsDir = join(base, 'versions');
+  let entries;
+  try {
+    entries = readdirSync(versionsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const versionDirs = entries
+    .filter((e) => e.isDirectory() && SEMVER_RE.test(e.name))
+    .map((e) => e.name)
+    /* 版本号按数字段降序：5.12.10 必须排在 5.12.9 前面（字典序会反过来） */
+    .sort((a, b) => {
+      const pa = a.split(/[.\-_]/).map((x) => Number(x) || 0);
+      const pb = b.split(/[.\-_]/).map((x) => Number(x) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+        const d = (pb[i] || 0) - (pa[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
+
+  const out = [];
+  for (const v of versionDirs) {
+    const vdir = join(versionsDir, v);
+    let files;
+    try {
+      files = readdirSync(vdir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    /*
+     * exe 名**不做关键词限制**：只要求 .exe 且不是卸载器/修复器。
+     * 产品改名时（WorkBuddy-app.exe → 别的）仍能命中。
+     * 体积门槛放在调用方（这里不 stat，避免每层都付 IO）。
+     */
+    for (const f of files) {
+      if (f.isDirectory() || !/\.exe$/i.test(f.name)) continue;
+      if (/^(?:unins|uninstall|repair|update|setup)/i.test(f.name)) continue;
+      out.push(join(vdir, f.name));
+    }
+  }
+  return out;
+}
+
+/**
+ * 在给定目录下按**结构**找版本化安装（不看目录名）。
+ *
+ * @param {string} root 盘的根或父目录
+ * @param {{budget: {dirs: number}, depth?: number}} opts
+ * @returns {string[]}
+ */
+function scanVersionedLayouts(root, { budget, depth = 3 }) {
+  const found = [];
+  const walk = (dir, level) => {
+    if (level > depth || budget.dirs <= 0) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (budget.dirs <= 0) return;
+      budget.dirs -= 1;
+      const sub = join(dir, e.name);
+      /* 命中：这个目录下就有 versions\<semver>\*.exe */
+      const hit = versionedInstallExes(sub);
+      if (hit.length) {
+        for (const h of hit) found.push(h);
+        continue; // 已命中，不再往下
+      }
+      walk(sub, level + 1);
+    }
+  };
+  walk(root, 1);
+  return found;
+}
+
+/**
+ * 按「一级 → 二级」把父目录展开成待查列表，用于结构通道。
+ *
+ * 结构通道要下探到 `versions\` 那一层，实测深度能到盘根 3–4 级
+ * （`E:\App\WB\CN\versions\5.12.3\` 的 versions 在第 4 级），
+ * 全盘深扫会失控。所以先用"应用通常会放东西的父目录"收窄。
+ *
+ * ## 为什么第二层**不再用名单过滤**
+ *
+ * `E:\App` 匹配 DESCEND（应用目录），但它下面放什么完全由用户决定：
+ *
+ *   E:\App\WB\CN\versions\5.12.3\…     ← WB / CN 都不在名单里
+ *   E:\App\WorkbuddyInternational\…    ← 含关键词
+ *
+ * 只认名单的话第一种直接漏掉（本机实测就是这样漏的）。既然 `E:\App`
+ * 已经判定为"应用目录"，它下面**任何**子目录都值得探一层 —— 判据交给
+ * 后面的结构检查（有没有 `versions\<semver>\*.exe`），不靠名字。
+ */
+function versionedScanSeeds(drive, budget) {
+  const seeds = [];
+  const seen = new Set();
+  const add = (d) => { if (!seen.has(d)) { seen.add(d); seeds.push(d); } };
+
+  for (const name1 of listDirs(drive, budget)) {
+    const p1 = join(drive, name1);
+    if (DESCEND_RE.test(name1)) {
+      add(p1);
+      /*
+       * 第二层：**不筛名字**，全部展开。
+       * 数量由 SCAN_DIR_BUDGET 兜着，且只在下探时才算预算。
+       */
+      for (const name2 of listDirs(p1, budget)) add(join(p1, name2));
+    } else if (DIR_KEYWORD_RE.test(name1)) {
+      add(p1);
+    }
+  }
+  return seeds;
+}
+
 /** 扫描结果为准的缓存；空数组不缓存（允许客户端装好后重扫）。 */
 let scanCache = null;
 /** 上次扫描时刻 —— 对"连续失败"做防抖。 */
@@ -96,6 +252,10 @@ function windowsDrives() {
  * 磁盘浅扫描（仅 Windows）：
  *   盘根 → {App | Program Files | Tencent | …} → {含 workbuddy 的目录} → exe
  * 收集**所有**命中（可能同时装着国内版与国际版），交给调用方按 keyId 挑。
+ *
+ * 另有一条**不看名字**的通道（见 {@link scanVersionedLayouts}）：本机实测
+ * 用户把客户端装在 `E:\App\WB\CN`，两个目录名都不含 workbuddy，按名字
+ * 扫描全部落空 —— 那条通道按 `versions\<semver>\*.exe` 的结构认。
  */
 function doScan() {
   if (process.platform === 'darwin') {
@@ -112,6 +272,21 @@ function doScan() {
       found.push(p);
     }
   };
+
+  /*
+   * 先走结构通道：它不依赖目录名/exe 名，命中率最高，而且最不容易被
+   * 客户端改版打穿。用「常见安装父目录」收窄后再找 versions\<semver>\。
+   *
+   * **每盘独立预算**：共用一份会出这种事 —— 实测本机 C 盘 28 个、D 盘 83 个
+   * 一级目录，400 的预算还没走到 E 盘就用光，`E:\App\WB\CN\versions\`
+   * 永远轮不到，扫描静默返回空（排查了半天才发现是预算，不是路径）。
+   */
+  for (const drive of windowsDrives()) {
+    const seedBudget = { dirs: SCAN_DIR_BUDGET };
+    for (const seed of versionedScanSeeds(drive, seedBudget)) {
+      for (const p of scanVersionedLayouts(seed, { budget: seedBudget, depth: 2 })) push(p);
+    }
+  }
 
   for (const drive of windowsDrives()) {
     for (const name1 of listDirs(drive, budget)) {

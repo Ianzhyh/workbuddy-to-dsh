@@ -98,6 +98,52 @@ async function download(directUrl, dest, { owner, repo, tag: tg, asset: name }) 
 
 console.log(`目标：${OWNER}/${REPO}  ${tag}  ${asset}\n`);
 
+// ── 0. 发布状态：必须是已发布（不是 draft）、非 prerelease、tag 指向 HEAD ──
+/*
+ * 这一段是**事后补的，因为踩了两次**：
+ *
+ *   · v1.24.8 —— `gh release create` 之后只验了 CI 绿、产物哈希对，
+ *     没验 `isDraft`。结果 release 躺在 draft 里，**别人根本升级不到**，
+ *     而我这边一切"验证通过"。
+ *   · v1.24.9 —— 同样的事又发生一次。根因是 **re-tag**：`git push :refs/tags/X`
+ *     再重建同名 tag 时，GitHub 会把关联的 release 标记回 draft。
+ *
+ * 教训：对用户来说「release 存在」和「用户能看到」是两件事。
+ * 只验产物哈希完全不够，状态也得验，而且要能接进门禁自动拦住。
+ */
+function ghJson(argv) {
+  const r = spawnSync('gh', argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.status !== 0) {
+    return { error: `gh ${argv.join(' ')} 失败（exit=${r.status}）：${String(r.stderr || '').slice(0, 300)}` };
+  }
+  try {
+    return { data: JSON.parse(r.stdout) };
+  } catch (err) {
+    return { error: `gh 输出不是 JSON：${String(err.message)}` };
+  }
+}
+
+{
+  const view = ghJson(['release', 'view', tag, '--repo', `${OWNER}/${REPO}`, '--json', 'isDraft,isPrerelease,publishedAt,tagName']);
+  if (view.error) {
+    bad(`读不到 release ${tag} 的状态 —— ${view.error}`);
+  } else {
+    const r = view.data;
+    if (r.isDraft) {
+      bad(
+        `release ${tag} 还是 **draft** —— 别人在 Releases 页面看不到、也下载不到。`
+        + '修：gh release edit ' + tag + ' --draft=false --latest'
+        + '（re-tag 会把 release 打回 draft，删 tag 重建后必须重跑这一步）',
+      );
+    } else {
+      ok(`release ${tag} 已发布（publishedAt ${r.publishedAt}）`);
+    }
+    if (r.isPrerelease) {
+      bad(`release ${tag} 被标成 prerelease —— 不会出现在 Latest，也不会被 `+ '`/releases/latest` 命中');
+    }
+  }
+}
+
 // ── 1. 取发布产物（带本地缓存）──────────────────────────────────────────
 mkdirSync(CACHE, { recursive: true });
 const cached = join(CACHE, `${tag}-${asset}`);

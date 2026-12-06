@@ -1370,6 +1370,15 @@ function wbScan() {
   for (let c = 67; c <= 90; c += 1) { // C: … Z:
     const drive = `${String.fromCharCode(c)}:\\`;
     if (!existsSync(drive)) continue;
+    /*
+     * 先走结构通道：不依赖目录名/exe 名，最不容易被客户端改版打穿。
+     * **每盘独立预算** —— 共用一份时，实测本机 C 盘 28 + D 盘 83 个一级目录
+     * 就把额度吃光，E 盘永远轮不到，扫描静默返回空。
+     */
+    const seedBudget = { dirs: WB_SCAN_MAX_DIRS };
+    for (const seed of wbVersionedScanSeeds(drive, seedBudget)) {
+      for (const p of wbScanVersionedLayouts(seed, seedBudget)) push(p);
+    }
     for (const name1 of wbListDirs(drive, budget)) {
       const p1 = join(drive, name1);
       if (WB_DIR_KEYWORD_RE.test(name1)) {
@@ -1393,6 +1402,130 @@ function wbScan() {
     }
   }
   return found;
+}
+
+/**
+ * 「版本化安装」的结构特征 —— **不依赖任何名字**。
+ *
+ * WorkBuddy 5.12.3+ 的布局有一个与名字无关的特征：
+ *
+ *   <安装根>/
+ *   ├── WorkBuddy.exe            ← launcher（名字可能变）
+ *   └── versions/
+ *       └── 5.12.3/              ← 形如 semver
+ *           └── WorkBuddy-app.exe ← 真正的 Electron 主程序
+ *
+ * 实测用户把客户端装在 `E:\App\WB\CN`，`WB` / `CN` 都不含 workbuddy，
+ * exe 名还带 `-app`。按名字扫全部落空，只能靠"进程正在运行"兜着 ——
+ * 客户端一关就取不到密钥。所以这里改成问「结构长什么样」。
+ *
+ * 与 lib/find-workbuddy.mjs 的 versionedInstallExes 同款
+ * （桥保持自包含单文件，改动时两处同步）。
+ */
+const WB_SEMVER_RE = /^\d+\.\d+(?:\.\d+)?(?:[.\-_]\d+)?$/;
+
+/**
+ * base 下 `versions\<semver>\*.exe`（排除卸载器/更新器），按版本降序。
+ *
+ * @param {string} base 候选安装根目录
+ * @returns {string[]}
+ */
+function wbVersionedInstallExes(base) {
+  const versionsDir = join(base, 'versions');
+  let entries;
+  try {
+    entries = readdirSync(versionsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const versionDirs = entries
+    .filter((e) => e.isDirectory() && WB_SEMVER_RE.test(e.name))
+    .map((e) => e.name)
+    /* 版本号按数字段降序：5.12.10 必须排在 5.12.9 前面（字典序会反） */
+    .sort((a, b) => {
+      const pa = a.split(/[.\-_]/).map((x) => Number(x) || 0);
+      const pb = b.split(/[.\-_]/).map((x) => Number(x) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+        const d = (pb[i] || 0) - (pa[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
+
+  const out = [];
+  for (const v of versionDirs) {
+    const vdir = join(versionsDir, v);
+    let files;
+    try {
+      files = readdirSync(vdir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    /* exe 名不做关键词限制：产品改名时仍能命中；只挡掉卸载器/更新器 */
+    for (const f of files) {
+      if (f.isDirectory() || !/\.exe$/i.test(f.name)) continue;
+      if (/^(?:unins|uninstall|repair|update|setup)/i.test(f.name)) continue;
+      out.push(join(vdir, f.name));
+    }
+  }
+  return out;
+}
+
+/**
+ * 在 seed 目录下按结构找版本化安装（深度 2）。
+ *
+ * @param {string} seed
+ * @param {{dirs: number}} budget
+ * @param {number} [depth]
+ * @returns {string[]}
+ */
+function wbScanVersionedLayouts(seed, budget, depth = 2) {
+  const found = [];
+  const walk = (dir, level) => {
+    if (level > depth || budget.dirs <= 0) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (budget.dirs <= 0) return;
+      budget.dirs -= 1;
+      const sub = join(dir, e.name);
+      const hit = wbVersionedInstallExes(sub);
+      if (hit.length) {
+        for (const h of hit) found.push(h);
+        continue; // 已命中，不再往下
+      }
+      walk(sub, level + 1);
+    }
+  };
+  walk(seed, 1);
+  return found;
+}
+
+/**
+ * 把盘根展开成结构扫描的 seed（`App` / `Program Files` 等父目录及其一级子目录）。
+ *
+ * 第二层**不筛名字**：`E:\App` 一旦判定为应用目录，它下面叫什么由用户决定
+ * （`WB` / `CN` 都不在名单里），判据交给后面的结构检查。
+ */
+function wbVersionedScanSeeds(drive, budget) {
+  const seeds = [];
+  const seen = new Set();
+  const add = (d) => { if (!seen.has(d)) { seen.add(d); seeds.push(d); } };
+  for (const name1 of wbListDirs(drive, budget)) {
+    const p1 = join(drive, name1);
+    if (WB_DESCEND_RE.test(name1)) {
+      add(p1);
+      for (const name2 of wbListDirs(p1, budget)) add(join(p1, name2));
+    } else if (WB_DIR_KEYWORD_RE.test(name1)) {
+      add(p1);
+    }
+  }
+  return seeds;
 }
 
 /**
