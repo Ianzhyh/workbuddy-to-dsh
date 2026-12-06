@@ -1307,7 +1307,14 @@ let memoryAuth = null; // refreshed in-process; the desktop file is never rewrit
 // 探测顺序：显式覆盖 → 默认位置 → 磁盘浅扫描 → 系统信号兜底（进程路径 +
 // 注册表安装记录，见下方）。与 lib/find-workbuddy.mjs 是同一套算法（桥刻意
 // 保持自包含单文件、不 import 本项目模块；改动时两边需同步）。
-const WB_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)\.exe$/i;
+/**
+ * 客户端 exe 名识别。
+ *
+ * `-app` 这一段是 issue #36 加的：WorkBuddy 5.12.3 把真正的 Electron 主程序
+ * 命名为 `WorkBuddy-app.exe`（放在 `versions\<版本>\` 下），外层同名 exe 只是
+ * launcher。不认 `-app` 的话，进程镜像路径这个最准的信号会被直接过滤掉。
+ */
+const WB_EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)(?:-app)?\.exe$/i;
 const WB_DIR_KEYWORD_RE = /workbuddy|codebuddy/i;
 const WB_DESCEND_RE = /^(?:app|apps|application|applications|program|programs|program files(?:\s*\(x86\))?|software|soft|tools?|tencent|portable|green|dev|develop|development|应用|软件)$/i;
 const WB_SCAN_MAX_DIRS = 400;
@@ -1704,6 +1711,29 @@ function wbExtractExePaths(signal) {
     const v = String(p || '').trim();
     if (v && !out.includes(v)) out.push(v);
   };
+  /**
+   * 从一个目录里找客户端 exe，**并顺带探 5.12.3+ 的 versions\ 布局**。
+   *
+   * Issue #36：注册表 `DisplayIcon` 记的是安装根目录下的**launcher**
+   * （如 `E:\App\WB\CN\WorkBuddy.exe`），真正的 Electron 主程序在
+   * `versions\5.12.3\WorkBuddy-app.exe`。只回 launcher 等于没修 ——
+   * 拿到它照样 `unparsable payload`。所以这里把 versions\ 下的候选
+   * **排在前面**（它们才是能真正取到密钥的那个）。
+   */
+  const hitInDir = (dir) => {
+    const versioned = [];
+    pushVersionedAppCandidates(dir, versioned);
+    if (versioned.length) {
+      /* versions\ 命中优先：launcher 在后，作为"万一 -app.exe 不可用"的退路 */
+      for (const v of versioned) push(v);
+      const legacy = wbExeInDir(dir);
+      if (legacy) push(legacy);
+      return versioned[0];
+    }
+    const hit = wbExeInDir(dir);
+    if (hit) push(hit);
+    return hit;
+  };
   const baseOf = (p) => String(p || '').split(/[\\/]/).pop() || '';
   for (const p of wbAsArray(signal?.procs)) {
     if (WB_EXE_NAME_RE.test(baseOf(p))) push(p);
@@ -1716,11 +1746,21 @@ function wbExtractExePaths(signal) {
       if (!m) continue;
       const exe = m[1];
       if (WB_EXE_NAME_RE.test(baseOf(exe))) {
-        push(exe);
+        /*
+         * 名字像客户端，但 5.12.3+ 下它可能是 launcher。
+         * 先从它所在目录探 versions\（有就优先用），没有才用它本身。
+         */
+        const versioned = [];
+        pushVersionedAppCandidates(dirname(exe), versioned);
+        if (versioned.length) {
+          for (const v of versioned) push(v);
+          push(exe); // launcher 留作退路
+        } else {
+          push(exe);
+        }
         continue;
       }
-      const hit = wbExeInDir(dirname(exe)); // 卸载器与客户端同目录
-      if (hit) push(hit);
+      hitInDir(dirname(exe)); // 卸载器与客户端同目录
     }
   }
   return out;

@@ -128,6 +128,58 @@ test('显式 WORKBUDDY_APP_EXECUTABLE 仍排第一（临时绕过方案不能被
   assert.equal(cands[0], explicit, '用户显式指定的可执行文件必须仍是第一候选');
 });
 
+test('WB_EXE_NAME_RE 必须认得 WorkBuddy-app.exe（否则进程信号被过滤掉）', async () => {
+  /*
+   * 原正则 `/^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)\.exe$/i` 要求以
+   * `workbuddy.exe` 结尾，`WorkBuddy-app.exe` **不匹配** —— 于是进程镜像路径
+   * 这个最准的信号会被 wbExtractExePaths 直接过滤掉。
+   *
+   * 这正是 issue #36 报告者看到 `key fetch failed from all 1 candidate(s)` 里
+   * 只有 launcher 一个候选的原因之一。
+   */
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(join(ROOT, 'bridge', 'workbuddy-bridge.mjs'), 'utf8');
+  const m = /const WB_EXE_NAME_RE = (\/.*?\/[a-z]*);/.exec(src);
+  assert.ok(m, '应能找到 WB_EXE_NAME_RE');
+  const re = new Function(`return ${m[1]}`)();
+
+  for (const name of ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe', 'CodeBuddy-app.exe']) {
+    assert.ok(re.test(name), `WB_EXE_NAME_RE 必须匹配 ${name}`);
+  }
+  /* 旧布局与产品名仍要匹配，不能被 -app 改动破坏 */
+  for (const name of ['WorkBuddy.exe', 'WorkBuddyAI.exe', 'CodeBuddy.exe']) {
+    assert.ok(re.test(name), `WB_EXE_NAME_RE 必须仍匹配 ${name}`);
+  }
+  /* 不相关的 exe 不能被误认 */
+  for (const name of ['Uninstall WorkBuddy.exe', 'chrome.exe', 'workbuddy-helper.exe']) {
+    assert.ok(!re.test(name), `WB_EXE_NAME_RE 不应匹配 ${name}`);
+  }
+});
+
+test('注册表 DisplayIcon 指向 launcher 时，必须优先解析出 versions\\ 下的 -app.exe', async () => {
+  /*
+   * 真实场景（issue #36 报告者）：
+   *   注册表 DisplayIcon = <安装根>\WorkBuddy.exe   ← launcher，不是主程序
+   *   真正能取密钥的     = <安装根>\versions\5.12.3\WorkBuddy-app.exe
+   *
+   * 只回 launcher 等于没修 —— 拿到它照样 unparsable payload。
+   */
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(join(ROOT, 'bridge', 'workbuddy-bridge.mjs'), 'utf8');
+
+  /* 结构断言：wbExtractExePaths 里必须对 exe 所在目录探 versions\ */
+  assert.match(
+    src,
+    /pushVersionedAppCandidates\(dirname\(exe\)/,
+    'wbExtractExePaths 必须对注册表给出的 exe 目录探 versions\\ 布局',
+  );
+  assert.match(
+    src,
+    /const versioned = \[\];\s*\r?\n\s*pushVersionedAppCandidates/,
+    '必须先收集 versions\\ 候选再决定用哪个',
+  );
+});
+
 test('第一轮全失败后必须再探系统信号（否则 launcher 存在时永远走不到兜底）', async () => {
   /*
    * 这是 issue #36 的**根因之二**：
