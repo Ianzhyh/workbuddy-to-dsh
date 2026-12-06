@@ -237,6 +237,8 @@ export function staticWorkBuddyExeCandidates({ platform = process.platform, env 
     for (const root of roots) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
         for (const name of names) out.push(join(root, dir, name));
+        // 5.12.3+：真正的 Electron 主程序在 versions\<版本>\ 下（issue #36）
+        pushVersionedAppCandidates(join(root, dir), out);
       }
     }
     // 已知的自定义安装历史（本项目用户群常见于非默认盘）
@@ -471,4 +473,55 @@ export function inspectClientInstalls(exePaths) {
   }
   const installs = [...byDir.values()];
   return { installs, merged: installs.filter((r) => r.products.length > 1) };
+}
+
+/**
+ * WorkBuddy 5.12.3+ 的新布局：真正的 Electron 主程序在 `versions\<版本>\` 下。
+ *
+ * 外层同名 exe 只是 launcher —— 对它执行
+ * `ELECTRON_RUN_AS_NODE=1 <exe> -e "…loggerGet()"` 只会打印
+ * `activation-log launch …`，stdout 不是 JSON，于是 `unparsable payload`，
+ * 取不到 atRestSecretKey，登录凭据解不开、模型目录为空（issue #36）。
+ *
+ * 调用方 atRestKey() 本来就是「逐个候选真实试一次，失败就试下一个」，
+ * 缺的只是候选列表里没有这一项。
+ *
+ * @param {string} base 安装根目录（如 `%LOCALAPPDATA%\Programs\WorkBuddy`）
+ * @param {string[]} out 候选数组（原地追加）
+ */
+function pushVersionedAppCandidates(base, out) {
+  const versionsDir = join(base, 'versions');
+  let entries = [];
+  try {
+    entries = readdirSync(versionsDir, { withFileTypes: true });
+  } catch {
+    return; // 旧布局没有 versions\ 目录，正常情况
+  }
+  /* 版本号按数字段降序：5.12.10 必须排在 5.12.9 前面（字典序会反过来） */
+  const versionDirs = entries
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort((a, b) => {
+      const pa = a.split(/[.\-_]/).map((x) => Number(x) || 0);
+      const pb = b.split(/[.\-_]/).map((x) => Number(x) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+        const d = (pb[i] || 0) - (pa[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
+  for (const v of versionDirs) {
+    const vdir = join(versionsDir, v);
+    let files = [];
+    try {
+      files = readdirSync(vdir);
+    } catch {
+      continue;
+    }
+    // 优先 WorkBuddy-app.exe，再退到任何 *-app.exe（产品改名时仍能命中）
+    if (files.includes('WorkBuddy-app.exe')) out.push(join(vdir, 'WorkBuddy-app.exe'));
+    for (const f of files) {
+      if (f.endsWith('-app.exe') && f !== 'WorkBuddy-app.exe') out.push(join(vdir, f));
+    }
+  }
 }

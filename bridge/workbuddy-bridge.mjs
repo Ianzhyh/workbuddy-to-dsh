@@ -1447,6 +1447,60 @@ function wbMacAppDirs() {
  * 静态候选：显式覆盖 + 各平台默认安装位置，最可信在前。
  * 只做路径拼接、不碰磁盘 —— 调用方可先用它做廉价的 `existsSync` 命中判断。
  */
+/**
+ * WorkBuddy 5.12.3+ 的新布局：真正的 Electron 主程序在 `versions\<版本>\` 下。
+ *
+ * 外层同名 exe 只是 launcher（545 KB）—— 对它执行
+ * `ELECTRON_RUN_AS_NODE=1 <exe> -e "…loggerGet()"` 只会打印
+ * `activation-log launch …`，stdout 不是 JSON，于是 `unparsable payload`，
+ * 取不到 atRestSecretKey，登录凭据解不开、模型目录为空（issue #36）。
+ *
+ * atRestKey() 本来就是「逐个候选真实试一次，失败就试下一个」，
+ * 缺的只是候选列表里没有这一项。
+ *
+ * 注：`lib/find-workbuddy.mjs` 里有一份等价实现 —— 桥不 import lib
+ * （保持单文件可分发），两处必须同步改。
+ *
+ * @param {string} base 安装根目录（如 `%LOCALAPPDATA%\Programs\WorkBuddy`）
+ * @param {string[]} out 候选数组（原地追加）
+ */
+function pushVersionedAppCandidates(base, out) {
+  const versionsDir = join(base, 'versions');
+  let entries = [];
+  try {
+    entries = readdirSync(versionsDir, { withFileTypes: true });
+  } catch {
+    return; // 旧布局没有 versions\ 目录，正常情况
+  }
+  /* 版本号按数字段降序：5.12.10 必须排在 5.12.9 前面（字典序会反过来） */
+  const versionDirs = entries
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort((a, b) => {
+      const pa = a.split(/[.\-_]/).map((x) => Number(x) || 0);
+      const pb = b.split(/[.\-_]/).map((x) => Number(x) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+        const d = (pb[i] || 0) - (pa[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
+  for (const v of versionDirs) {
+    const vdir = join(versionsDir, v);
+    let files = [];
+    try {
+      files = readdirSync(vdir);
+    } catch {
+      continue;
+    }
+    // 优先 WorkBuddy-app.exe，再退到任何 *-app.exe（产品改名时仍能命中）
+    if (files.includes('WorkBuddy-app.exe')) out.push(join(vdir, 'WorkBuddy-app.exe'));
+    for (const f of files) {
+      if (f.endsWith('-app.exe') && f !== 'WorkBuddy-app.exe') out.push(join(vdir, f));
+    }
+  }
+}
+
 function workBuddyStaticCandidates() {
   const out = [];
   if (process.env.WORKBUDDY_APP_EXECUTABLE) out.push(process.env.WORKBUDDY_APP_EXECUTABLE);
@@ -1459,6 +1513,8 @@ function workBuddyStaticCandidates() {
     ].filter(Boolean)) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
         for (const name of names) out.push(join(root, dir, name));
+        // 5.12.3+：真正的 Electron 主程序在 versions\<版本>\ 下（issue #36）
+        pushVersionedAppCandidates(join(root, dir), out);
       }
     }
     out.push('E:\\App\\WorkBuddy\\WorkBuddy.exe');
@@ -1879,21 +1935,54 @@ async function atRestKey(wantKeyId = wantedKeyId) {
     }
     const failures = [];
     let fallback;
-    for (const exe of candidates) {
-      const { secret, error } = await fetchKeyPayloadFrom(exe);
-      if (!secret) {
-        failures.push(`${exe} -> ${error}`);
-        continue;
+
+    /**
+     * 逐个候选真实试一次。
+     *
+     * 返回 key 表示成功；返回 undefined 表示这批全失败（调用方决定是否换一批再试）。
+     * 抽成函数是因为**可能要跑两轮**：见下方 issue #36 的注释。
+     */
+    const tryCandidates = async (list) => {
+      for (const exe of list) {
+        const { secret, error } = await fetchKeyPayloadFrom(exe);
+        if (!secret) {
+          failures.push(`${exe} -> ${error}`);
+          continue;
+        }
+        // The app hashes the base64 STRING, not its decoded bytes.
+        const key = createHash('sha256').update(secret, 'utf8').digest();
+        if (!wantKeyId || atRestKeyId(key) === wantKeyId) {
+          atRestKeyCache = key;
+          atRestUsedExe = exe;
+          return key;
+        }
+        if (!fallback) fallback = { key, exe }; // 可能不是写登录文件的那个 build：先留着
       }
-      // The app hashes the base64 STRING, not its decoded bytes.
-      const key = createHash('sha256').update(secret, 'utf8').digest();
-      if (!wantKeyId || atRestKeyId(key) === wantKeyId) {
-        atRestKeyCache = key;
-        atRestUsedExe = exe;
-        return key;
-      }
-      if (!fallback) fallback = { key, exe }; // 可能不是写登录文件的那个 build：先留着
+      return undefined;
+    };
+
+    const first = await tryCandidates(candidates);
+    if (first) return first;
+
+    /*
+     * Issue #36：第一轮全失败后**必须**再探一次系统信号。
+     *
+     * 原先只在 candidates 为空时才探测 —— 但 WorkBuddy 5.12.3 的布局下
+     * 外层 `WorkBuddy.exe`（launcher）**是存在的**，所以 candidates 非空、
+     * 永远走不到系统信号那一层，最后只剩一句 `unparsable payload`。
+     *
+     * 而运行中进程的镜像路径恰好就是那个真正的 `versions\<ver>\WorkBuddy-app.exe`，
+     * 是唯一不靠猜路径就能命中的信号。这里补上第二轮。
+     */
+    const extra = (await wbProbeSystemSignals()).filter(
+      (p) => existsSync(p) && !candidates.includes(p),
+    );
+    if (extra.length) {
+      candidates = [...candidates, ...extra];
+      const second = await tryCandidates(extra);
+      if (second) return second;
     }
+
     if (fallback) {
       atRestKeyCache = fallback.key;
       atRestUsedExe = fallback.exe;
