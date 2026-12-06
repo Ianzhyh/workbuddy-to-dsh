@@ -7416,7 +7416,49 @@ body.dark .wb-root,
                 disabled: busy !== '',
                 onClick: () => { void runImport([]); },
               }, en ? `Import all available (${importable})` : `导入全部可导 ${importable} 个`)
-              : null),
+              : null,
+            /*
+             * 合并重复目录。
+             *
+             * dsh 的会话目录名是 cwd 编码，同一路径的不同写法（盘符大小写、
+             * 斜杠方向、空格）会生成不同目录。mangleCwd 已修（盘符统一大写），
+             * 但历史上产生的重复目录还在 —— 这个按钮一次性清理掉。
+             */
+            h(Btn, {
+              disabled: busy !== '',
+              title: en
+                ? 'Merge folders that point to the same real path (e.g. E:\\x and e:\\x)'
+                : '把指向同一真实路径的文件夹合并（例如 E:\\x 和 e:\\x）',
+              onClick: async () => {
+                setBusy('merge');
+                setMsg('');
+                const dry = await postJson('/workbuddy/import', { action: 'merge', dryRun: true });
+                if (!dry.data?.ok) {
+                  setBusy('');
+                  setMsg((en ? 'Check failed: ' : '检查失败：') + (dry.data?.error || dry.status));
+                  return;
+                }
+                if (!dry.data.groups?.length) {
+                  setBusy('');
+                  setMsg(en ? 'No duplicate folders found.' : '没有发现重复的会话目录。');
+                  return;
+                }
+                const res = await postJson('/workbuddy/import', { action: 'merge' });
+                setBusy('');
+                if (res.data?.ok) {
+                  setMsg(
+                    (en ? 'Merged ' : '已合并 ') + res.data.groups.length
+                    + (en ? ' groups: moved ' : ' 组：移动 ') + res.data.moved
+                    + (en ? ', renamed ' : '，重命名 ') + res.data.renamed
+                    + (en ? ', removed empty ' : '，删除空目录 ') + res.data.removed
+                    + (res.data.needRestart ? (en ? '. Restart dsh.' : '。重启 dsh 生效。') : ''),
+                  );
+                  void load();
+                } else {
+                  setMsg((en ? 'Merge failed: ' : '合并失败：') + (res.data?.error || res.status));
+                }
+              },
+            }, busy === 'merge' ? (en ? 'Merging…' : '合并中…') : (en ? 'Merge duplicate folders' : '整理重复目录'))),
           pickedList.length
             ? h('p', { className: 'wb-note' },
               (en ? 'Will import ' : '将导入 ') + pickedList.length

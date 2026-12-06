@@ -15,7 +15,7 @@ import { writeFileSync } from 'node:fs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
-import { importSessions, listWorkBuddySessions } from './workbuddy-import.mjs';
+import { importSessions, listWorkBuddySessions, mergeDuplicateSessionDirs } from './workbuddy-import.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
@@ -1158,6 +1158,20 @@ export function createRouteTable(deps) {
           if (readOnly(req, res)) return;
 
           const body = await readJsonBody(req);
+
+          /*
+           * body.action === 'merge'：合并重复的会话目录。
+           *
+           * 为什么要这个：dsh 的目录名是 cwd 编码，同一路径的不同写法（盘符
+           * 大小写、斜杠方向、空格）会生成不同目录，历史上已经产生过重复。
+           * mangleCwd 已修（盘符统一大写），但旧目录还在，需要一次性合并。
+           */
+          if (body?.action === 'merge') {
+            const merged = mergeDuplicateSessionDirs({ dryRun: body?.dryRun === true });
+            log(`会话目录合并 ${body?.dryRun ? '(dry-run) ' : ''}组 ${merged.groups.length} / 移动 ${merged.moved} / 删除 ${merged.removed}`);
+            return sendJson(res, 200, { ok: true, ...merged, needRestart: body?.dryRun !== true && (merged.moved > 0 || merged.renamed > 0) });
+          }
+
           const result = importSessions({
             sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds.map(String) : undefined,
             cwd: body?.cwd ? String(body.cwd) : undefined,

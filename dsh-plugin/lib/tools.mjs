@@ -13,6 +13,7 @@ import {
   WB_PROJECTS,
   importSessions,
   listWorkBuddySessions,
+  mergeDuplicateSessionDirs,
 } from './workbuddy-import.mjs';
 
 /** 把一次调用包装成 TextBlock 数组。 */
@@ -1187,8 +1188,8 @@ export function createTools(deps) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'import'],
-          description: 'list=只盘点不写盘；import=执行导入。',
+          enum: ['list', 'import', 'merge'],
+          description: 'list=只盘点不写盘；import=执行导入；merge=合并重复的会话目录。',
         },
         sessionIds: {
           type: 'array',
@@ -1280,7 +1281,33 @@ export function createTools(deps) {
         return lines.join('\n');
       }
 
-      return `未知 action：${action}（支持 list / import）`;
+      if (action === 'merge') {
+        const result = mergeDuplicateSessionDirs({ dryRun: Boolean(args?.dryRun) });
+        if (!result.groups.length) {
+          return '没有发现重复的会话目录（每个工作目录只对应一个文件夹）。';
+        }
+        const lines = [
+          `${args?.dryRun ? '[试运行] ' : ''}发现 ${result.groups.length} 组重复目录：`,
+        ];
+        for (const g of result.groups) {
+          lines.push('');
+          lines.push(`  保留：${g.target}（${g.targetSessions} 个会话）`);
+          for (const s of g.sources) {
+            const what = s.action === 'remove-empty' ? '空目录，删除'
+              : s.action === 'rename' ? `会话 ${s.session} 重名，另存为 ${s.to}`
+                : `会话 ${s.session} 移入`;
+            lines.push(`  合并：${s.name} → ${what}`);
+          }
+        }
+        if (!args?.dryRun) {
+          lines.push('');
+          lines.push(`合计：移动 ${result.moved}，重命名 ${result.renamed}，删除空目录 ${result.removed}。`);
+          lines.push('**重启 dsh 之后**会话列表才会更新。');
+        }
+        return lines.join('\n');
+      }
+
+      return `未知 action：${action}（支持 list / import / merge）`;
     },
   });
 
