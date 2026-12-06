@@ -1140,22 +1140,23 @@ export function createRouteTable(deps) {
              *
              * 原因：登录文件里 4 个账号有 3 个的 nickname 被 AtRest 加密成
              * `{$wbEncrypted:1, envelope:"…"}`，我们这边没密钥解不开 ——
-             * 直接读会得到 [object Object]。桥有密钥，`/v1/checkin/accounts`
-             * 返回的已经是解密后的明文（实测：参樟 / ianzhyh / 176****0068 / …）。
+             * 直接读会得到 [object Object]（实测踩过）。桥有密钥。
+             *
+             * 用 `/v1/accounts/names` 而不是 `/v1/checkin/accounts`：
+             * 后者会逐个打上游拿签到状态，十几秒还可能超时；这里只需要昵称。
              *
              * 桥没跑或读失败时不阻塞：退回登录文件里的明文（通常只有 1 个），
              * 再退回 uid 短码。
              */
             let nicknames = new Map();
             try {
-              const acc = await client.checkinAccounts();
-              for (const a of acc?.accounts || []) {
-                const uid = String(a.userId || a.uid || '');
-                const nick = String(a.nickname || '').trim();
-                if (uid && nick) nicknames.set(uid, nick);
+              const names = await client.accountNames();
+              for (const [uid, nick] of Object.entries(names?.names || {})) {
+                const v = String(nick || '').trim();
+                if (uid && v) nicknames.set(String(uid), v);
               }
             } catch {
-              nicknames = readAccountNicknames();
+              /* 桥没跑：走下面兜底 */
             }
             if (!nicknames.size) nicknames = readAccountNicknames();
 

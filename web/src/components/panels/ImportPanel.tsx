@@ -34,6 +34,7 @@ interface ImportUser {
   shortId: string;
   nickname: string;
   displayName: string;
+  isLocalOnly?: boolean;
   groups: ImportGroup[];
 }
 
@@ -134,7 +135,7 @@ export function ImportPanel() {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/workbuddy/import');
+      const res = await fetch('/api/import');
       const json = (await res.json()) as ImportIndex;
       if (json?.ok) setData(json);
       else setError(json?.error || `HTTP ${res.status}`);
@@ -227,7 +228,7 @@ export function ImportPanel() {
     setBusy(true);
     setMsg('');
     try {
-      const res = await fetch('/workbuddy/import', {
+      const res = await fetch('/api/import', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ ...body, ...(force ? { force: true } : {}) }),
@@ -315,7 +316,7 @@ export function ImportPanel() {
           checkDisabled={!selectable.length}
           meta={`${g.count}${t(' 个 · ', ' · ')}${g.msgs}${t(' 条', ' msgs')}`}
         >
-          <span className="wb-imp-name">
+          <span className="wb-imp-name" title={g.cwd}>
             <FolderOpen className="h-[12px] w-[12px] shrink-0 opacity-60" strokeWidth={1.8} />
             {g.cwd || t('(未知目录)', '(unknown)')}
           </span>
@@ -355,10 +356,12 @@ export function ImportPanel() {
             </button>
           }
         >
+          {/* 昵称优先显示 —— 用户认不出 UUID */}
           <span className="wb-imp-user-name">
             <Users className="h-[12px] w-[12px] shrink-0 opacity-60" strokeWidth={1.8} />
-            {u.displayName || t('(未知账号)', '(unknown account)')}
+            {u.isLocalOnly ? t('本机数据', 'Local only') : (u.displayName || t('(未知账号)', '(unknown account)'))}
           </span>
+          {/* 有昵称时把 uid 短码降级成淡色小标签，便于对照 */}
           {u.nickname && u.shortId ? <span className="wb-imp-uid">{u.shortId}</span> : null}
         </TwistRow>
         {isOpen ? <div className="wb-imp-groups">{u.groups.map((g) => renderGroup(g, c.clientId, u.userId))}</div> : null}

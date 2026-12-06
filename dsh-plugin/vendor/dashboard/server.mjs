@@ -68,6 +68,8 @@ import {
 import { effectiveAuthFile, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
+import { detectClients, groupByClientAndUser, importSessions, listWorkBuddySessions } from '../dsh-plugin/lib/workbuddy-import.mjs';
+import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
 /*
  * 用量上限（跨账号）—— **与 dsh 插件共用一份规则**。
  *
@@ -1792,6 +1794,78 @@ const server = createServer(async (req, res) => {
         responsesFastModel: config.bridge.responsesFastModel,
         models: details.map((m) => m.id),
         modelDetails: details,
+      });
+      return;
+    }
+
+    /*
+     * 对话导入（控制台版）。
+     *
+     * 为什么要单独一条：控制台是**独立 HTTP 服务**（本文件），只认 `/api/*`。
+     * 插件侧的 `/workbuddy/import` 是 dsh 宿主路由，控制台前端请求不到 ——
+     * 开发时忘了这点，前端直接吃了 404。
+     *
+     * 逻辑复用 dsh-plugin/lib/workbuddy-import.mjs，不重复实现。
+     */
+    if (route === '/api/import' && req.method === 'GET') {
+      const list = listWorkBuddySessions();
+
+      /*
+       * 账号昵称：优先问桥（它解密了 AtRest 信封），拿不到再读登录文件。
+       *
+       * 本机实测 4 个账号有 3 个的 nickname 被加密成 {$wbEncrypted:1,…}，
+       * 直接读登录文件会得到 [object Object] 或干脆空。
+       *
+       * 用 /v1/accounts/names（纯本地、几十毫秒）而不是 /v1/checkin/accounts
+       * （后者逐个打上游拿签到状态，十几秒）。
+       */
+      let nicknames = new Map();
+      try {
+        const upstream = await fetch(`${config.bridge.url}/v1/accounts/names`, {
+          headers: { Authorization: `Bearer ${config.bridge.token}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const acc = await upstream.json().catch(() => null);
+        for (const [uid, nick] of Object.entries(acc?.names || {})) {
+          const v = String(nick || '').trim();
+          if (uid && v) nicknames.set(String(uid), v);
+        }
+      } catch {
+        /* 桥没跑：忽略，下面退回登录文件 */
+      }
+      if (!nicknames.size) nicknames = readAccountNicknames();
+
+      const clients = groupByClientAndUser(list, nicknames);
+      sendJson(res, 200, {
+        ok: true,
+        total: list.length,
+        imported: list.filter((s) => s.exists).length,
+        clients,
+        detected: detectClients(),
+      });
+      return;
+    }
+
+    if (route === '/api/import' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch {
+        body = {};
+      }
+      const result = importSessions({
+        sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds.map(String) : undefined,
+        cwd: body?.cwd ? String(body.cwd) : undefined,
+        clientId: body?.clientId ? String(body.clientId) : undefined,
+        userId: body?.userId ? String(body.userId) : undefined,
+        force: body?.force === true,
+        dryRun: body?.dryRun === true,
+        minMsgs: Number.isFinite(Number(body?.minMsgs)) ? Number(body.minMsgs) : 1,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        ...result,
+        needRestart: body?.dryRun !== true && result.imported > 0,
       });
       return;
     }

@@ -774,6 +774,15 @@ summary:focus-visible,
 /*
  * 三级折叠：客户端 → 账号 → 项目 → 会话。
  * 层级靠左侧竖线 + 缩进区分，不靠颜色（深色/浅色主题都能看清）。
+ *
+ * ## 排版要点（第一版踩过的坑）
+ *
+ * 截图里「C:\Users\Ian\WorkBuddy」和「5 / 3301 条」被折成了两行 ——
+ * 因为 `.wb-imp-head` 用了 `flex-wrap: wrap`，窄一点就把 meta 挤下去。
+ *
+ * 现在：**行内不换行**（`flex-wrap: nowrap`），meta 用 `flex:0 0 auto`
+ * 钉在右侧，名字 `flex:1 1 auto` + 省略号。名字再长也只是截断，
+ * 不会把整行撑成两行。
  */
 
 .wb-imp-desc {
@@ -940,78 +949,13 @@ summary:focus-visible,
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.wb-imp-users {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: 4px 6px 8px 10px;
-}
 
-/* ── 账号块：左侧竖线表明归属 ── */
-.wb-imp-user {
-  border-left: 2px solid var(--border);
-  padding: 2px 0 2px 10px;
-  margin: 4px 0 0;
-}
-.wb-imp-user > .wb-imp-head {
-  padding: 5px 4px;
-  border-radius: 7px;
-}
-.wb-imp-user > .wb-imp-head:hover {
-  background: var(--surface-hover);
-}
-.wb-imp-user-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.wb-imp-uid {
-  flex: 0 0 auto;
-  margin-left: 6px;
-  padding: 1px 5px;
-  border-radius: 5px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  background: var(--surface-muted);
-  color: var(--faint);
-}
-.wb-imp-groups {
-  padding-left: 8px;
-}
-
-/* ── 项目层 ── */
-.wb-imp-group {
-  margin: 2px 0 0;
-}
-.wb-imp-group > .wb-imp-head {
-  padding: 3px 4px;
-  border-radius: 6px;
-}
-.wb-imp-group > .wb-imp-head:hover {
-  background: var(--surface-hover);
-}
-.wb-imp-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--muted);
-}
-
-/* ── 共用行布局 ── */
+/* ── 共用行布局：**不换行**，名字截断、meta 靠右 ── */
 .wb-imp-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   min-width: 0;
 }
 .wb-imp-check {
@@ -1043,6 +987,7 @@ summary:focus-visible,
   cursor: pointer;
 }
 .wb-imp-caret {
+  flex: 0 0 auto;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
   color: var(--faint);
 }
@@ -1050,13 +995,78 @@ summary:focus-visible,
   transform: rotate(90deg);
 }
 .wb-imp-meta {
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 0 0 auto;
   font-size: 11px;
+  white-space: nowrap;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 账号块：左侧竖线表明归属 ── */
+.wb-imp-users {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 4px 6px 8px 10px;
+}
+.wb-imp-user {
+  border-left: 2px solid var(--border);
+  padding: 2px 0 2px 10px;
+  margin: 4px 0 0;
+}
+.wb-imp-user > .wb-imp-head {
+  padding: 5px 6px;
+  border-radius: 7px;
+}
+.wb-imp-user > .wb-imp-head:hover {
+  background: var(--surface-hover);
+}
+.wb-imp-user-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.wb-imp-uid {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  background: var(--surface-muted);
   color: var(--faint);
+}
+
+/* ── 项目层 ── */
+.wb-imp-groups {
+  padding-left: 8px;
+}
+.wb-imp-group {
+  margin: 2px 0 0;
+}
+.wb-imp-group > .wb-imp-head {
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.wb-imp-group > .wb-imp-head:hover {
+  background: var(--surface-hover);
+}
+.wb-imp-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
 }
 
 /* ── 会话行 ── */
@@ -1064,7 +1074,7 @@ summary:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 1px;
-  margin: 2px 0 4px 18px;
+  margin: 2px 0 4px 20px;
 }
 .wb-imp-row {
   display: flex;
@@ -1094,6 +1104,7 @@ summary:focus-visible,
   font-size: 11px;
   white-space: nowrap;
   color: var(--faint);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 窄屏：统计条改两列 */
@@ -1103,5 +1114,9 @@ summary:focus-visible,
   }
   .wb-imp-actions .wb-imp-input {
     flex: 1 1 100%;
+  }
+  /* 窄屏下按钮文字收成图标，避免把行挤爆 */
+  .wb-imp-btn.sm {
+    padding: 0 7px;
   }
 }

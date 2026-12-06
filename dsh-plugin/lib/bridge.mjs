@@ -270,6 +270,17 @@ export class BridgeClient {
     return this.#json('/v1/checkin/accounts', { signal, timeoutMs: 60000 });
   }
 
+  /**
+   * 本机账号的 uid → 昵称（**纯本地**，不解上游）。
+   *
+   * 与 `checkinAccounts` 的区别：那个为了拿签到状态会逐个打上游，十几秒；
+   * 这个只读登录文件并用桥的密钥解开 AtRest 信封，几十毫秒。
+   * 面板要"显示账号名"这种场景用这个。
+   */
+  accountNames({ signal } = {}) {
+    return this.#json('/v1/accounts/names', { signal, timeoutMs: 10000 });
+  }
+
   /** 多账号一次性领取（逐个串行，四个账号约十几秒 —— 超时给足）。 */
   checkinAll({ signal } = {}) {
     return this.#json('/v1/checkin/all', { method: 'POST', signal, timeoutMs: 120000 });

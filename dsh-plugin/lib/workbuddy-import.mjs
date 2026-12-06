@@ -660,12 +660,19 @@ export function groupByClientAndUser(list, nicknames = new Map()) {
     const uid = s.userId || '';
     if (!client.users.has(uid)) {
       const nick = (nicknames.get(uid) || '').trim();
+      /*
+       * Qoder / Codex 没有「账号」概念（数据里没有 user_id），
+       * 此时 displayName 留空会让面板显示 "(未知账号)" —— 那看起来像出错了。
+       * 给个如实的占位：「本机数据」。
+       */
+      const name = nick || (uid ? uid.slice(0, 8) : '');
       client.users.set(uid, {
         userId: uid,
         shortId: uid ? uid.slice(0, 8) : '',
         nickname: nick,
-        /* 有昵称就显示昵称，没有才退回 uid 短码 —— 面板上不能是一串 UUID */
-        displayName: nick || (uid ? uid.slice(0, 8) : ''),
+        displayName: name,
+        /* 没有账号体系时，面板显示这个本地化占位 */
+        isLocalOnly: !uid,
         groups: new Map(),
       });
     }
@@ -696,6 +703,7 @@ export function groupByClientAndUser(list, nicknames = new Map()) {
         shortId: u.shortId,
         nickname: u.nickname,
         displayName: u.displayName,
+        isLocalOnly: u.isLocalOnly === true,
         groups: [...u.groups.values()].sort((a, b) => b.count - a.count),
       }))
       .sort((a, b) => {

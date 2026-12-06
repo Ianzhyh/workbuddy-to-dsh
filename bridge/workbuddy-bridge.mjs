@@ -15338,6 +15338,73 @@ if (url.pathname === '/v1/quota') {
      * 账号在磁盘上没有第二份。这三个接口让"丢掉的客户端账号"能自己回来。
      * 响应里**永不含任何令牌**（存档是原样复制，重建后的凭据只写进登录文件）。
      */
+    /*
+     * `GET /v1/accounts/names` —— 纯本地的「uid → 昵称」表。
+     *
+     * 为什么需要独立一条：`/v1/checkin/accounts` 会**逐个打上游**（为了拿签到
+     * 状态），耗时十几秒。而「导入对话」只需要昵称来做展示 —— 为了显示个名字
+     * 等十几秒（还可能超时）不值得。
+     *
+     * 这里只做本地解密：读登录文件里的 account / allAccounts，用已有的
+     * openAuthField 解开 `{$wbEncrypted:1, envelope}`。不解密就拿不到真名
+     * （实测 4 个账号有 3 个是加密的）。
+     *
+     * 响应里**只有 uid 与昵称**，不含任何令牌。
+     */
+    if (url.pathname === '/v1/accounts/names') {
+      const names = {};
+      try {
+        /*
+         * 不经过 readStoredAuth：它只返回派生的令牌字段（source/access/expiresAt…），
+         * 把 account 那一层丢掉了。这里直接读原始文件。
+         *
+         * **要扫整个登录目录**，不能只读 AUTH_PATH —— 当前登录文件只有正在用的
+         * 那个账号；历史上登录过的还在同目录的其它 .info 快照里（实测 4 个账号
+         * 只有 1 个在当前文件里）。
+         */
+        const files = [];
+        try {
+          for (const dir of AUTH_DIRS) {
+            if (!dir) continue;
+            let list;
+            try {
+              list = readdirSync(dir);
+            } catch {
+              continue;
+            }
+            for (const f of list) {
+              if (f.endsWith('.info') && !f.includes('.observation.')) files.push(join(dir, f));
+            }
+          }
+        } catch { /* 目录读不到 */ }
+        /* 当前文件排最后（优先用它的值） */
+        if (!files.includes(AUTH_PATH)) files.push(AUTH_PATH);
+
+        for (const file of files) {
+          let raw;
+          try {
+            raw = JSON.parse(readFileSync(file, 'utf8'));
+          } catch {
+            continue; // 加密的 / 坏文件
+          }
+          const candidates = [raw.account, ...Object.values(raw.allAccounts || {})];
+          for (const a of candidates) {
+            if (!a) continue;
+            const uid = String(a.uid || a.userId || a.uin || '');
+            if (!uid) continue;
+            let nick = '';
+            try {
+              nick = String((await openAuthField(a.nickname, 'nickname')) || '').trim();
+            } catch {
+              nick = '';
+            }
+            if (nick && !names[uid]) names[uid] = nick;
+          }
+        }
+      } catch { /* 读不到就返回空表，调用方自行退回 */ }
+      return json(res, 200, { ok: true, names, count: Object.keys(names).length });
+    }
+
     if (url.pathname === '/v1/accounts/archive') {
       if (req.method === 'GET') {
         return json(res, 200, {
