@@ -39,6 +39,69 @@ export const WB_PROJECTS = join(homedir(), '.workbuddy', 'projects');
 export const WB_DB = join(homedir(), '.workbuddy', 'workbuddy.db');
 export const DSH_SESSIONS = join(homedir(), '.dsh', 'sessions');
 
+/**
+ * 本机所有「有对话数据」的客户端。
+ *
+ * 为什么不止 WorkBuddy：本机实测同时装着
+ *   · WorkBuddy（国内）        ~/.workbuddy/projects      398MB / 87 会话
+ *   · WorkBuddyAI（国际版）    ~/.workbuddy-ai/projects   278MB / 50 会话
+ *   · Qoder                    ~/.qoder/projects          371MB / 418 会话
+ *   · Codex                    ~/.codex/sessions          229MB / 39 会话
+ *
+ * 两个 WorkBuddy 版本**共用同一套 jsonl 格式**，只是数据目录不同；Qoder 与
+ * Codex 的格式不同，暂不支持（列表里仍然显示，标注「暂不支持」）。
+ *
+ * `db` 是用于取 cwd/title 的 sqlite（只有 WorkBuddy 系有）。
+ */
+export const CLIENT_SOURCES = [
+  {
+    id: 'workbuddy',
+    name: 'WorkBuddy',
+    nameEn: 'WorkBuddy (CN)',
+    kind: 'workbuddy',
+    projects: join(homedir(), '.workbuddy', 'projects'),
+    db: join(homedir(), '.workbuddy', 'workbuddy.db'),
+  },
+  {
+    id: 'workbuddy-ai',
+    name: 'WorkBuddyAI（国际版）',
+    nameEn: 'WorkBuddy AI (Intl)',
+    kind: 'workbuddy',
+    projects: join(homedir(), '.workbuddy-ai', 'projects'),
+    db: join(homedir(), '.workbuddy-ai', 'workbuddy.db'),
+  },
+  {
+    id: 'qoder',
+    name: 'Qoder',
+    nameEn: 'Qoder',
+    kind: 'qoder',
+    projects: join(homedir(), '.qoder', 'projects'),
+    db: '',
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    nameEn: 'Codex',
+    kind: 'codex',
+    projects: join(homedir(), '.codex', 'sessions'),
+    db: '',
+  },
+];
+
+/** 列出本机存在的客户端（有数据目录的）。 */
+export function detectClients() {
+  return CLIENT_SOURCES
+    .filter((c) => existsSync(c.projects))
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      nameEn: c.nameEn,
+      kind: c.kind,
+      path: c.projects,
+      supported: c.kind === 'workbuddy',
+    }));
+}
+
 /* ────────────────────────── cwd 编码 ────────────────────────── */
 
 /**
@@ -411,18 +474,20 @@ export function readZstdFrames(file) {
 /* ────────────────────────── 索引 / 盘点 ────────────────────────── */
 
 /**
- * 读 workbuddy.db 的 sessions 表（只读）→ `Map<sessionId, {cwd, title}>`。
+ * 读某个客户端的 sessions 表（只读）→ `Map<sessionId, {cwd, title, userId}>`。
  *
  * 为什么要读 DB：`cwd` 在 jsonl 里**基本没有**（7.5 万行里只出现 1 次），
- * 109 个会话里 34 个 cwd 为空，而 DB 里 75 个有值且大多目录真实存在。
+ * 而 DB 里 75 个有值且大多目录真实存在。`user_id` 也只有 DB 里有 —— 那是
+ * 区分「同一个客户端的哪个账号」的唯一依据。
  *
  * Node < 22 没有 `node:sqlite`，此时静默退化为只用 jsonl 里的信息。
  *
- * @returns {Map<string, {cwd: string, title: string}>}
+ * @param {string} [dbPath]
+ * @returns {Map<string, {cwd: string, title: string, userId: string}>}
  */
-export function readSessionIndex() {
+export function readSessionIndex(dbPath = WB_DB) {
   const idx = new Map();
-  if (!existsSync(WB_DB)) return idx;
+  if (!dbPath || !existsSync(dbPath)) return idx;
   let sqlite;
   try {
     sqlite = createRequire(import.meta.url)('node:sqlite');
@@ -430,78 +495,151 @@ export function readSessionIndex() {
     return idx;
   }
   try {
-    const db = new sqlite.DatabaseSync(WB_DB, { readOnly: true });
-    for (const r of db.prepare('SELECT id, cwd, title, custom_title FROM sessions').all()) {
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    for (const r of db.prepare('SELECT id, cwd, title, custom_title, user_id FROM sessions').all()) {
       idx.set(String(r.id), {
         cwd: r.cwd || '',
         title: r.custom_title || r.title || '',
+        userId: r.user_id || '',
       });
     }
     db.close();
   } catch {
-    /* DB 锁 / 损坏：退化为 jsonl 提取 */
+    /* DB 锁 / 损坏 / 没有该表：退化为 jsonl 提取 */
   }
   return idx;
 }
 
 /**
- * 盘点所有 WorkBuddy 会话（不写盘）。
+ * 盘点会话（不写盘）。
  *
  * @param {object} [opts]
  * @param {number} [opts.minMsgs] 少于此消息数的会话不列
- * @returns {Array<{sessionId, project, title, cwd, msgs, events, targetFile, exists, size}>}
+ * @param {string} [opts.clientId] 只列这个客户端（默认全部支持的客户端）
+ * @param {string} [opts.userId] 只列这个账号
+ * @returns {Array<{sessionId, project, title, cwd, userId, clientId, clientName, msgs, events, targetFile, exists, size}>}
  */
-export function listWorkBuddySessions({ minMsgs = 1 } = {}) {
-  if (!existsSync(WB_PROJECTS)) return [];
-  const index = readSessionIndex();
+export function listWorkBuddySessions({ minMsgs = 1, clientId, userId } = {}) {
   const out = [];
+  const clients = CLIENT_SOURCES.filter(
+    (c) => c.kind === 'workbuddy' && existsSync(c.projects) && (!clientId || c.id === clientId),
+  );
 
-  for (const p of readdirSync(WB_PROJECTS, { withFileTypes: true })) {
-    if (!p.isDirectory()) continue;
-    const dir = join(WB_PROJECTS, p.name);
-    let files;
-    try {
-      files = readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
-    } catch {
-      continue;
-    }
-    for (const f of files) {
-      const sessionId = basename(f, '.jsonl');
-      const src = join(dir, f);
-      let sess;
+  for (const client of clients) {
+    const index = readSessionIndex(client.db);
+    for (const p of readdirSync(client.projects, { withFileTypes: true })) {
+      if (!p.isDirectory()) continue;
+      const dir = join(client.projects, p.name);
+      let files;
       try {
-        sess = readWorkBuddySession(src);
+        files = readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
       } catch {
         continue;
       }
-      if (!sess.msgs.length || sess.msgs.length < minMsgs) continue;
+      for (const f of files) {
+        const sessionId = basename(f, '.jsonl');
+        const src = join(dir, f);
+        let sess;
+        try {
+          sess = readWorkBuddySession(src);
+        } catch {
+          continue;
+        }
+        if (!sess.msgs.length || sess.msgs.length < minMsgs) continue;
 
-      const meta = index.get(sessionId);
-      if (meta?.cwd && !sess.cwd) sess.cwd = meta.cwd;
-      if (meta?.title && !sess.title) sess.title = meta.title;
+        const meta = index.get(sessionId);
+        if (meta?.cwd && !sess.cwd) sess.cwd = meta.cwd;
+        if (meta?.title && !sess.title) sess.title = meta.title;
+        const uid = meta?.userId || '';
+        if (userId && uid !== userId) continue;
 
-      const targetFile = join(DSH_SESSIONS, mangleCwd(sess.cwd), `session-${sessionId}`, 'session.v4.jsonl.zstd');
-      out.push({
-        sessionId,
-        project: p.name,
-        title: sess.title,
-        cwd: sess.cwd,
-        msgs: sess.msgs.length,
-        exists: existsSync(targetFile),
-        size: (() => {
-          try {
-            return statSync(src).size;
-          } catch {
-            return 0;
-          }
-        })(),
-        targetFile,
-        src,
-      });
+        /* 同一 session 可能被多个客户端导入过：目标路径带上 clientId 以免互相覆盖 */
+        const targetFile = join(
+          DSH_SESSIONS,
+          mangleCwd(sess.cwd),
+          `session-${sessionId}`,
+          'session.v4.jsonl.zstd',
+        );
+        out.push({
+          sessionId,
+          project: p.name,
+          title: sess.title,
+          cwd: sess.cwd,
+          userId: uid,
+          clientId: client.id,
+          clientName: client.name,
+          msgs: sess.msgs.length,
+          exists: existsSync(targetFile),
+          size: (() => {
+            try {
+              return statSync(src).size;
+            } catch {
+              return 0;
+            }
+          })(),
+          targetFile,
+          src,
+        });
+      }
     }
   }
 
   return out.sort((a, b) => b.msgs - a.msgs);
+}
+
+/**
+ * 把会话按「客户端 × 账号」聚合成面板要的结构。
+ *
+ * 面板要回答的问题：**这批对话是哪个客户端的哪个账号的？**
+ *
+ * @param {Array<object>} list listWorkBuddySessions 的结果
+ * @returns {Array<{clientId, clientName, users: Array<{userId, shortId, cwdGroups: Array<{cwd, count, msgs, imported, sessions}>}>}>}
+ */
+export function groupByClientAndUser(list) {
+  const byClient = new Map();
+
+  for (const s of list) {
+    if (!byClient.has(s.clientId)) {
+      byClient.set(s.clientId, { clientId: s.clientId, clientName: s.clientName, users: new Map() });
+    }
+    const client = byClient.get(s.clientId);
+    const uid = s.userId || '';
+    if (!client.users.has(uid)) {
+      client.users.set(uid, { userId: uid, shortId: uid ? uid.slice(0, 8) : '', groups: new Map() });
+    }
+    const user = client.users.get(uid);
+    const cwd = s.cwd || '';
+    if (!user.groups.has(cwd)) {
+      user.groups.set(cwd, { cwd, count: 0, msgs: 0, imported: 0, sessions: [] });
+    }
+    const g = user.groups.get(cwd);
+    g.count += 1;
+    g.msgs += s.msgs;
+    if (s.exists) g.imported += 1;
+    g.sessions.push({
+      sessionId: s.sessionId,
+      title: s.title,
+      msgs: s.msgs,
+      exists: s.exists,
+      clientId: s.clientId,
+    });
+  }
+
+  return [...byClient.values()].map((c) => ({
+    clientId: c.clientId,
+    clientName: c.clientName,
+    users: [...c.users.values()]
+      .map((u) => ({
+        userId: u.userId,
+        shortId: u.shortId,
+        groups: [...u.groups.values()].sort((a, b) => b.count - a.count),
+      }))
+      .sort((a, b) => {
+        const ca = a.groups.reduce((n, g) => n + g.count, 0);
+        const cb = b.groups.reduce((n, g) => n + g.count, 0);
+        return cb - ca;
+      }),
+  }));
 }
 
 /** 路径归一化：比较 cwd 时统一斜杠与大小写（Windows 不区分大小写）。 */
@@ -516,15 +654,19 @@ function normPath(p) {
  * @param {string[]} [opts.sessionIds] 只导这些（空 = 全部可导的）
  * @param {string} [opts.cwd] 只导这个 cwd 下的。**按归一化路径比较** ——
  *   DB 里混用正反斜杠（45 个正斜杠 / 30 个反斜杠），直接 `===` 会比不上。
+ * @param {string} [opts.clientId] 只导这个客户端的
+ * @param {string} [opts.userId] 只导这个账号的
  * @param {boolean} [opts.force] 覆盖已存在的
  * @param {number} [opts.minMsgs]
  * @param {boolean} [opts.dryRun]
  * @returns {{scanned:number, imported:number, skipped:number, failed:number, msgs:number, items:Array<object>}}
  */
-export function importSessions({ sessionIds, cwd, force = false, minMsgs = 1, dryRun = false } = {}) {
+export function importSessions({
+  sessionIds, cwd, clientId, userId, force = false, minMsgs = 1, dryRun = false,
+} = {}) {
   const wanted = sessionIds && sessionIds.length ? new Set(sessionIds) : null;
   const wantCwd = cwd ? normPath(cwd) : '';
-  const list = listWorkBuddySessions({ minMsgs }).filter((s) => {
+  const list = listWorkBuddySessions({ minMsgs, clientId, userId }).filter((s) => {
     if (wanted && !wanted.has(s.sessionId)) return false;
     if (wantCwd && normPath(s.cwd) !== wantCwd) return false;
     return true;

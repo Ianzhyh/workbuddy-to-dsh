@@ -15,7 +15,7 @@ import { writeFileSync } from 'node:fs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
-import { importSessions, listWorkBuddySessions, mergeDuplicateSessionDirs } from './workbuddy-import.mjs';
+import { detectClients, groupByClientAndUser, importSessions, listWorkBuddySessions, mergeDuplicateSessionDirs } from './workbuddy-import.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
@@ -1130,27 +1130,19 @@ export function createRouteTable(deps) {
       async handler(req, res) {
         try {
           if (req.method === 'GET') {
-            const list = listWorkBuddySessions();
-            const groups = new Map();
-            for (const s of list) {
-              const key = s.cwd || '(未知)';
-              if (!groups.has(key)) groups.set(key, { cwd: key, count: 0, msgs: 0, imported: 0, sessions: [] });
-              const g = groups.get(key);
-              g.count += 1;
-              g.msgs += s.msgs;
-              if (s.exists) g.imported += 1;
-              g.sessions.push({
-                sessionId: s.sessionId,
-                title: s.title,
-                msgs: s.msgs,
-                exists: s.exists,
-              });
-            }
+            const url = new URL(req.url, 'http://127.0.0.1');
+            const clientId = url.searchParams.get('client') || '';
+            const list = listWorkBuddySessions({ clientId: clientId || undefined });
+            const clients = groupByClientAndUser(list);
+            /* 也把本机装了但还不支持的客户端报出来（Qoder / Codex），
+               免得用户以为"没检测到" */
+            const detected = detectClients();
             return sendJson(res, 200, {
               ok: true,
               total: list.length,
               imported: list.filter((s) => s.exists).length,
-              groups: [...groups.values()].sort((a, b) => b.count - a.count),
+              clients,
+              detected,
             });
           }
 

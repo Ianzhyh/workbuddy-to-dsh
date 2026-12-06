@@ -267,3 +267,73 @@ test('mergeDuplicateSessionDirs：dry-run 不修改磁盘', () => {
   assert.equal(after, before, 'dry-run 不能增删目录');
   assert.ok(Array.isArray(r.groups), '应返回 groups 数组');
 });
+
+/* ── 客户端 × 账号分区 ── */
+
+test('CLIENT_SOURCES：至少覆盖 WorkBuddy 与 WorkBuddyAI（国内+国际）', () => {
+  /*
+   * 本机实测两个版本都在：
+   *   ~/.workbuddy/projects      WorkBuddy（国内）
+   *   ~/.workbuddy-ai/projects   WorkBuddyAI（国际）
+   * 两者共用同一套 jsonl 格式，只是目录不同 —— 面板必须能分别列出，
+   * 否则用户分不清"这批对话是哪个客户端的"。
+   */
+  const ids = mod.CLIENT_SOURCES.map((c) => c.id);
+  assert.ok(ids.includes('workbuddy'), '必须有 WorkBuddy（国内）');
+  assert.ok(ids.includes('workbuddy-ai'), '必须有 WorkBuddyAI（国际）');
+  for (const c of mod.CLIENT_SOURCES) {
+    assert.ok(c.projects, `${c.id} 应有 projects 路径`);
+    assert.ok(c.kind, `${c.id} 应有 kind`);
+  }
+});
+
+test('detectClients：只列本机真实存在的客户端，并标注是否支持', () => {
+  const list = mod.detectClients();
+  assert.ok(Array.isArray(list));
+  for (const c of list) {
+    assert.ok(c.path, `${c.id} 应有 path`);
+    assert.equal(typeof c.supported, 'boolean', `${c.id} 应有 supported 布尔值`);
+    /* 存在性：列出来的路径必须真的存在 */
+    assert.ok(readdirSync(c.path), `${c.name} 的路径应可读：${c.path}`);
+  }
+});
+
+test('groupByClientAndUser：按客户端 → 账号分层，账号带短 id', () => {
+  const list = mod.listWorkBuddySessions();
+  const grouped = mod.groupByClientAndUser(list);
+
+  assert.ok(grouped.length > 0, '应有分组');
+  for (const c of grouped) {
+    assert.ok(c.clientId, 'client 应有 id');
+    assert.ok(c.clientName, 'client 应有展示名');
+    assert.ok(Array.isArray(c.users), 'client 应有 users 数组');
+    for (const u of c.users) {
+      /* 账号短 id：有 uid 时取前 8 位，无 uid 为空串 */
+      assert.equal(u.shortId, u.userId ? u.userId.slice(0, 8) : '');
+      for (const g of u.groups) {
+        assert.ok(g.cwd !== undefined, 'group 应有 cwd');
+        assert.equal(g.sessions.length, g.count, 'sessions 长度应等于 count');
+      }
+    }
+  }
+
+  /* 会话总数守恒：分组前后不能丢 */
+  const totalInGroups = grouped
+    .reduce((n, c) => n + c.users.reduce((m, u) => m + u.groups.reduce((k, g) => k + g.count, 0), 0), 0);
+  assert.equal(totalInGroups, list.length, '分组不能丢失或重复会话');
+});
+
+test('listWorkBuddySessions：clientId / userId 过滤生效', () => {
+  const all = mod.listWorkBuddySessions();
+  if (!all.length) return; // 本机没有数据就跳过
+
+  const first = all[0];
+  const byClient = mod.listWorkBuddySessions({ clientId: first.clientId });
+  assert.ok(byClient.every((s) => s.clientId === first.clientId), 'clientId 过滤应生效');
+  assert.ok(byClient.length <= all.length);
+
+  if (first.userId) {
+    const byUser = mod.listWorkBuddySessions({ userId: first.userId });
+    assert.ok(byUser.every((s) => s.userId === first.userId), 'userId 过滤应生效');
+  }
+});
