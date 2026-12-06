@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+
 /**
  * 测试里起桥时用的端口范围 —— **唯一的端口来源**。
  *
@@ -53,11 +55,79 @@ export const BRIDGE_PORT_MAX = 29999;
  * 注意这只是"挑"，不保证空闲 —— 所以起桥的那一侧仍然要能处理 EADDRINUSE
  * （见 `bridge.test.mjs` 的 `startBridge`：撞上就换端口重试，而不是直接判失败）。
  *
+ * @param {object} [opts]
+ * @param {Iterable<number>} [opts.exclude] 已经撞过的端口，重试时不要重复挑到。
  * @returns {number} 20000–29999 之间的整数
  */
-export function pickBridgePort() {
+export function pickBridgePort({ exclude } = {}) {
   const span = BRIDGE_PORT_MAX - BRIDGE_PORT_MIN + 1;
-  return BRIDGE_PORT_MIN + Math.floor(Math.random() * span);
+  const skip = exclude ? new Set(exclude) : null;
+  /* 排除集最多也就几个，随机重试几步一定能绕开；给个上限避免病态情况死循环。 */
+  for (let i = 0; i < 50; i += 1) {
+    const port = BRIDGE_PORT_MIN + Math.floor(Math.random() * span);
+    if (!skip || !skip.has(port)) return port;
+  }
+  /* 极端退化：顺序找一个没被排除的 */
+  for (let port = BRIDGE_PORT_MIN; port <= BRIDGE_PORT_MAX; port += 1) {
+    if (!skip || !skip.has(port)) return port;
+  }
+  return BRIDGE_PORT_MIN;
+}
+
+/**
+ * 挑一个**当前确实空闲**的端口。
+ *
+ * ## 为什么另开一个函数而不是改 pickBridgePort
+ *
+ * `pickBridgePort` 是同步的，被 19 个测试文件引用；改成异步会全线改签名。
+ * 而"确认空闲"必须真的 bind 一次，只能异步。所以：
+ *
+ *   · `pickBridgePort()`    —— 同步，只挑（老调用方不受影响）
+ *   · `reserveBridgePort()` —— 异步，挑 + 试探 bind 验证空闲
+ *
+ * ## 为什么要真 bind
+ *
+ * `pickBridgePort()` 从 20000–29999 里随机取，**完全不知道那个端口有没有人用**。
+ * 并行跑多个测试文件时，别的用例的打桩上游（`listen(0)`）随时可能占掉它，
+ * 于是 `EADDRINUSE`。实测（v1.24.9 的发版门禁，ubuntu-latest）：
+ *
+ *   Error: listen EADDRINUSE: address already in use 127.0.0.1:24052
+ *
+ * 这里先 `listen(port)` 探一次：能绑上就说明空闲，立刻关掉再返回。
+ * 之后真正起桥有一个极短的 TOCTOU 窗口，但比"完全不知道"好得多 ——
+ * 而且真正起桥那一侧仍需保留撞车重试（见 withBridgePortRetry）。
+ *
+ * @param {object} [opts]
+ * @param {Iterable<number>} [opts.exclude] 已试过的端口
+ * @param {number} [opts.tries] 最多探几个（默认 20）
+ * @returns {Promise<number>} 确认能 bind 的端口
+ */
+export async function reserveBridgePort({ exclude, tries = 20 } = {}) {
+  const tried = new Set(exclude || []);
+  for (let i = 0; i < tries; i += 1) {
+    const port = pickBridgePort({ exclude: tried });
+    tried.add(port);
+    if (await isPortFree(port)) return port;
+  }
+  /* 全被占（极端情况）：退回纯随机，让调用方的重试逻辑兜底 */
+  return pickBridgePort({ exclude });
+}
+
+/**
+ * 探一个端口能否 bind（在 127.0.0.1 上）。
+ *
+ * @param {number} port
+ * @returns {Promise<boolean>}
+ */
+export function isPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => {
+      srv.close(() => resolve(true));
+    });
+    srv.listen(port, '127.0.0.1');
+  });
 }
 
 /**
@@ -74,4 +144,73 @@ export function pickBridgePort() {
  */
 export function isPortInUseError(output) {
   return /EADDRINUSE|EACCES|address already in use|permission denied/i.test(String(output || ''));
+}
+
+/**
+ * 起桥的统一重试包装：撞端口就换一个再来。
+ *
+ * ## 为什么需要它
+ *
+ * `pickBridgePort()` 只是"挑一个大概率空闲的端口"，**不保证真的空闲** ——
+ * 并行跑多个测试文件时，别的用例的打桩上游（`listen(0)`）随时可能占掉它。
+ *
+ * 每个测试文件各写一份重试循环的问题是：**总会漏**。实测（v1.24.9 的发版门禁，
+ * ubuntu-latest）`persist-all.test.mjs` 就漏了，一次撞车直接把 job 判红：
+ *
+ *   Error: listen EADDRINUSE: address already in use 127.0.0.1:24052
+ *     not ok 374 - 桥退出再启动：用量、模型勾选、账号别名、触顶记录都不丢
+ *
+ * 所以收进这里，调用方只关心"给我一个 port，我怎么起桥"。
+ *
+ * ## 用法
+ *
+ * ```js
+ * const { port, child } = await withBridgePortRetry(async (port) => {
+ *   const child = spawn(process.execPath, [BRIDGE], {
+ *     env: { ...process.env, WORKBUDDY_PORT: String(port) },
+ *     stdio: ['ignore', 'pipe', 'pipe'],
+ *   });
+ *   let out = '';
+ *   child.stdout.on('data', (c) => { out += c; });
+ *   child.stderr.on('data', (c) => { out += c; });
+ *   const ready = await waitForHealth(port, { signal: AbortSignal.timeout(20000) });
+ *   if (!ready) {
+ *     child.kill('SIGKILL');
+ *     // 抛出时带上输出，重试判据靠它
+ *     throw new Error(`桥没起来（端口 ${port}）：\n${out.slice(-1500)}`);
+ *   }
+ *   return child;
+ * });
+ * ```
+ *
+ * @template T
+ * @param {(port: number) => Promise<T>} attempt 用给定端口起桥；失败要 throw，
+ *   且错误信息里带上子进程输出（重试判据依赖输出里的 EADDRINUSE）。
+ * @param {object} [opts]
+ * @param {number} [opts.retries] 最多试几次（默认 5）。
+ * @param {(err: Error, port: number, index: number) => void} [opts.onRetry]
+ *   每次准备重试时回调（便于打日志）。
+ * @returns {Promise<T & { port: number }>} attempt 的返回值，额外带上最终用的 port
+ */
+export async function withBridgePortRetry(attempt, { retries = 5, onRetry } = {}) {
+  const tried = new Set();
+  let lastError = null;
+  for (let i = 0; i < retries; i += 1) {
+    const port = pickBridgePort({ exclude: tried });
+    tried.add(port);
+    try {
+      const result = await attempt(port);
+      /* 调用方可能返回对象也可能返回子进程本身，统一挂上 port 方便断言 */
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        return Object.assign(result, { port });
+      }
+      return { value: result, port };
+    } catch (err) {
+      lastError = err;
+      /* 只有"端口问题"才值得重试；配置写错之类换端口也没用，直接抛 */
+      if (!isPortInUseError(String((err && err.message) || err))) throw err;
+      if (onRetry) onRetry(err, port, i + 1);
+    }
+  }
+  throw lastError || new Error('起桥失败（端口重试用尽）');
 }

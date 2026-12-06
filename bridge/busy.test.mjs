@@ -21,7 +21,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -236,7 +236,7 @@ writeFileSync(authFile, JSON.stringify({
   auth: { accessToken: 't', refreshToken: 'r', domain: 'example.invalid', expiresAt: Date.now() + 3_600_000 },
 }));
 const TOKEN = 'busy-test-token';
-const PORT = pickBridgePort();
+const PORT = await reserveBridgePort();
 
 const child = spawn(process.execPath, [join(REPO, 'bridge', 'workbuddy-bridge.mjs')], {
   cwd: dir,

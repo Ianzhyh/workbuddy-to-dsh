@@ -32,7 +32,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -242,7 +242,7 @@ writeFileSync(authFile, JSON.stringify({
  * 两个 pid 相差 300 的倍数就会算出同一个端口；而且 19100+ 这段同样可能撞上
  * 本机正在跑的东西。统一从 `bridge-ports.mjs` 取（12000–19999，避开临时端口段）。
  */
-const bridgePort = pickBridgePort();
+const bridgePort = await reserveBridgePort();
 const child = spawn(process.execPath, [BRIDGE], {
   env: {
     ...process.env,

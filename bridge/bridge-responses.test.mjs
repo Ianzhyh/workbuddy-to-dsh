@@ -25,7 +25,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -363,7 +363,7 @@ writeFileSync(authFile, JSON.stringify({
  * （Linux 32768–60999），而旧写法 `20000 + random()*20000` 正好横跨它 ——
  * 实测撞车过（EADDRINUSE）。理由与取端口规则见 `tools/dev/bridge-ports.mjs`。
  */
-const bridgePort = pickBridgePort();
+const bridgePort = await reserveBridgePort();
 const child = spawn(process.execPath, [BRIDGE], {
   cwd: dir,
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -1117,7 +1117,7 @@ test('未带令牌：401 且不落任何上游请求', async () => {
 async function startBridge(extraEnv = {}) {
   let lastLog = '';
   for (let attempt = 1; attempt <= 5; attempt += 1) {
-    const port = pickBridgePort();
+    const port = await reserveBridgePort();
     const proc = spawn(process.execPath, [BRIDGE], {
       cwd: dir,
       stdio: ['ignore', 'pipe', 'pipe'],

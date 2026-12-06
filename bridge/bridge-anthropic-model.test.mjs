@@ -24,7 +24,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, '..', 'bridge', 'workbuddy-bridge.mjs');
@@ -87,7 +87,7 @@ writeFileSync(authFile, JSON.stringify({
   },
 }));
 
-const bridgePort = pickBridgePort();
+const bridgePort = await reserveBridgePort();
 const child = spawn(process.execPath, [BRIDGE], {
   env: {
     ...process.env,

@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, 'workbuddy-bridge.mjs');
@@ -72,7 +72,7 @@ async function stopBridge(child) {
 }
 
 async function startBridge(env) {
-  const port = pickBridgePort();
+  const port = await reserveBridgePort();
   const child = spawnTracked(process.execPath, [BRIDGE], {
     env: {
       ...process.env,

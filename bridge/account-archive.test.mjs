@@ -32,7 +32,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -134,7 +134,7 @@ async function startBridge({ authDir, authFileName, archiveDir, credDir, credKey
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     lastError = null;
-    const port = pickBridgePort();
+    const port = await reserveBridgePort();
     const child = spawn(process.execPath, [BRIDGE], {
       cwd: authDir,
       stdio: ['ignore', 'pipe', 'pipe'],

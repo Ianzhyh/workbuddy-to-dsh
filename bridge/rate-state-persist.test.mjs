@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // 本文件在 bridge/ 下，桥脚本就在同目录 —— 写成 '..','..' 会跑到仓库根之外
@@ -62,7 +62,7 @@ test.after(async () => {
 
 /** 起一个桥，等到 /health 可读。 */
 async function startBridge(env) {
-  const port = pickBridgePort();
+  const port = await reserveBridgePort();
   const child = spawnTracked(process.execPath, [BRIDGE], {
     env: {
       ...process.env,

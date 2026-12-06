@@ -89,36 +89,68 @@ async function stopBridge(child) {
 
 /* ── 起一个桥（health 可读即就绪；探针失败时带出子进程输出） ── */
 async function startBridge(env, usageFile) {
-  const port = pickBridgePort();
-  const child = spawnTracked(process.execPath, [BRIDGE], {
-    env: {
-      ...process.env,
-      WORKBUDDY_LOCAL_TOKEN: TOKEN,
-      WORKBUDDY_HOST: '127.0.0.1',
-      WORKBUDDY_PORT: String(port),
-      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
-      // 测试卫生：账本指到临时目录（调用方传入），绝不写使用者的真实账本
-      WORKBUDDY_USAGE_FILE: usageFile,
-      WORKBUDDY_AUTO_CHECKIN: '0',
-      ...env,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let out = '';
-  child.stdout.on('data', (c) => { out += c; });
-  child.stderr.on('data', (c) => { out += c; });
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: auth, signal: AbortSignal.timeout(1500) });
-      if (res.status === 200 || res.status === 503) {
-        return { port, baseUrl: `http://127.0.0.1:${port}`, child };
+  /*
+   * 端口撞车要重试，不能一次就判失败。
+   *
+   * `pickBridgePort()` 只是"挑一个大概率空闲的端口"，不保证真的空闲 ——
+   * 同一台机器上并行跑多个测试文件时，别的用例的打桩上游（`listen(0)`）随时
+   * 可能占掉它。实测（v1.24.9 的发版门禁，ubuntu-latest）：
+   *
+   *   Error: listen EADDRINUSE: address already in use 127.0.0.1:24052
+   *     not ok 374 - 桥退出再启动：用量、模型勾选、账号别名、触顶记录都不丢
+   *
+   * `bridge.test.mjs` 的 startBridge 一直是撞了就换端口重试 5 次的，这里漏了。
+   */
+  const attempts = 5;
+  const tried = new Set();
+  let lastError = null;
+
+  for (let i = 0; i < attempts; i += 1) {
+    const port = pickBridgePort({ exclude: tried });
+    tried.add(port);
+    const child = spawnTracked(process.execPath, [BRIDGE], {
+      env: {
+        ...process.env,
+        WORKBUDDY_LOCAL_TOKEN: TOKEN,
+        WORKBUDDY_HOST: '127.0.0.1',
+        WORKBUDDY_PORT: String(port),
+        WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+        // 测试卫生：账本指到临时目录（调用方传入），绝不写使用者的真实账本
+        WORKBUDDY_USAGE_FILE: usageFile,
+        WORKBUDDY_AUTO_CHECKIN: '0',
+        ...env,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { out += c; });
+    const deadline = Date.now() + 20000;
+    let exitedEarly = false;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+      /* 桥自己已经因端口被占退出 —— 别再傻等满 20 秒 */
+      if (child.exitCode !== null || child.signalCode !== null) {
+        exitedEarly = true;
+        break;
       }
-    } catch { /* 还没起来 */ }
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: auth, signal: AbortSignal.timeout(1500) });
+        if (res.status === 200 || res.status === 503) {
+          return { port, baseUrl: `http://127.0.0.1:${port}`, child };
+        }
+      } catch { /* 还没起来 */ }
+    }
+    if (!exitedEarly) {
+      child.kill('SIGKILL');
+      lastError = new Error(`桥没有在 20 秒内起来（端口 ${port}）。子进程输出：\n${out.slice(-2000)}`);
+    } else {
+      lastError = new Error(`桥启动即退出（端口 ${port}）。子进程输出：\n${out.slice(-1500)}`);
+    }
+    /* 只有端口被占才换端口重试；其它失败直接抛，别把真问题掩盖成"重试用尽" */
+    if (!/EADDRINUSE|address already in use/i.test(out)) throw lastError;
   }
-  child.kill('SIGKILL');
-  throw new Error(`桥没有在 20 秒内起来。子进程输出：\n${out.slice(-2000)}`);
+  throw lastError || new Error('桥起不来（端口重试用尽）');
 }
 
 test('桥退出再启动：用量、模型勾选、账号别名、触顶记录都不丢', { timeout: 150_000 }, async () => {

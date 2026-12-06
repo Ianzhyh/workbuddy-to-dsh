@@ -476,6 +476,60 @@ test('起桥的测试必须用 bridge-ports.mjs 取端口（不能落在临时�
 });
 
 /**
+ * 起了桥的测试，**撞端口时必须能换端口重试**。
+ *
+ * ## 为什么单独一条
+ *
+ * 上一条只保证"端口从 bridge-ports.mjs 来"，但 `pickBridgePort()` 明确写着
+ * **只挑不保证空闲**。并行跑多个测试文件时，别的用例的打桩上游（`listen(0)`）
+ * 随时可能占掉刚挑中的那个。
+ *
+ * 实测（v1.24.9 的发版门禁，ubuntu-latest）：
+ *
+ *   Error: listen EADDRINUSE: address already in use 127.0.0.1:24052
+ *     not ok 374 - 桥退出再启动：用量、模型勾选、账号别名、触顶记录都不丢
+ *
+ * `bridge.test.mjs` 的 startBridge 一直是撞了就换端口重试 5 次的，但
+ * `persist-all.test.mjs` 漏了 —— 一次撞车就直接判失败。
+ *
+ * ## 判据
+ *
+ * 文件里既要用 `pickBridgePort`，又要出现重试痕迹（`EADDRINUSE` / 循环
+ * attempts / `exclude`）。扫源码而不是跑一遍 —— 撞车是概率事件。
+ */
+test('起了桥的测试必须能处理 EADDRINUSE（换端口重试，而不是一次就判失败）', () => {
+  const files = readdirSync(HERE).filter((f) => f.endsWith('.test.mjs'));
+  const offenders = [];
+  for (const f of files) {
+    const src = readFileSync(join(HERE, f), 'utf8');
+    /* 只有真的起桥（指定了 WORKBUDDY_PORT）才需要这条规则 */
+    if (!/WORKBUDDY_PORT\s*[:=]/u.test(src)) continue;
+    /* 本文件是守卫自己，跳过 */
+    if (f === 'bridge-startup.test.mjs') continue;
+    /*
+     * 三种合规写法，任一即可：
+     *   ① reserveBridgePort()  —— 挑的时候真 bind 一次验证空闲（首选）
+     *   ② withBridgePortRetry()—— 撞了就换端口重试
+     *   ③ 自己写重试（出现 EADDRINUSE 判断 / attempts 循环）
+     */
+    const compliant = /reserveBridgePort/u.test(src)
+      || /withBridgePortRetry/u.test(src)
+      || /EADDRINUSE|address already in use/u.test(src)
+      || /pickBridgePort\s*\(\s*\{\s*exclude/u.test(src)
+      || /for\s*\([^)]*attempt/u.test(src);
+    if (!compliant) offenders.push(f);
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    '这些文件起了桥但没处理端口撞车：pickBridgePort() **只挑不保证空闲**'
+    + '（注释里就写着），并行跑时会被别的用例的打桩上游 listen(0) 占掉，一次撞车就红。'
+    + '改用 reserveBridgePort()（挑时真 bind 验证）或 withBridgePortRetry()：'
+    + offenders.join('; '),
+  );
+});
+
+/**
  * 起桥的测试必须有**文件级收尾**（`test.after`），否则一次失败会挂住整个 job。
  *
  * 与上一条是一对：端口撞车是**诱因**，收尾缺失是**后果被放大成 20 分钟的原因**。
