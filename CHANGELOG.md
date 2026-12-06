@@ -91,6 +91,49 @@
 `test:lib` 254 → 272 条，`test:plugin` 332 条不变，`test:ui` 40 → 41 个脚本全过、
 `panel:check` 全绿、`release:check` 绿。
 
+## [1.24.9] - 2026-12-06
+
+### Fixed
+
+- **WorkBuddy 5.12.3 之后桥读不到桌面端登录凭据（issue #36）。** 新版本把真正的
+  Electron 主程序挪进了 `versions\<版本>\WorkBuddy-app.exe`（约 204 MB），外层
+  `WorkBuddy.exe` 只剩 545 KB 的 launcher。
+
+  旧探测只找外层同名 exe，找到的是 launcher；对它执行
+  `ELECTRON_RUN_AS_NODE=1 … -e "…loggerGet()"` 只会打印
+  `activation-log launch …`，stdout 不是 JSON → `unparsable payload` →
+  取不到 `atRestSecretKey` → 登录凭据解不开、`/v1/models` 空、所有上游调用不可用。
+
+  四处一起修：
+
+  1. **候选列表补 `versions\<版本>\*-app.exe`**（`lib/find-workbuddy.mjs` 与
+     `bridge/workbuddy-bridge.mjs` 两份都要改 —— 桥不 import lib，保持单文件可分发）。
+     版本号按**数字段**降序，`5.12.10` 排在 `5.12.9` 前面（字典序会反过来）。
+     优先 `WorkBuddy-app.exe`，再退到任何 `*-app.exe`（产品改名时仍能命中）。
+
+  2. **第一轮全失败后再探一次系统信号。** 原先只有 `candidates.length === 0`
+     才探测（进程镜像 + 注册表）。但 5.12.3 下 launcher **是存在的**，所以
+     candidates 非空，永远走不到兜底，只剩一句 `unparsable payload`。
+     现在第一轮全失败后会再探一次并用新候选重试 —— 运行中进程的镜像路径
+     恰好就是真正的 `WorkBuddy-app.exe`。
+
+  3. **注册表兜底也要探 `versions\`。** 注册表 `DisplayIcon` 记的是安装根目录下的
+     launcher（如 `E:\App\WB\CN\WorkBuddy.exe`），直接返回它等于没修。
+     现在对 exe 所在目录再探一层 `versions\`，把 `-app.exe` 排在 launcher 前面，
+     launcher 只作退路。这样**客户端没运行时**也能取到密钥。
+
+  4. **`WB_EXE_NAME_RE` 认得 `-app` 后缀。** 原正则要求以 `workbuddy.exe` 结尾，
+     `WorkBuddy-app.exe` 不匹配 —— 进程镜像路径这个最准的信号会被直接过滤掉。
+
+  旧布局（没有 `versions\` 目录，如 WorkBuddy AI 5.9.4）与
+  `WORKBUDDY_APP_EXECUTABLE` 显式覆盖都保持不变。
+
+  新增 `bridge/workbuddy-layout.test.mjs`（8 条）：新布局命中、版本数字段降序、
+  旧布局保留、两处候选同步、显式 env 优先、第二轮系统信号必须存在、
+  正则匹配/不误认、注册表 `versions\` 优先。
+
+  `test:bridge` 391 → 399 条，`test:lib` 272 条，`test:plugin` 341 条，全绿。
+
 ## [1.24.8] - 2026-12-02
 
 ### Fixed
