@@ -1600,123 +1600,212 @@ body.dark .wb-root,
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
-/* ── 导入页（三级折叠）───────────────────────────────────────────── */
+/* ═══════════════════ 对话导入（三级折叠）═══════════════════════════ */
 /*
- * 统计条：4 个数字并排。用 grid 而非 flex —— flex 在窄面板里会把
- * "已导入"这种长标签挤成两行，四个数字高度不齐。
+ * 层级：客户端 → 账号 → 项目 → 会话，默认全闭合。
+ *
+ * ## 排版纪律（都踩过）
+ *
+ * 1. **行内不换行**。flex-wrap:wrap 会在窄面板里把 meta 挤到第二行，
+ *    看起来像两个不相关的字段。名字 flex:1 + 省略号，meta 钉右侧。
+ * 2. **层级必须配色区分**。第一版三层都用同一个底色，截图里客户端卡、
+ *    账号块、项目行糊成一片，看不出上下级。现在：
+ *      · 客户端卡 → 有底色 + 边框（最外层）
+ *      · 账号块   → 左侧粗竖线 + 略深背景
+ *      · 项目行   → 无背景，靠缩进
+ *      · 会话行   → 最浅
+ * 3. 展开用 CSS Grid 的 0fr→1fr 过渡（和控制台的 Collapse 同一套），
+ *    纯 CSS 无 JS 测量，不会抖。
  */
+
+/* ── 说明文字 ── */
+.wb-import-desc{
+  margin:0 0 10px;font-size:11.5px;line-height:1.6;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+}
+
+/* ── 统计条 ── */
 .wb-import-stats{
   display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
-  gap:8px;margin:10px 0 2px;padding:10px 12px;
+  gap:8px;margin:0 0 12px;padding:10px 12px;
   border:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.18));
   border-radius:10px;
   background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.04));
 }
 .wb-import-stat{display:flex;flex-direction:column;gap:2px;min-width:0}
 .wb-import-stat b{
-  font-size:16px;font-weight:600;line-height:1.2;
-  font-variant-numeric:tabular-nums;
+  font-size:16px;font-weight:650;line-height:1.15;
+  letter-spacing:-.02em;font-variant-numeric:tabular-nums;
 }
 .wb-import-stat span{
-  font-size:11px;line-height:1.3;white-space:nowrap;
+  font-size:10.5px;line-height:1.3;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis;
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
-/* 折叠三角 */
+/* ── 工具行 ── */
+.wb-import-actions{
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  margin:0 0 10px;
+}
+.wb-import-actions .wb-input{flex:1 1 160px;min-width:110px;height:30px}
+.wb-import-actions .wb-btn{flex:0 0 auto}
+.wb-import-force{
+  display:inline-flex;align-items:center;gap:4px;
+  font-size:11.5px;white-space:nowrap;cursor:pointer;user-select:none;
+  color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));
+}
+
+/* ── 一级：客户端卡（最外层，有底色 + 边框）── */
+.wb-import-clients{display:flex;flex-direction:column;gap:8px}
+.wb-import-client{
+  border:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.22));
+  border-radius:11px;
+  background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.055));
+  overflow:clip;
+}
+.wb-import-client-head{
+  padding:9px 11px;
+  background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,.09));
+  border-bottom:1px solid transparent;
+  transition:border-color .2s ease;
+}
+/* 展开后头部分隔线出现，强化"这是一组"的观感 */
+.wb-import-client-head.is-open{
+  border-bottom-color:var(--dsw-alias-border-secondary,rgba(128,128,128,.18));
+}
+
+/* ── 共用行：**不换行** ── */
+.wb-import-head{
+  display:flex;align-items:center;gap:7px;
+  flex-wrap:nowrap;min-width:0;
+}
+.wb-import-head>input[type=checkbox]{
+  flex:0 0 auto;width:13px;height:13px;margin:0;
+  accent-color:var(--dsw-alias-brand-primary,#6366f1);cursor:pointer;
+}
+.wb-import-head>input[type=checkbox]:disabled{opacity:.35;cursor:default}
+.wb-import-twisty{
+  display:inline-flex;align-items:center;gap:5px;
+  flex:1 1 auto;min-width:0;
+  appearance:none;border:0;background:transparent;
+  padding:0;margin:0;font:inherit;color:inherit;
+  text-align:left;cursor:pointer;
+}
 .wb-import-caret{
-  display:inline-block;flex:0 0 auto;width:12px;
-  font-size:10px;line-height:1;
-  transition:transform .16s ease;
+  flex:0 0 auto;display:inline-block;width:11px;
+  font-size:9px;line-height:1;text-align:center;
+  transition:transform .22s cubic-bezier(.32,.72,0,1);
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 .wb-import-caret.open{transform:rotate(90deg)}
-.wb-import-twisty{
-  display:flex;align-items:center;gap:6px;
-  flex:1 1 auto;min-width:0;
-  appearance:none;border:0;background:transparent;
-  padding:2px 0;margin:0;cursor:pointer;color:inherit;
-  font:inherit;text-align:left;
+.wb-import-meta{
+  flex:0 0 auto;font-size:10.5px;white-space:nowrap;
+  font-variant-numeric:tabular-nums;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
-.wb-import-twisty:hover .wb-import-caret{color:var(--dsw-alias-label-primary,inherit)}
+.wb-import-head>.wb-btn{flex:0 0 auto}
 
-/* 客户端卡片头 */
-.wb-import-client{padding-top:2px}
-.wb-import-client-head{
-  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
-  margin:0;padding:0;
-}
+/* 客户端名 */
 .wb-import-client-name{
-  font-size:13.5px;font-weight:650;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
-.wb-import-client-meta{
-  flex:1 1 auto;min-width:0;font-size:11px;
-  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+  font-size:13px;font-weight:650;letter-spacing:-.01em;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-.wb-import-client-head .wb-btn{flex:0 0 auto}
 
-/* 账号块：左侧竖线表明"这几个项目属于同一个号" */
+/* ── 展开动画：CSS Grid 0fr → 1fr（与控制台同一套）── */
+.wb-import-collapse{
+  display:grid;grid-template-rows:0fr;
+  opacity:0;
+  transition:
+    grid-template-rows .28s cubic-bezier(.32,.72,0,1),
+    opacity .22s cubic-bezier(.32,.72,0,1);
+}
+.wb-import-collapse.open{grid-template-rows:1fr;opacity:1}
+.wb-import-collapse>div{overflow:hidden;min-height:0}
+
+/* ── 二级：账号块（左侧粗竖线 + 略深底，和客户端卡分开）── */
+.wb-import-users{padding:6px 8px 8px}
 .wb-import-user{
-  margin:8px 0 0;padding-left:10px;
-  border-left:2px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.2));
+  border-left:2.5px solid var(--dsw-alias-border-primary,rgba(128,128,128,.34));
+  background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.045));
+  border-radius:0 8px 8px 0;
+  padding:1px 0 1px 9px;margin:4px 0 0;
 }
-.wb-import-user-head{
-  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+.wb-import-user>.wb-import-head{
+  padding:5px 6px;border-radius:6px;
 }
+.wb-import-user>.wb-import-head:hover{
+  background:var(--dsw-alias-bg-hover,rgba(128,128,128,.09));
+}
+/* 昵称：粗体 + 稍大，一眼认出是哪个号 */
 .wb-import-user-name{
-  font-size:12.5px;font-weight:600;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:12.5px;font-weight:650;
+  min-width:0;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
 }
-/* 有昵称时把 uid 短码降级成淡色后缀 */
+/* uid 短码：有昵称时降级成淡色小标签 */
 .wb-import-user-uid{
-  flex:0 0 auto;font-size:10px;font-family:ui-monospace,monospace;
-  padding:1px 5px;border-radius:5px;
-  background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.12));
+  flex:0 0 auto;padding:1px 4px;border-radius:4px;
+  font-family:var(--wb-mono,ui-monospace,monospace);
+  font-size:9.5px;line-height:1.4;
+  background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.16));
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
-}
-.wb-import-user-meta{
-  flex:1 1 auto;min-width:0;font-size:11px;
-  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 
-/* 项目层 */
-.wb-import-group{
-  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
-  margin:4px 0 0;padding:3px 0;
+/* ── 三级：项目行（无底色，靠缩进 + 更小字号）── */
+.wb-import-groups{padding-left:4px}
+.wb-import-group{margin:1px 0 0}
+.wb-import-group>.wb-import-head{
+  padding:3px 6px;border-radius:5px;
+}
+.wb-import-group>.wb-import-head:hover{
+  background:var(--dsw-alias-bg-hover,rgba(128,128,128,.07));
 }
 .wb-import-group-name{
-  font-size:12px;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
-.wb-import-group-meta{
-  flex:0 0 auto;font-size:10.5px;
-  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+  font-size:11.5px;min-width:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));
 }
 
-/* 会话行 */
-.wb-import-list{display:flex;flex-direction:column;gap:1px;margin:2px 0 4px 20px}
-.wb-import-row{
-  display:flex;align-items:center;gap:8px;
-  padding:4px 6px;border-radius:6px;cursor:pointer;
-  font-size:12px;line-height:1.45;
+/* ── 四级：会话行（最浅，只有 hover 才有底）── */
+.wb-import-list{
+  display:flex;flex-direction:column;gap:1px;
+  margin:1px 0 3px 15px;
 }
-.wb-import-row:hover{background:var(--dsw-alias-bg-hover,rgba(128,128,128,.07))}
-.wb-import-row-done{opacity:.5}
+.wb-import-row{
+  display:flex;align-items:center;gap:7px;
+  padding:3px 6px;border-radius:5px;
+  font-size:11.5px;line-height:1.45;cursor:pointer;
+}
+.wb-import-row:hover{
+  background:var(--dsw-alias-bg-hover,rgba(128,128,128,.07));
+}
+.wb-import-row-done{opacity:.45}
+.wb-import-row input[type=checkbox]{
+  flex:0 0 auto;width:12px;height:12px;margin:0;
+  accent-color:var(--dsw-alias-brand-primary,#6366f1);
+}
 .wb-import-row-title{
   flex:1 1 auto;min-width:0;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 .wb-import-row-meta{
-  flex:0 0 auto;font-size:11px;white-space:nowrap;
+  flex:0 0 auto;font-size:10.5px;white-space:nowrap;
+  font-variant-numeric:tabular-nums;
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
-/* 窄面板：统计条改两列，免得数字被压成省略号 */
+/* ── 窄面板（右栏 365px）── */
 @media (max-width:520px){
   .wb-import-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wb-import-actions .wb-input{flex:1 1 100%}
+  .wb-import-head>.wb-btn{padding-left:7px;padding-right:7px;font-size:11px}
+}
+
+/* 减少动效偏好：直接显示，不做过渡 */
+@media (prefers-reduced-motion:reduce){
+  .wb-import-collapse{transition:none}
+  .wb-import-caret{transition:none}
 }
 `;
 
@@ -7478,7 +7567,7 @@ body.dark .wb-root,
         const selectable = items.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf({ ...s, clientId })));
         return h('div', { key: gk, className: 'wb-import-group' },
-          h('div', { className: 'wb-import-group-head' },
+          h('div', { className: 'wb-import-head' },
             h('input', {
               type: 'checkbox',
               checked: allIn,
@@ -7492,9 +7581,10 @@ body.dark .wb-root,
               onClick: () => toggleOpen(gk),
             }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
             h('span', { className: 'wb-import-group-name' }, g.cwd || (en ? '(unknown)' : '(未知)'))),
-            h('span', { className: 'wb-import-group-meta' },
+            h('span', { className: 'wb-import-meta' },
               `${g.count}${en ? ' / ' : ' / '}${g.msgs}${en ? ' msgs' : ' 条'}`)),
-          open ? h('div', { className: 'wb-import-list' }, ...items.map((s) => rowOf(s, clientId))) : null);
+          h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
+          h('div', { className: 'wb-import-list' }, ...items.map((s) => rowOf(s, clientId)))));
       };
 
       /* ── 账号层 ── */
@@ -7507,7 +7597,7 @@ body.dark .wb-root,
         const selectable = all.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
         return h('div', { key: uk, className: 'wb-import-user' },
-          h('div', { className: 'wb-import-user-head' },
+          h('div', { className: 'wb-import-head' },
             h('input', {
               type: 'checkbox',
               checked: allIn,
@@ -7521,19 +7611,27 @@ body.dark .wb-root,
               onClick: () => toggleOpen(uk),
             }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
             /* 昵称优先 —— 用户认不出 UUID */
-            h('b', { className: 'wb-import-user-name' },
-              u.displayName || u.shortId || (en ? '(unknown account)' : '（未知账号）')),
+            h('b', { className: 'wb-import-user-name', title: u.userId || undefined },
+              /*
+               * Qoder / Codex 没有账号体系（数据里无 user_id），如实显示「本机数据」，
+               * 而不是「未知账号」—— 后者看起来像出错了。
+               */
+              u.isLocalOnly
+                ? (en ? 'Local only' : '本机数据')
+                : (u.displayName || u.shortId || (en ? '(unknown account)' : '（未知账号）'))),
+            /* 有昵称时把 uid 短码降级成淡色小标签，便于对照 */
             u.nickname && u.shortId
               ? h('span', { className: 'wb-import-user-uid' }, u.shortId)
               : null),
-            h('span', { className: 'wb-import-user-meta' },
+            h('span', { className: 'wb-import-meta' },
               `${total}${en ? ' chats · ' : ' 个 · '}${msgs}${en ? ' msgs' : ' 条'}`),
             h(Btn, {
               sm: true,
               disabled: busy !== '',
               onClick: () => { void runImport({ clientId: c.clientId, userId: u.userId }); },
             }, en ? 'Import account' : '导入此账号')),
-          open ? h('div', null, ...u.groups.map((g) => groupOf(g, c.clientId, u.userId))) : null);
+          h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
+            h('div', { className: 'wb-import-groups' }, ...u.groups.map((g) => groupOf(g, c.clientId, u.userId)))));
       };
 
       /* ── 客户端层 ── */
@@ -7547,8 +7645,13 @@ body.dark .wb-root,
           g.sessions.map((s) => ({ ...s, clientId: c.clientId }))));
         const selectable = all.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
-        return h(Card, { key: c.clientId, className: 'wb-import-client' },
-          h('div', { className: 'wb-import-client-head' },
+        /*
+         * 客户端层用普通 div 而不是 Card：Card 自带标题栏与内边距，
+         * 嵌进「客户端 → 账号 → 项目」三级结构后会多出一层无意义的框，
+         * 层级关系反而看不清。这里自己给边框和背景。
+         */
+        return h('div', { key: c.clientId, className: 'wb-import-client' },
+          h('div', { className: 'wb-import-client-head wb-import-head' + (open ? ' is-open' : '') },
             h('input', {
               type: 'checkbox',
               checked: allIn,
@@ -7562,7 +7665,7 @@ body.dark .wb-root,
               onClick: () => toggleOpen(ck),
             }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
             h('b', { className: 'wb-import-client-name' }, en ? (c.nameEn || c.clientName) : c.clientName)),
-            h('span', { className: 'wb-import-client-meta' },
+            h('span', { className: 'wb-import-meta' },
               `${sessions.length}${en ? ' chats' : ' 个会话'} · ${msgs}${en ? ' msgs' : ' 条'}`
               + ` · ${c.users.length}${en ? ' accounts' : ' 个账号'}`
               + (imported ? ` · ${imported}${en ? ' done' : ' 已导入'}` : '')),
@@ -7571,7 +7674,8 @@ body.dark .wb-root,
               disabled: busy !== '',
               onClick: () => { void runImport({ clientId: c.clientId }); },
             }, en ? 'Import client' : '导入此客户端')),
-          open ? h('div', null, ...c.users.map((u) => userOf(u, c))) : null);
+          h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
+            h('div', { className: 'wb-import-users' }, ...c.users.map((u) => userOf(u, c)))));
       };
 
       return h(Fragment, null,

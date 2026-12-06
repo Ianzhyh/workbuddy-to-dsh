@@ -48,6 +48,12 @@ function plainText(v) {
 /**
  * 收集所有登录文件里的 `uid → nickname`。
  *
+ * **要扫整个目录的所有 .info**，不能只读当前那个 —— 实测 4 个账号只有 1 个
+ * 在当期文件里，其余在历史快照（同一个目录，不同时间戳的文件名）。
+ *
+ * 注意：这里只能拿到**明文**昵称。加密的那些（实测 3/4 是加密的）要靠桥
+ * 的 `/v1/accounts/names` 解开；本模块是桥不可用时的兜底。
+ *
  * @returns {Map<string, string>}
  */
 export function readAccountNicknames() {
@@ -56,7 +62,7 @@ export function readAccountNicknames() {
     if (!existsSync(dir)) continue;
     let files;
     try {
-      files = readdirSync(dir).filter((f) => f.endsWith('.info') && !f.includes('observation'));
+      files = readdirSync(dir).filter((f) => f.endsWith('.info') && !f.includes('.observation.'));
     } catch {
       continue;
     }
