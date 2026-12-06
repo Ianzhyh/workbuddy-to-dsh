@@ -209,12 +209,12 @@ body.dark .wb-root,
 .wb-lang:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#6366f1);outline-offset:1px}
 .wb-title{margin:0;font-size:15px;font-weight:600;letter-spacing:-0.01em}
 .wb-sub{margin:4px 0 0;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));font-size:12px;overflow-wrap:anywhere;line-height:18px}
-.wb-tabs{position:sticky;top:8px;z-index:var(--wb-z-sticky,20);margin:0 0 6px;padding:4px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));border:.5px solid var(--dsw-alias-border-l1,light-dark(#00000010,#ffffff1a));border-radius:9999px;box-shadow:0 1px 4px light-dark(rgba(0,0,0,0.06),rgba(0,0,0,0.32));display:flex;gap:2px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;align-items:center}
+.wb-tabs{position:sticky;top:8px;z-index:var(--wb-z-sticky,20);margin:0 0 6px;padding:4px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));border:.5px solid var(--dsw-alias-border-l1,light-dark(#00000010,#ffffff1a));border-radius:14px;box-shadow:0 1px 4px light-dark(rgba(0,0,0,0.06),rgba(0,0,0,0.32));display:flex;gap:2px;row-gap:3px;flex-wrap:wrap;overflow:visible;align-items:center}
 .wb-tabs::before{content:"";position:absolute;left:-1px;right:-1px;bottom:100%;height:9px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226))}
 .wb-tabs{scrollbar-width:none}
 .wb-tabs::-webkit-scrollbar{display:none}
 .wb-tab-indicator{position:absolute;background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));border-radius:999px;transition:left .22s var(--wb-ease),top .22s var(--wb-ease),width .22s var(--wb-ease),height .22s var(--wb-ease),opacity .15s ease;pointer-events:none;z-index:0;box-shadow:0 1px 3px light-dark(rgba(0,0,0,0.12),rgba(0,0,0,0.35))}
-.wb-tab{position:relative;z-index:var(--wb-z-base,1);appearance:none;border:0;border-radius:999px;flex:1 0 auto;white-space:nowrap;text-align:center;padding:5px 11px;font:inherit;font-size:12.5px;cursor:pointer;background:transparent;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));transition:color var(--wb-anim-fast),transform var(--wb-anim-fast)}
+.wb-tab{position:relative;z-index:var(--wb-z-base,1);appearance:none;border:0;border-radius:999px;flex:1 1 auto;min-width:0;white-space:nowrap;text-align:center;padding:5px 11px;font:inherit;font-size:12.5px;cursor:pointer;background:transparent;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));transition:color var(--wb-anim-fast),transform var(--wb-anim-fast)}
 .wb-tab:hover{background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14));color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb))}
 .wb-tab:active{transform:scale(0.96)}
 .wb-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#6366f1);outline-offset:2px}
@@ -10468,18 +10468,25 @@ const probeOne = async (id) => {
     }
 
     // ─────────────────────────── 容器 ───────────────────────────
+    /*
+     * 标签栏。
+     *
+     * `shortLabel` 是英文模式下的短名 —— 标签是导航不是文档，10 个标签在
+     * 365px 的右栏里放不下完整英文（中文 22 字符 / 英文 67 字符，膨胀 3 倍），
+     * 短的几个词完全够认，完整名称放在 title 里。
+     */
     const TABS = [
-      { id: 'overview', label: '概览' },
-      { id: 'accounts', label: '账号' },
-      { id: 'usage', label: '用量' },
-      { id: 'requests', label: '请求' },
-      { id: 'checkin', label: '签到' },
-      { id: 'diagnose', label: '诊断' },
-      { id: 'models', label: '模型' },
-      { id: 'chat', label: '对话测试' },
-      { id: 'log', label: '日志' },
+      { id: 'overview', label: '概览', shortLabel: 'Overview' },
+      { id: 'accounts', label: '账号', shortLabel: 'Account' },
+      { id: 'usage', label: '用量', shortLabel: 'Usage' },
+      { id: 'requests', label: '请求', shortLabel: 'Req' },
+      { id: 'checkin', label: '签到', shortLabel: 'Check-in' },
+      { id: 'diagnose', label: '诊断', shortLabel: 'Diag' },
+      { id: 'models', label: '模型', shortLabel: 'Model' },
+      { id: 'chat', label: '对话测试', shortLabel: 'Chat' },
+      { id: 'log', label: '日志', shortLabel: 'Log' },
       /* 放在最后：导入是一次性任务，不该占用常用页签的位置 */
-      { id: 'import', label: '导入' },
+      { id: 'import', label: '导入', shortLabel: 'Import' },
     ];
 
     /**
@@ -11471,17 +11478,25 @@ const probeOne = async (id) => {
           onKeyDown: onTabsKeyDown,
         },
           indicatorStyle.opacity ? h('div', { className: 'wb-tab-indicator', style: indicatorStyle }) : null,
-          TABS.map((t) => h('button', {
-            key: t.id,
-            id: 'wb-tab-' + t.id,
-            type: 'button',
-            role: 'tab',
-            'aria-selected': tab === t.id,
-            'aria-controls': 'wb-panel-' + t.id,
-            tabIndex: tab === t.id ? 0 : -1,
-            className: 'wb-tab' + (tab === t.id ? ' on' : ''),
-            onClick: () => switchTab(t.id),
-          }, t.label))),
+          TABS.map((t) => {
+            /*
+             * 英文用短名（shortLabel）：10 个标签在窄栏里放不下完整英文。
+             * title 放完整名称，鼠标悬停还能看到。
+             */
+            const labelText = lang === 'en' ? (t.shortLabel || t.label) : t.label;
+            return h('button', {
+              key: t.id,
+              id: 'wb-tab-' + t.id,
+              type: 'button',
+              role: 'tab',
+              title: labelText,
+              'aria-selected': tab === t.id,
+              'aria-controls': 'wb-panel-' + t.id,
+              tabIndex: tab === t.id ? 0 : -1,
+              className: 'wb-tab' + (tab === t.id ? ' on' : ''),
+              onClick: () => switchTab(t.id),
+            }, labelText);
+          })),
         !status ? h(Card, null, '正在读取状态…') : null,
         status ? h('div', {
           key: tab,
