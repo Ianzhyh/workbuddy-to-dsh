@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Check,
   Cpu,
+  History,
   LayoutGrid,
   Link2,
   Menu,
@@ -210,6 +211,11 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
       id: 'clients',
       label: t('客户端接入', 'Client setup'),
       icon: <Link2 className="h-[15px] w-[15px]" strokeWidth={1.8} />,
+    },
+    {
+      id: 'import',
+      label: t('对话导入', 'Import chats'),
+      icon: <History className="h-[15px] w-[15px]" strokeWidth={1.8} />,
     },
   ];
 

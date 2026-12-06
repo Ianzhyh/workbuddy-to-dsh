@@ -5,6 +5,7 @@ import { AlertsAndActions } from './components/panels/AlertsAndActions';
 import { ChatPlaygroundPanel } from './components/panels/ChatPlaygroundPanel';
 import { CheckinPanel } from './components/panels/CheckinPanel';
 import { ClientsPanel } from './components/panels/ClientsPanel';
+import { ImportPanel } from './components/panels/ImportPanel';
 import { DiagnosticsPanel } from './components/panels/DiagnosticsPanel';
 import { KpiCards } from './components/panels/KpiCards';
 import { LimitsPanel } from './components/panels/LimitsPanel';
@@ -121,7 +122,7 @@ const ConsoleWorkspace: React.FC = () => {
     }
   };
 
-  const show = (sec: 'overview' | 'models' | 'playground' | 'clients') =>
+  const show = (sec: 'overview' | 'models' | 'playground' | 'clients' | 'import') =>
     activeTab === 'all' || activeTab === sec;
 
   const b = overview?.bridge;
@@ -156,6 +157,8 @@ const ConsoleWorkspace: React.FC = () => {
         {show('models') && <ModelsPanel />}
 
         {show('clients') && <ClientsPanel />}
+
+        {show('import') && <ImportPanel />}
 
         {show('playground') && (
           <>
