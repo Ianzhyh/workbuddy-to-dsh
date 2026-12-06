@@ -5,7 +5,7 @@
  *
  * ## 断言什么
  *
- * 1. 切到英文后，**9 个标签页里可见的中文数 = 0**（文本节点 + 悬停可见的属性，
+ * 1. 切到英文后，**每个标签页里可见的中文数 = 0**（文本节点 + 悬停可见的属性，
  *    以及**打开后**的下拉菜单项）；
  * 2. 每个标签页**内容够厚**（≥12 个文本节点）—— 防「没渲染 → 0 残留」的假绿；
  * 3. **指示框真的包住当前项** —— 切语言后标签宽度变了，指示框没重新量就会露出来
@@ -48,8 +48,8 @@ let failures = 0;
 const fail = (m) => { console.error('✗ ' + m); failures += 1; };
 const pass = (m) => console.log('✓ ' + m);
 
-/** 面板的 9 个标签页（顺序与 client.js 的 TABS 一致）。 */
-const TAB_COUNT = 9;
+/** 面板的 ${TAB_COUNT} 个标签页（顺序与 client.js 的 TABS 一致）。 */
+const TAB_COUNT = 10;
 
 /**
  * 桩数据里**保留**中文的字符串：已知的促销徽章标签。
@@ -284,7 +284,7 @@ function makeServer(routes, port) {
 
 const server = await startStaticServer(PORT);
 
-/** 跑一遍：一套桩 + 一个页面，扫 9 个标签页。 */
+/** 跑一遍：一套桩 + 一个页面，扫 ${TAB_COUNT} 个标签页。 */
 async function runPass(variant, port, cdpPort) {
   console.log(`\n—— 第 ${variant === 'checked' ? '1' : '2'} 遍：今日${variant === 'checked' ? '已' : '未'}签到 ——`);
   const pageServer = makeServer(routesFor(variant), port);
@@ -334,8 +334,8 @@ async function runPass(variant, port, cdpPort) {
       const stats = await q(TEXT_STATS);
       // 「0 残留」也可能是**内容没渲染**造成的假绿 —— 所以同时要求内容够厚
       if (stats.count < 12) thin.push(`${name}(${stats.count})`);
-      if (zh.length === 0) pass(`标签页 ${i + 1}/9「${name}」无残留中文（${stats.count} 个文本节点）`);
-      else { leftovers.push([name, zh]); fail(`标签页 ${i + 1}/9「${name}」仍有 ${zh.length} 条中文`); }
+      if (zh.length === 0) pass(`标签页 ${i + 1}/${TAB_COUNT}「${name}」无残留中文（${stats.count} 个文本节点）`);
+      else { leftovers.push([name, zh]); fail(`标签页 ${i + 1}/${TAB_COUNT}「${name}」仍有 ${zh.length} 条中文`); }
 
       /*
        * 指示框的几何断言要**逐页**做：`.wb-segmented-indicator`（分段胶囊）
@@ -506,7 +506,7 @@ async function runPass(variant, port, cdpPort) {
     else fail(`登录按钮未跟随语言：${JSON.stringify(slots.loginText)}`);
 
     if (thin.length) fail(`这些标签页内容过少，可能是没渲染（0 残留不可信）：${thin.join(', ')}`);
-    else pass('9 个标签页内容都足够厚（防「没渲染 = 0 残留」的假绿）');
+    else pass(`${TAB_COUNT} 个标签页内容都足够厚（防「没渲染 = 0 残留」的假绿）`);
 
     if (leftovers.length) {
       console.log('\n—— 残留清单（供补词条）——');

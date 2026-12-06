@@ -1600,6 +1600,68 @@ body.dark .wb-root,
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
+/* ── 导入页 ───────────────────────────────────────────────────────── */
+/*
+ * 统计条：4 个数字并排。用 grid 而不是 flex —— flex 在窄面板里会把
+ * "已导入"这种长标签挤成两行，四个数字高度不齐。
+ */
+.wb-import-stats{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:8px;margin:10px 0 2px;padding:10px 12px;
+  border:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.18));
+  border-radius:10px;
+  background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.04));
+}
+.wb-import-stat{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wb-import-stat b{
+  font-size:16px;font-weight:600;line-height:1.2;
+  font-variant-numeric:tabular-nums;
+}
+.wb-import-stat span{
+  font-size:11px;line-height:1.3;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+}
+
+/* 分组 */
+.wb-import-group{
+  border-top:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.14));
+  padding:8px 0 2px;
+}
+.wb-import-group:first-of-type{border-top:0;padding-top:0}
+.wb-import-group-head{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+}
+.wb-import-group-head .wb-check{flex:1 1 auto;min-width:0}
+.wb-import-group-head .wb-check b{
+  display:block;font-size:12.5px;font-weight:600;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.wb-import-group-head .wb-note{flex:0 1 auto;font-size:11px}
+
+/* 会话行 */
+.wb-import-list{display:flex;flex-direction:column;gap:1px;margin:6px 0 2px 20px}
+.wb-import-row{
+  display:flex;align-items:center;gap:8px;
+  padding:4px 6px;border-radius:6px;cursor:pointer;
+  font-size:12px;line-height:1.45;
+}
+.wb-import-row:hover{background:var(--dsw-alias-bg-hover,rgba(128,128,128,.07))}
+.wb-import-row-done{opacity:.5}
+.wb-import-row-title{
+  flex:1 1 auto;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.wb-import-row-meta{
+  flex:0 0 auto;font-size:11px;white-space:nowrap;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+}
+
+/* 窄面板：统计条改两列，免得数字被压成省略号 */
+@media (max-width:520px){
+  .wb-import-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
 `;
 
 /* 高度档位的**内容**规则（JS 侧）：
@@ -2807,6 +2869,7 @@ body.dark .wb-root,
       '请求': 'Requests',
       '签到': 'Check-in',
       '诊断': 'Diagnose',
+      '导入': 'Import',
       '日志': 'Log',
 
       // ── 动作结果 ──
@@ -6615,7 +6678,7 @@ body.dark .wb-root,
     }
 
     // ─────────────────────────── 账号 ───────────────────────────
-    function AccountsPanel({ onStartConsole, busy, reloadStatus, pageStatus }) {
+    function AccountsPanel({ onStartConsole, busy, reloadStatus, pageStatus, onOpenImport }) {
       const api = useConsoleApi(CONSOLE_API + '/accounts', { interval: 30000 });
       const { data, error, status, reload } = api;
       const [working, setWorking] = useState('');
@@ -7207,39 +7270,83 @@ body.dark .wb-root,
           h('p', { className: 'wb-note wb-account-recover-note' },
             '客户端「换号」会用新账号覆盖同名登录文件（只有「登出」才留快照），所以换号后原来的号可能从列表里消失。点「立即存档」把当前登录目录保存一份；点「找回消失的账号」用插件凭据把消失的号重建回来。'))),
         firstRun ? null : loginCard,
-        h(ImportCard, null));
+        h(ImportCard, { onOpen: onOpenImport }));
     }
 
-    // ─────────────────────── WorkBuddy 对话导入 ───────────────────────
+    // ─────────────────────── WorkBuddy 对话导入面板 ───────────────────────
     /*
-     * 把 WorkBuddy 的历史对话导进 dsh。
+     * 独立的「导入」页签。
      *
-     * 两边格式完全不互通：WorkBuddy 是单层 {type,role,content[]} 的 jsonl，
-     * dsh 是「多帧 zstd」的 session.v4.jsonl.zstd（事件流：user/message /
-     * assistant/message / tool/call）。转换逻辑全在 lib/workbuddy-import.mjs。
+     * 为什么单独一页而不是塞在账号页：导入是**一次性任务**（换工具时做一次），
+     * 混在天天要看的账号页里既占地方又容易被误点。单独一页可以放搜索、筛选、
+     * 逐条勾选、进度条这些真正需要的信息密度。
      *
-     * 交互做成「先看再导」：先盘点再确认，不给「一键全导」—— 会话里总有一些
-     * 是不想带过来的。
+     * 数据流：
+     *   GET  /workbuddy/import   → { total, imported, groups:[{cwd,count,msgs,imported,sessions[]}] }
+     *   POST /workbuddy/import   → { imported, skipped, failed, needRestart }
+     *
+     * 交互原则：
+     *   · 默认不勾选任何需要"覆盖"的项
+     *   · 已导入的会话灰掉、不可再次勾选（除非打开「覆盖」开关）
+     *   · 导入前必须有明确的数字确认（"将导入 N 个会话 / M 条消息"）
+     *   · 导入后提示重启 dsh
      */
-    function ImportCard() {
+    function ImportPanel() {
       const en = useLang() === 'en';
       const [data, setData] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState('');
       const [busy, setBusy] = useState('');
       const [msg, setMsg] = useState('');
+      const [keyword, setKeyword] = useState('');
+      const [picked, setPicked] = useState(() => new Set());
+      const [expanded, setExpanded] = useState(() => new Set());
+      const [force, setForce] = useState(false);
 
-      const probe = async () => {
-        setBusy('probe');
-        setMsg('');
+      const load = async () => {
+        setLoading(true);
+        setError('');
         const res = await getJson('/workbuddy/import');
-        setBusy('');
+        setLoading(false);
         if (res.data?.ok) setData(res.data);
-        else setMsg((en ? 'Failed to read: ' : '读取失败：') + (res.data?.error || res.status));
+        else setError((en ? 'Failed to read: ' : '读取失败：') + (res.data?.error || res.status));
       };
 
-      const runImport = async (cwd) => {
+      useEffect(() => { void load(); }, []);
+
+      /* 所有会话摊平，便于搜索与统计 */
+      const allSessions = (data?.groups || []).flatMap((g) =>
+        (g.sessions || []).map((s) => ({ ...s, cwd: g.cwd })));
+
+      const pickedList = [...picked];
+      const pickedMsgs = allSessions
+        .filter((s) => picked.has(s.sessionId))
+        .reduce((n, s) => n + (s.msgs || 0), 0);
+
+      const toggle = (id) => {
+        const next = new Set(picked);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        setPicked(next);
+      };
+
+      const toggleGroup = (g) => {
+        const ids = (g.sessions || []).filter((s) => force || !s.exists).map((s) => s.sessionId);
+        const allIn = ids.length > 0 && ids.every((id) => picked.has(id));
+        const next = new Set(picked);
+        for (const id of ids) {
+          if (allIn) next.delete(id);
+          else next.add(id);
+        }
+        setPicked(next);
+      };
+
+      const runImport = async (sessionIds) => {
         setBusy('import');
         setMsg('');
-        const res = await postJson('/workbuddy/import', cwd ? { cwd } : {});
+        const body = sessionIds && sessionIds.length ? { sessionIds } : {};
+        if (force) body.force = true;
+        const res = await postJson('/workbuddy/import', body);
         setBusy('');
         if (res.data?.ok) {
           const d = res.data;
@@ -7247,44 +7354,157 @@ body.dark .wb-root,
             (en ? 'Imported ' : '已导入 ') + d.imported
             + (en ? ', skipped ' : '，跳过 ') + d.skipped
             + (en ? ', failed ' : '，失败 ') + d.failed
-            + (d.needRestart ? (en ? '. Restart dsh to see them.' : '。重启 dsh 后可见。') : ''),
+            + (en ? '. ' : '。')
+            + (d.needRestart ? (en ? 'Restart dsh to see them in the session list.' : '重启 dsh 后才会出现在会话列表里。') : ''),
           );
-          void probe();
+          setPicked(new Set());
+          void load();
         } else {
           setMsg((en ? 'Import failed: ' : '导入失败：') + (res.data?.error || res.status));
         }
       };
 
+      if (loading && !data) return h(Card, { title: en ? 'Import WorkBuddy chats' : '导入 WorkBuddy 对话' }, h(Loading, { text: en ? 'Reading local history…' : '正在读取本机历史…' }));
+      if (error) return h(Card, { title: en ? 'Import WorkBuddy chats' : '导入 WorkBuddy 对话' }, h(Alert, { bad: true }, error), h('div', { className: 'wb-actions' }, h(Btn, { onClick: () => { void load(); } }, en ? 'Retry' : '重试')));
+
+      const totalMsgs = allSessions.reduce((n, s) => n + (s.msgs || 0), 0);
+      const importable = allSessions.filter((s) => !s.exists).length;
+
+      return h(Fragment, null,
+        h(Card, { title: en ? 'Import WorkBuddy chats' : '导入 WorkBuddy 对话' },
+          h('p', { className: 'wb-note', style: { marginTop: 0 } },
+            en
+              ? 'Converts WorkBuddy local history into dsh sessions. Only the conversation is imported — no project files, no runtime.'
+              : '把本机 WorkBuddy 的历史对话转换成 dsh 会话。只导对话内容，不含项目代码和运行环境。'),
+          data
+            ? h('div', { className: 'wb-import-stats' },
+              h('div', { className: 'wb-import-stat' },
+                h('b', null, String(data.total)),
+                h('span', null, en ? 'chats' : '个会话')),
+              h('div', { className: 'wb-import-stat' },
+                h('b', null, String(totalMsgs)),
+                h('span', null, en ? 'messages' : '条消息')),
+              h('div', { className: 'wb-import-stat' },
+                h('b', null, String(data.imported)),
+                h('span', null, en ? 'already imported' : '已导入')),
+              h('div', { className: 'wb-import-stat' },
+                h('b', null, String((data.groups || []).length)),
+                h('span', null, en ? 'projects' : '个项目')))
+            : null,
+          msg ? h(Alert, null, msg) : null,
+          h('div', { className: 'wb-actions', style: { marginTop: '10px' } },
+            h(Btn, { onClick: () => { void load(); }, disabled: loading || busy !== '' },
+              loading ? (en ? 'Refreshing…' : '刷新中…') : (en ? 'Refresh' : '刷新')),
+            h('label', { className: 'wb-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: force,
+                onChange: (e) => setForce(e.target.checked),
+              }),
+              en ? 'Overwrite existing' : '覆盖已存在'),
+            pickedList.length
+              ? h(Btn, {
+                primary: true,
+                disabled: busy !== '',
+                onClick: () => { void runImport(pickedList); },
+              }, busy === 'import'
+                ? (en ? 'Importing…' : '导入中…')
+                : (en ? `Import selected (${pickedList.length})` : `导入选中 ${pickedList.length} 个`))
+              : null,
+            importable > 0
+              ? h(Btn, {
+                disabled: busy !== '',
+                onClick: () => { void runImport([]); },
+              }, en ? `Import all available (${importable})` : `导入全部可导 ${importable} 个`)
+              : null),
+          pickedList.length
+            ? h('p', { className: 'wb-note' },
+              (en ? 'Will import ' : '将导入 ') + pickedList.length
+              + (en ? ' chats / ' : ' 个会话 / ') + pickedMsgs
+              + (en ? ' messages.' : ' 条消息。'))
+            : null),
+
+        h(Card, { title: en ? 'Chats' : '会话列表' },
+          h('div', { className: 'wb-actions', style: { marginTop: 0, marginBottom: '8px' } },
+            h('input', {
+              className: 'wb-input',
+              placeholder: en ? 'Search title / project / id…' : '搜索标题 / 项目 / id…',
+              value: keyword,
+              onChange: (e) => setKeyword(e.target.value),
+              style: { flex: '1 1 200px' },
+            }),
+            h(Btn, { sm: true, onClick: () => setKeyword('') }, en ? 'Clear' : '清空')),
+          (data?.groups || []).length === 0
+            ? h('p', { className: 'wb-note' }, en ? 'No WorkBuddy history found on this machine.' : '本机没有找到 WorkBuddy 历史对话。')
+            : null,
+          ...(data?.groups || []).map((g) => {
+            const items = (g.sessions || []).filter((s) => {
+              if (!keyword.trim()) return true;
+              const k = keyword.trim().toLowerCase();
+              return String(s.title || '').toLowerCase().includes(k)
+                || String(g.cwd || '').toLowerCase().includes(k)
+                || String(s.sessionId || '').toLowerCase().includes(k);
+            });
+            if (!items.length) return null;
+            const open = expanded.has(g.cwd) || Boolean(keyword.trim());
+            const selectable = items.filter((s) => force || !s.exists);
+            const allIn = selectable.length > 0 && selectable.every((s) => picked.has(s.sessionId));
+            return h('div', { key: g.cwd, className: 'wb-import-group' },
+              h('div', { className: 'wb-import-group-head' },
+                h('label', { className: 'wb-check' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: allIn,
+                    disabled: !selectable.length,
+                    onChange: () => toggleGroup({ sessions: items }),
+                  }),
+                  h('b', null, g.cwd || (en ? '(unknown)' : '(未知)'))),
+                h('span', { className: 'wb-note', style: { margin: 0 } },
+                  g.count + (en ? ' chats · ' : ' 个会话 · ')
+                  + g.msgs + (en ? ' msgs · ' : ' 条消息 · ')
+                  + g.imported + (en ? ' imported' : ' 已导入')),
+                h(Btn, {
+                  sm: true,
+                  onClick: () => {
+                    const next = new Set(expanded);
+                    if (next.has(g.cwd)) next.delete(g.cwd);
+                    else next.add(g.cwd);
+                    setExpanded(next);
+                  },
+                }, open ? (en ? 'Collapse' : '收起') : (en ? 'Expand' : '展开'))),
+              open
+                ? h('div', { className: 'wb-import-list' },
+                  ...items.map((s) => h('label', {
+                    key: s.sessionId,
+                    className: 'wb-import-row' + (s.exists ? ' wb-import-row-done' : ''),
+                  },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: picked.has(s.sessionId),
+                    disabled: s.exists && !force,
+                    onChange: () => toggle(s.sessionId),
+                  }),
+                  h('span', { className: 'wb-import-row-title' }, s.title || (en ? '(untitled)' : '(无标题)')),
+                  h('span', { className: 'wb-import-row-meta' },
+                    s.msgs + (en ? ' msgs' : ' 条')
+                    + (s.exists ? (en ? ' · imported' : ' · 已导入') : '')))))
+                : null);
+          })));
+    }
+
+    /*
+     * 账号页底部保留一个入口卡片 —— 用户在账号页时不必先去切页签。
+     * 点了就跳到导入页（由父组件传 onOpen）。
+     */
+    function ImportCard({ onOpen } = {}) {
+      const en = useLang() === 'en';
       return h(Card, { title: en ? 'Import WorkBuddy chats' : '导入 WorkBuddy 对话' },
         h('p', { className: 'wb-note', style: { marginTop: 0 } },
           en
-            ? 'Reads WorkBuddy local history and converts it into dsh sessions. Only the conversation is imported — no project files, no runtime.'
-            : '读取本机 WorkBuddy 的历史对话，转换成 dsh 的会话。只导对话内容，不含项目代码和运行环境。'),
+            ? 'Bring your WorkBuddy history into dsh — conversations only, no project files.'
+            : '把 WorkBuddy 的历史对话搬进 dsh —— 只导对话，不含项目文件。'),
         h('div', { className: 'wb-actions' },
-          h(Btn, { onClick: () => { void probe(); }, disabled: busy !== '' },
-            busy === 'probe' ? (en ? 'Reading…' : '读取中…') : (en ? 'Scan' : '查看')),
-          data && data.total
-            ? h(Btn, { primary: true, onClick: () => { void runImport(''); }, disabled: busy !== '' },
-              busy === 'import' ? (en ? 'Importing…' : '导入中…') : (en ? 'Import all ' : '全部导入 ') + data.total)
-            : null),
-        msg ? h(Alert, null, msg) : null,
-        data
-          ? h('div', null,
-            h('p', { className: 'wb-note' },
-              (en ? 'Total ' : '共 ') + data.total + (en ? ' chats, ' : ' 个会话，')
-              + data.imported + (en ? ' already imported.' : ' 个已导入。')),
-            ...data.groups.slice(0, 12).map((g) => h('div', {
-              key: g.cwd,
-              style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 0' },
-            },
-            h('span', { style: { flex: '1 1 auto', fontSize: '12px', opacity: 0.8 } },
-              g.cwd + ' · ' + g.count + (en ? ' chats' : ' 个')),
-            h(Btn, {
-              sm: true,
-              disabled: busy !== '' || g.count === g.imported,
-              onClick: () => { void runImport(g.cwd); },
-            }, g.imported === g.count ? (en ? 'Done' : '已导入') : (en ? 'Import' : '导入')))))
-          : null);
+          h(Btn, { onClick: onOpen }, en ? 'Open import page' : '打开导入页')));
     }
 
     // ─────────────────────────── 用量 ───────────────────────────
@@ -10216,6 +10436,8 @@ const probeOne = async (id) => {
       { id: 'models', label: '模型' },
       { id: 'chat', label: '对话测试' },
       { id: 'log', label: '日志' },
+      /* 放在最后：导入是一次性任务，不该占用常用页签的位置 */
+      { id: 'import', label: '导入' },
     ];
 
     /**
@@ -11228,7 +11450,7 @@ const probeOne = async (id) => {
           className: 'wb-tab-panel wb-slide-' + slideDir,
         },
           tab === 'overview' ? h(OverviewPanel, panelProps) : null,
-          tab === 'accounts' ? h(AccountsPanel, { onStartConsole: startConsole, busy, reloadStatus, pageStatus: status }) : null,
+          tab === 'accounts' ? h(AccountsPanel, { onStartConsole: startConsole, busy, reloadStatus, pageStatus: status, onOpenImport: () => switchTab('import') }) : null,
           tab === 'usage' ? h(UsagePanel, { onOpenTab: switchTab }) : null,
           tab === 'requests' ? h(RequestsPanel, null) : null,
           tab === 'checkin' ? h(CheckinPanel, {
@@ -11272,6 +11494,7 @@ const probeOne = async (id) => {
             abortRef: chatAbortRef,
             accountKey,
           }) : null,
+          tab === 'import' ? h(ImportPanel, null) : null,
           tab === 'log' ? h(LogPanel, { status }) : null) : null);
     }
 
