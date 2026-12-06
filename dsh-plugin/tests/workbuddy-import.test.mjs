@@ -21,6 +21,9 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 
+const parsers = await import(
+  `file://${join(HERE, '..', 'lib', 'client-parsers.mjs').replace(/\\/g, '/')}?t=${Date.now()}`
+);
 const mod = await import(
   `file://${join(HERE, '..', 'lib', 'workbuddy-import.mjs').replace(/\\/g, '/')}?t=${Date.now()}`
 );
@@ -335,5 +338,102 @@ test('listWorkBuddySessions：clientId / userId 过滤生效', () => {
   if (first.userId) {
     const byUser = mod.listWorkBuddySessions({ userId: first.userId });
     assert.ok(byUser.every((s) => s.userId === first.userId), 'userId 过滤应生效');
+  }
+});
+
+/* ── 四个客户端全都支持 ── */
+
+test('CLIENT_SOURCES：WorkBuddy / WorkBuddyAI / Qoder / Codex 全都 supported', () => {
+  /*
+   * 上一版 Qoder 与 Codex 标的是「暂不支持」。现在四个解析器都写好了
+   * （workbuddy / qoder / codex 三种格式），不该再有任何 false。
+   */
+  const kinds = new Set(mod.CLIENT_SOURCES.map((c) => c.kind));
+  for (const k of ['workbuddy', 'qoder', 'codex']) {
+    assert.ok(kinds.has(k), `必须支持 ${k} 格式`);
+  }
+  for (const c of mod.CLIENT_SOURCES) {
+    assert.ok(c.kind, `${c.id} 必须有 kind（决定用哪个解析器）`);
+  }
+});
+
+test('detectClients：所有检测到的客户端都 supported=true', () => {
+  for (const c of mod.detectClients()) {
+    assert.equal(c.supported, true, `${c.name} 应标记为支持`);
+  }
+});
+
+/* ── Qoder / Codex 解析器 ── */
+
+test('parseQoderSession：user/assistant 与 tool_use 都能转', () => {
+  const raw = [
+    JSON.stringify({ type: 'user', uuid: 'u1', timestamp: '2026-01-01T00:00:00Z', cwd: 'E:\\x', message: { role: 'user', content: [{ type: 'text', text: '问题' }] } }),
+    JSON.stringify({ type: 'assistant', uuid: 'a1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'Grep', input: { pattern: 'x' } }] } }),
+    JSON.stringify({ type: 'assistant', uuid: 'a2', timestamp: '2026-01-01T00:00:02Z', message: { role: 'assistant', content: [{ type: 'text', text: '回答' }] } }),
+  ].join('\n');
+
+  const r = parsers.parseQoderSession(raw);
+  assert.equal(r.cwd, 'E:\\x', '应从任一行取到 cwd');
+  assert.equal(r.msgs.length, 3);
+  assert.deepEqual(r.msgs.map((m) => m.kind), ['user', 'tool_call', 'assistant']);
+  assert.equal(r.msgs[0].text, '问题');
+  assert.equal(r.msgs[1].name, 'Grep');
+  assert.equal(r.msgs[2].text, '回答');
+});
+
+test('parseCodexSession：只收 user/assistant，丢掉 developer 注入上下文', () => {
+  /*
+   * Codex 的 response_item 里 role 有 user / assistant / developer / system。
+   * developer/system 是 app-context、AGENTS.md 之类的**注入内容**，
+   * 不是用户的对话 —— 导进来会变成一堆莫名其妙的"用户"消息。
+   */
+  const raw = [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-01-01T00:00:00Z', payload: { cwd: 'D:\\proj', id: 's1' } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-01-01T00:00:01Z', payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'app-context 注入' }] } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-01-01T00:00:02Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '真正的问题' }] } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-01-01T00:00:03Z', payload: { type: 'function_call', name: 'shell', call_id: 'c1', arguments: '{}' } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-01-01T00:00:04Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '回答' }] } }),
+  ].join('\n');
+
+  const r = parsers.parseCodexSession(raw);
+  assert.equal(r.cwd, 'D:\\proj');
+  assert.deepEqual(r.msgs.map((m) => m.kind), ['user', 'tool_call', 'assistant'],
+    'developer 消息必须被丢掉');
+  assert.equal(r.msgs[0].text, '真正的问题');
+});
+
+test('解析器产物能被 toDshEvents 直接吃下（管道复用）', () => {
+  /* 这是把 Qoder/Codex 接进来的关键：只要转成 {kind,text,time}，下游完全一样 */
+  const raw = JSON.stringify({ type: 'user', timestamp: '2026-01-01T00:00:00Z', cwd: 'E:\\x', message: { role: 'user', content: [{ type: 'text', text: 'Q' }] } });
+  const r = parsers.parseQoderSession(raw);
+  const events = mod.toDshEvents({ title: 't', msgs: r.msgs }, 'sess-q', 1000);
+  assert.equal(events[0].type, 'session');
+  assert.ok(events.some((e) => e.type === 'user/message'), '应产出 user/message');
+});
+
+/* ── 账号昵称 ── */
+
+test('groupByClientAndUser：有昵称时 displayName 用昵称而不是 uid', () => {
+  const list = [
+    { sessionId: 's1', clientId: 'workbuddy', clientName: 'WorkBuddy', userId: 'aaaa1111-bbbb', cwd: 'E:\\x', title: 't', msgs: 3, exists: false },
+  ];
+  const nicks = new Map([['aaaa1111-bbbb', '参樟']]);
+  const g = mod.groupByClientAndUser(list, nicks);
+  assert.equal(g[0].users[0].nickname, '参樟');
+  assert.equal(g[0].users[0].displayName, '参樟', 'displayName 应优先用昵称');
+
+  /* 没昵称时退回 uid 短码，不能是空 */
+  const g2 = mod.groupByClientAndUser(list, new Map());
+  assert.equal(g2[0].users[0].displayName, 'aaaa1111');
+});
+
+test('readAccountNicknames：加密字段不会变成 [object Object]', async () => {
+  const acc = await import(`file://${join(HERE, '..', 'lib', 'workbuddy-accounts.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
+  const map = acc.readAccountNicknames();
+  assert.ok(map instanceof Map);
+  for (const [uid, nick] of map) {
+    assert.ok(uid, 'uid 不能为空');
+    assert.ok(!nick.includes('[object'), `昵称不能是 [object Object]（uid=${uid}）`);
+    assert.equal(typeof nick, 'string');
   }
 });

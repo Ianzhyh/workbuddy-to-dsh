@@ -34,6 +34,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync,
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { parseCodexSession, parseQoderSession } from './client-parsers.mjs';
 
 export const WB_PROJECTS = join(homedir(), '.workbuddy', 'projects');
 export const WB_DB = join(homedir(), '.workbuddy', 'workbuddy.db');
@@ -48,8 +49,10 @@ export const DSH_SESSIONS = join(homedir(), '.dsh', 'sessions');
  *   · Qoder                    ~/.qoder/projects          371MB / 418 会话
  *   · Codex                    ~/.codex/sessions          229MB / 39 会话
  *
- * 两个 WorkBuddy 版本**共用同一套 jsonl 格式**，只是数据目录不同；Qoder 与
- * Codex 的格式不同，暂不支持（列表里仍然显示，标注「暂不支持」）。
+ * **四种格式全都支持**（`kind` 决定用哪个解析器）：
+ *   · workbuddy —— `{type:'message', role, content[]}`（国内与国际版共用）
+ *   · qoder     —— `{type:'user'|'assistant', message:{content[]}}`
+ *   · codex     —— `{type:'response_item', payload:{type:'message', …}}`
  *
  * `db` 是用于取 cwd/title 的 sqlite（只有 WorkBuddy 系有）。
  */
@@ -98,8 +101,21 @@ export function detectClients() {
       nameEn: c.nameEn,
       kind: c.kind,
       path: c.projects,
-      supported: c.kind === 'workbuddy',
+      supported: true,
     }));
+}
+
+/**
+ * 按客户端类型分派解析器。
+ *
+ * @param {string} kind workbuddy | qoder | codex
+ * @param {string} file
+ * @returns {{title: string, cwd: string, msgs: Array<object>}}
+ */
+function parseByKind(kind, file) {
+  if (kind === 'qoder') return parseQoderSession(readFileSync(file, 'utf8'));
+  if (kind === 'codex') return parseCodexSession(readFileSync(file, 'utf8'));
+  return readWorkBuddySession(file);
 }
 
 /* ────────────────────────── cwd 编码 ────────────────────────── */
@@ -515,72 +531,109 @@ export function readSessionIndex(dbPath = WB_DB) {
  *
  * @param {object} [opts]
  * @param {number} [opts.minMsgs] 少于此消息数的会话不列
- * @param {string} [opts.clientId] 只列这个客户端（默认全部支持的客户端）
+ * @param {string} [opts.clientId] 只列这个客户端（默认全部）
  * @param {string} [opts.userId] 只列这个账号
- * @returns {Array<{sessionId, project, title, cwd, userId, clientId, clientName, msgs, events, targetFile, exists, size}>}
+ * @returns {Array<object>}
  */
 export function listWorkBuddySessions({ minMsgs = 1, clientId, userId } = {}) {
   const out = [];
   const clients = CLIENT_SOURCES.filter(
-    (c) => c.kind === 'workbuddy' && existsSync(c.projects) && (!clientId || c.id === clientId),
+    (c) => existsSync(c.projects) && (!clientId || c.id === clientId),
   );
 
   for (const client of clients) {
-    const index = readSessionIndex(client.db);
-    for (const p of readdirSync(client.projects, { withFileTypes: true })) {
-      if (!p.isDirectory()) continue;
-      const dir = join(client.projects, p.name);
-      let files;
-      try {
-        files = readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
-      } catch {
-        continue;
-      }
-      for (const f of files) {
-        const sessionId = basename(f, '.jsonl');
-        const src = join(dir, f);
-        let sess;
+    const index = client.kind === 'workbuddy' ? readSessionIndex(client.db) : new Map();
+
+    /*
+     * 目录结构因客户端而异：
+     *   workbuddy / qoder   <projects>/<项目目录>/<sessionId>.jsonl
+     *   codex               <sessions>/<年>/<月>/<日>/rollout-….jsonl   （扁平，无项目层）
+     * 所以先把所有 jsonl 找出来，连同「项目名」一起交给下面统一处理。
+     */
+    const entries = [];
+    if (client.kind === 'codex') {
+      const walk = (d, depth = 0) => {
+        if (depth > 4) return;
+        let es;
         try {
-          sess = readWorkBuddySession(src);
+          es = readdirSync(d, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of es) {
+          const p = join(d, e.name);
+          if (e.isDirectory()) walk(p, depth + 1);
+          else if (e.name.endsWith('.jsonl')) entries.push({ file: p, project: 'codex' });
+        }
+      };
+      walk(client.projects);
+    } else {
+      let projects;
+      try {
+        projects = readdirSync(client.projects, { withFileTypes: true }).filter((d) => d.isDirectory());
+      } catch {
+        projects = [];
+      }
+      for (const p of projects) {
+        const dir = join(client.projects, p.name);
+        let files;
+        try {
+          files = readdirSync(dir).filter((f) => f.endsWith('.jsonl') && !f.includes('file-rollback'));
         } catch {
           continue;
         }
-        if (!sess.msgs.length || sess.msgs.length < minMsgs) continue;
-
-        const meta = index.get(sessionId);
-        if (meta?.cwd && !sess.cwd) sess.cwd = meta.cwd;
-        if (meta?.title && !sess.title) sess.title = meta.title;
-        const uid = meta?.userId || '';
-        if (userId && uid !== userId) continue;
-
-        /* 同一 session 可能被多个客户端导入过：目标路径带上 clientId 以免互相覆盖 */
-        const targetFile = join(
-          DSH_SESSIONS,
-          mangleCwd(sess.cwd),
-          `session-${sessionId}`,
-          'session.v4.jsonl.zstd',
-        );
-        out.push({
-          sessionId,
-          project: p.name,
-          title: sess.title,
-          cwd: sess.cwd,
-          userId: uid,
-          clientId: client.id,
-          clientName: client.name,
-          msgs: sess.msgs.length,
-          exists: existsSync(targetFile),
-          size: (() => {
-            try {
-              return statSync(src).size;
-            } catch {
-              return 0;
-            }
-          })(),
-          targetFile,
-          src,
-        });
+        for (const f of files) entries.push({ file: join(dir, f), project: p.name });
       }
+    }
+
+    for (const { file, project } of entries) {
+      /* codex 的 sessionId 在文件名里：rollout-<时间>-<uuid>.jsonl */
+      const base = basename(file, '.jsonl');
+      const sessionId = client.kind === 'codex'
+        ? (/^rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(base)?.[1] || base)
+        : base;
+
+      let sess;
+      try {
+        sess = parseByKind(client.kind, file);
+      } catch {
+        continue;
+      }
+      if (!sess.msgs.length || sess.msgs.length < minMsgs) continue;
+
+      const meta = index.get(sessionId);
+      if (meta?.cwd && !sess.cwd) sess.cwd = meta.cwd;
+      if (meta?.title && !sess.title) sess.title = meta.title;
+      const uid = meta?.userId || '';
+      if (userId && uid !== userId) continue;
+
+      const targetFile = join(
+        DSH_SESSIONS,
+        mangleCwd(sess.cwd),
+        `session-${sessionId}`,
+        'session.v4.jsonl.zstd',
+      );
+      out.push({
+        sessionId,
+        project,
+        title: sess.title,
+        cwd: sess.cwd,
+        userId: uid,
+        clientId: client.id,
+        clientName: client.name,
+        kind: client.kind,
+        msgs: sess.msgs.length,
+        exists: existsSync(targetFile),
+        size: (() => {
+          try {
+            return statSync(file).size;
+          } catch {
+            return 0;
+          }
+        })(),
+        targetFile,
+        src: file,
+      });
     }
   }
 
@@ -593,9 +646,10 @@ export function listWorkBuddySessions({ minMsgs = 1, clientId, userId } = {}) {
  * 面板要回答的问题：**这批对话是哪个客户端的哪个账号的？**
  *
  * @param {Array<object>} list listWorkBuddySessions 的结果
- * @returns {Array<{clientId, clientName, users: Array<{userId, shortId, cwdGroups: Array<{cwd, count, msgs, imported, sessions}>}>}>}
+ * @param {Map<string,string>} [nicknames] uid → 昵称（来自桥，已解密）
+ * @returns {Array<{clientId, clientName, users: Array<{userId, shortId, nickname, displayName, cwdGroups}>}>}
  */
-export function groupByClientAndUser(list) {
+export function groupByClientAndUser(list, nicknames = new Map()) {
   const byClient = new Map();
 
   for (const s of list) {
@@ -605,7 +659,15 @@ export function groupByClientAndUser(list) {
     const client = byClient.get(s.clientId);
     const uid = s.userId || '';
     if (!client.users.has(uid)) {
-      client.users.set(uid, { userId: uid, shortId: uid ? uid.slice(0, 8) : '', groups: new Map() });
+      const nick = (nicknames.get(uid) || '').trim();
+      client.users.set(uid, {
+        userId: uid,
+        shortId: uid ? uid.slice(0, 8) : '',
+        nickname: nick,
+        /* 有昵称就显示昵称，没有才退回 uid 短码 —— 面板上不能是一串 UUID */
+        displayName: nick || (uid ? uid.slice(0, 8) : ''),
+        groups: new Map(),
+      });
     }
     const user = client.users.get(uid);
     const cwd = s.cwd || '';
@@ -632,6 +694,8 @@ export function groupByClientAndUser(list) {
       .map((u) => ({
         userId: u.userId,
         shortId: u.shortId,
+        nickname: u.nickname,
+        displayName: u.displayName,
         groups: [...u.groups.values()].sort((a, b) => b.count - a.count),
       }))
       .sort((a, b) => {
@@ -681,7 +745,7 @@ export function importSessions({
       continue;
     }
     try {
-      const sess = readWorkBuddySession(s.src);
+      const sess = parseByKind(s.kind || 'workbuddy', s.src);
       const createdAt = sess.msgs[0]?.time || Date.now();
       const events = toDshEvents(sess, s.sessionId, createdAt);
       if (!dryRun) {

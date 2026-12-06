@@ -1600,9 +1600,9 @@ body.dark .wb-root,
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
-/* ── 导入页 ───────────────────────────────────────────────────────── */
+/* ── 导入页（三级折叠）───────────────────────────────────────────── */
 /*
- * 统计条：4 个数字并排。用 grid 而不是 flex —— flex 在窄面板里会把
+ * 统计条：4 个数字并排。用 grid 而非 flex —— flex 在窄面板里会把
  * "已导入"这种长标签挤成两行，四个数字高度不齐。
  */
 .wb-import-stats{
@@ -1623,49 +1623,81 @@ body.dark .wb-root,
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
 
-/* 客户端标题行 */
+/* 折叠三角 */
+.wb-import-caret{
+  display:inline-block;flex:0 0 auto;width:12px;
+  font-size:10px;line-height:1;
+  transition:transform .16s ease;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+}
+.wb-import-caret.open{transform:rotate(90deg)}
+.wb-import-twisty{
+  display:flex;align-items:center;gap:6px;
+  flex:1 1 auto;min-width:0;
+  appearance:none;border:0;background:transparent;
+  padding:2px 0;margin:0;cursor:pointer;color:inherit;
+  font:inherit;text-align:left;
+}
+.wb-import-twisty:hover .wb-import-caret{color:var(--dsw-alias-label-primary,inherit)}
+
+/* 客户端卡片头 */
+.wb-import-client{padding-top:2px}
 .wb-import-client-head{
   display:flex;align-items:center;gap:8px;flex-wrap:wrap;
-  margin:0 0 8px;padding-bottom:7px;
-  border-bottom:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.14));
+  margin:0;padding:0;
 }
-.wb-import-client-badge{
-  flex:0 0 auto;font-size:10px;font-weight:600;letter-spacing:.04em;
-  text-transform:uppercase;padding:2px 7px;border-radius:999px;
+.wb-import-client-name{
+  font-size:13.5px;font-weight:650;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.wb-import-client-meta{
+  flex:1 1 auto;min-width:0;font-size:11px;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.wb-import-client-head .wb-btn{flex:0 0 auto}
+
+/* 账号块：左侧竖线表明"这几个项目属于同一个号" */
+.wb-import-user{
+  margin:8px 0 0;padding-left:10px;
+  border-left:2px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.2));
+}
+.wb-import-user-head{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+}
+.wb-import-user-name{
+  font-size:12.5px;font-weight:600;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+/* 有昵称时把 uid 短码降级成淡色后缀 */
+.wb-import-user-uid{
+  flex:0 0 auto;font-size:10px;font-family:ui-monospace,monospace;
+  padding:1px 5px;border-radius:5px;
   background:var(--dsw-alias-bg-secondary,rgba(128,128,128,.12));
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
-
-/* 账号块：左侧一条竖线表明"这几组属于同一个账号" */
-.wb-import-user{
-  margin:0 0 10px;padding-left:10px;
-  border-left:2px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.2));
+.wb-import-user-meta{
+  flex:1 1 auto;min-width:0;font-size:11px;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
-.wb-import-user:last-child{margin-bottom:0}
-.wb-import-user-head{
-  display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 4px;
-}
-.wb-import-user-head b{font-size:12.5px;font-weight:600}
-.wb-import-user-head .wb-btn{margin-left:auto}
 
-/* 分组 */
+/* 项目层 */
 .wb-import-group{
-  border-top:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.14));
-  padding:8px 0 2px;
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  margin:4px 0 0;padding:3px 0;
 }
-.wb-import-group:first-of-type{border-top:0;padding-top:0}
-.wb-import-group-head{
-  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
-}
-.wb-import-group-head .wb-check{flex:1 1 auto;min-width:0}
-.wb-import-group-head .wb-check b{
-  display:block;font-size:12.5px;font-weight:600;
+.wb-import-group-name{
+  font-size:12px;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
-.wb-import-group-head .wb-note{flex:0 1 auto;font-size:11px}
+.wb-import-group-meta{
+  flex:0 0 auto;font-size:10.5px;
+  color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
+}
 
 /* 会话行 */
-.wb-import-list{display:flex;flex-direction:column;gap:1px;margin:6px 0 2px 20px}
+.wb-import-list{display:flex;flex-direction:column;gap:1px;margin:2px 0 4px 20px}
 .wb-import-row{
   display:flex;align-items:center;gap:8px;
   padding:4px 6px;border-radius:6px;cursor:pointer;
@@ -1686,7 +1718,6 @@ body.dark .wb-root,
 @media (max-width:520px){
   .wb-import-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
-
 `;
 
 /* 高度档位的**内容**规则（JS 侧）：
@@ -7298,24 +7329,20 @@ body.dark .wb-root,
         h(ImportCard, { onOpen: onOpenImport }));
     }
 
-    // ─────────────────────── WorkBuddy 对话导入面板 ───────────────────────
+// ─────────────────────── 对话导入面板 ───────────────────────
     /*
      * 独立的「导入」页签。
      *
-     * ## 为什么按「客户端 × 账号」分区
+     * ## 三级折叠
      *
-     * 本机实测同时有 4 个客户端带对话数据：
-     *   WorkBuddy（国内）398MB / WorkBuddyAI（国际）278MB / Qoder 371MB / Codex 229MB
-     * 而 WorkBuddy 内部还分了多个账号（user_id）—— 同一个客户端下，
-     * 不同账号的对话是**完全隔离**的两批，混在一起列出来用户根本分不清
-     * 哪条是哪个号说的。
+     * 层级：**客户端 → 账号 → 项目 → 会话**，默认全部闭合，点开才看到下一层。
      *
-     * 所以面板的层级是：客户端 → 账号 → 项目 → 会话。
+     * 为什么默认闭合：本机实测 473 个会话、4 个客户端、6 个账号。全展开的话
+     * 一屏全是会话标题，根本找不到"我想导哪个号"。折叠后首屏只有 4 行客户端卡片，
+     * 一眼就能定位。
      *
-     * 交互原则：
-     *   · 每一层都能整组导入，也能展开逐条勾选
-     *   · 已导入的灰掉、不可再选（除非打开「覆盖」）
-     *   · 导入前给出"将导入 N 个会话 / M 条消息"的明确数字
+     * 展开状态用一个 Set 记（`expanded`），key 是「层级:标识」，
+     * 这样客户端/账号/项目各自独立，互不影响。
      */
     function ImportPanel() {
       const en = useLang() === 'en';
@@ -7340,33 +7367,37 @@ body.dark .wb-root,
 
       useEffect(() => { void load(); }, []);
 
+      const toggleOpen = (key, forceOpen) => {
+        const next = new Set(expanded);
+        const want = forceOpen === undefined ? !next.has(key) : forceOpen;
+        if (want) next.add(key); else next.delete(key);
+        setExpanded(next);
+      };
+      const isOpen = (key) => expanded.has(key);
+
       /* 摊平所有会话，便于统计与选择 */
       const allSessions = (data?.clients || []).flatMap((c) =>
         c.users.flatMap((u) => u.groups.flatMap((g) =>
           g.sessions.map((s) => ({ ...s, cwd: g.cwd, userId: u.userId, clientId: c.clientId })))));
 
+      const keyOf = (s) => `${s.clientId}:${s.sessionId}`;
       const pickedList = [...picked];
       const pickedMsgs = allSessions
-        .filter((s) => picked.has(`${s.clientId}:${s.sessionId}`))
+        .filter((s) => picked.has(keyOf(s)))
         .reduce((n, s) => n + (s.msgs || 0), 0);
 
-      const keyOf = (s) => `${s.clientId}:${s.sessionId}`;
-
-      const toggle = (s) => {
+      const toggleOne = (s) => {
         const next = new Set(picked);
         const k = keyOf(s);
-        if (next.has(k)) next.delete(k);
-        else next.add(k);
+        if (next.has(k)) next.delete(k); else next.add(k);
         setPicked(next);
       };
-
       const toggleMany = (sessions) => {
         const selectable = sessions.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
         const next = new Set(picked);
         for (const s of selectable) {
-          if (allIn) next.delete(keyOf(s));
-          else next.add(keyOf(s));
+          if (allIn) next.delete(keyOf(s)); else next.add(keyOf(s));
         }
         setPicked(next);
       };
@@ -7400,7 +7431,8 @@ body.dark .wb-root,
         return String(s.title || '').toLowerCase().includes(k)
           || String(s.cwd || '').toLowerCase().includes(k)
           || String(s.sessionId || '').toLowerCase().includes(k)
-          || String(s.userId || '').toLowerCase().includes(k);
+          || String(s.userId || '').toLowerCase().includes(k)
+          || String(s.nickname || '').toLowerCase().includes(k);
       };
 
       if (loading && !data) {
@@ -7412,10 +7444,6 @@ body.dark .wb-root,
           h(Alert, { bad: true }, error),
           h('div', { className: 'wb-actions' }, h(Btn, { onClick: () => { void load(); } }, en ? 'Retry' : '重试')));
       }
-      /*
-       * 宿主端旧构建、或者接口还没挂上时 data 会是 null —— 不能直接读
-       * data.clients（会抛 TypeError 把整页打挂）。给个可行动的空态。
-       */
       if (!data) {
         return h(Card, { title: en ? 'Import chats' : '导入对话' },
           h('p', { className: 'wb-note', style: { marginTop: 0 } },
@@ -7424,45 +7452,126 @@ body.dark .wb-root,
       }
 
       const clients = Array.isArray(data.clients) ? data.clients : [];
-      const detected = Array.isArray(data.detected) ? data.detected : [];
       const totalMsgs = allSessions.reduce((n, s) => n + (s.msgs || 0), 0);
       const importable = allSessions.filter((s) => !s.exists).length;
 
-      const renderGroup = (g, clientId, userId) => {
+      /* ── 单个会话 ── */
+      const rowOf = (s, clientId) => h('label', {
+        key: s.sessionId,
+        className: 'wb-import-row' + (s.exists ? ' wb-import-row-done' : ''),
+      },
+      h('input', {
+        type: 'checkbox',
+        checked: picked.has(keyOf({ ...s, clientId })),
+        disabled: s.exists && !force,
+        onChange: () => toggleOne({ ...s, clientId }),
+      }),
+      h('span', { className: 'wb-import-row-title' }, s.title || (en ? '(untitled)' : '(无标题)')),
+      h('span', { className: 'wb-import-row-meta' },
+        `${s.msgs}${en ? ' msgs' : ' 条'}${s.exists ? (en ? ' · done' : ' · 已导入') : ''}`));
+
+      /* ── 项目层 ── */
+      const groupOf = (g, clientId, userId) => {
         const items = g.sessions.filter((s) => matchKeyword({ ...s, cwd: g.cwd, userId, clientId }));
-        if (!items.length) return null;
-        const groupKey = `${clientId}|${userId}|${g.cwd}`;
-        const open = expanded.has(groupKey) || Boolean(keyword.trim());
-        return h('div', { key: groupKey, className: 'wb-import-group' },
+        const gk = `g:${clientId}|${userId}|${g.cwd}`;
+        const open = isOpen(gk) || Boolean(keyword.trim());
+        const selectable = items.filter((s) => force || !s.exists);
+        const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf({ ...s, clientId })));
+        return h('div', { key: gk, className: 'wb-import-group' },
           h('div', { className: 'wb-import-group-head' },
-            h('label', { className: 'wb-check' },
-              h('input', {
-                type: 'checkbox',
-                checked: items.filter((s) => force || !s.exists).length > 0
-                  && items.filter((s) => force || !s.exists).every((s) => picked.has(keyOf({ ...s, clientId }))),
-                disabled: !items.some((s) => force || !s.exists),
-                onChange: () => toggleMany(items.map((s) => ({ ...s, clientId }))),
-              }),
-              h('b', null, g.cwd || (en ? '(unknown)' : '(未知)'))),
-            h('span', { className: 'wb-note', style: { margin: 0 } },
-              `${g.count}${en ? ' chats · ' : ' 个 · '}${g.msgs}${en ? ' msgs · ' : ' 条 · '}${g.imported}${en ? ' imported' : ' 已导入'}`),
-            h(Btn, { sm: true, onClick: () => { const nx = new Set(expanded); if (nx.has(groupKey)) nx.delete(groupKey); else nx.add(groupKey); setExpanded(nx); } },
-              open ? (en ? 'Collapse' : '收起') : (en ? 'Expand' : '展开'))),
-          open ? h('div', { className: 'wb-import-list' },
-            ...items.map((s) => h('label', {
-              key: s.sessionId,
-              className: 'wb-import-row' + (s.exists ? ' wb-import-row-done' : ''),
-            },
             h('input', {
               type: 'checkbox',
-              checked: picked.has(keyOf({ ...s, clientId })),
-              disabled: s.exists && !force,
-              onChange: () => toggle({ ...s, clientId }),
+              checked: allIn,
+              disabled: !selectable.length,
+              onChange: () => toggleMany(items.map((s) => ({ ...s, clientId }))),
             }),
-            h('span', { className: 'wb-import-row-title' }, s.title || (en ? '(untitled)' : '(无标题)')),
-            h('span', { className: 'wb-import-row-meta' },
-              `${s.msgs}${en ? ' msgs' : ' 条'}${s.exists ? (en ? ' · imported' : ' · 已导入') : ''}`))))
-            : null);
+            h('button', {
+              type: 'button',
+              className: 'wb-import-twisty',
+              'aria-expanded': open,
+              onClick: () => toggleOpen(gk),
+            }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
+            h('span', { className: 'wb-import-group-name' }, g.cwd || (en ? '(unknown)' : '(未知)'))),
+            h('span', { className: 'wb-import-group-meta' },
+              `${g.count}${en ? ' / ' : ' / '}${g.msgs}${en ? ' msgs' : ' 条'}`)),
+          open ? h('div', { className: 'wb-import-list' }, ...items.map((s) => rowOf(s, clientId))) : null);
+      };
+
+      /* ── 账号层 ── */
+      const userOf = (u, c) => {
+        const uk = `u:${c.clientId}|${u.userId}`;
+        const open = isOpen(uk) || Boolean(keyword.trim());
+        const total = u.groups.reduce((n, g) => n + g.count, 0);
+        const msgs = u.groups.reduce((n, g) => n + g.msgs, 0);
+        const all = u.groups.flatMap((g) => g.sessions.map((s) => ({ ...s, clientId: c.clientId })));
+        const selectable = all.filter((s) => force || !s.exists);
+        const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
+        return h('div', { key: uk, className: 'wb-import-user' },
+          h('div', { className: 'wb-import-user-head' },
+            h('input', {
+              type: 'checkbox',
+              checked: allIn,
+              disabled: !selectable.length,
+              onChange: () => toggleMany(all),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'wb-import-twisty',
+              'aria-expanded': open,
+              onClick: () => toggleOpen(uk),
+            }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
+            /* 昵称优先 —— 用户认不出 UUID */
+            h('b', { className: 'wb-import-user-name' },
+              u.displayName || u.shortId || (en ? '(unknown account)' : '（未知账号）')),
+            u.nickname && u.shortId
+              ? h('span', { className: 'wb-import-user-uid' }, u.shortId)
+              : null),
+            h('span', { className: 'wb-import-user-meta' },
+              `${total}${en ? ' chats · ' : ' 个 · '}${msgs}${en ? ' msgs' : ' 条'}`),
+            h(Btn, {
+              sm: true,
+              disabled: busy !== '',
+              onClick: () => { void runImport({ clientId: c.clientId, userId: u.userId }); },
+            }, en ? 'Import account' : '导入此账号')),
+          open ? h('div', null, ...u.groups.map((g) => groupOf(g, c.clientId, u.userId))) : null);
+      };
+
+      /* ── 客户端层 ── */
+      const clientOf = (c) => {
+        const ck = `c:${c.clientId}`;
+        const open = isOpen(ck) || Boolean(keyword.trim());
+        const sessions = c.users.flatMap((u) => u.groups.flatMap((g) => g.sessions));
+        const msgs = c.users.flatMap((u) => u.groups).reduce((n, g) => n + g.msgs, 0);
+        const imported = sessions.filter((s) => s.exists).length;
+        const all = c.users.flatMap((u) => u.groups.flatMap((g) =>
+          g.sessions.map((s) => ({ ...s, clientId: c.clientId }))));
+        const selectable = all.filter((s) => force || !s.exists);
+        const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
+        return h(Card, { key: c.clientId, className: 'wb-import-client' },
+          h('div', { className: 'wb-import-client-head' },
+            h('input', {
+              type: 'checkbox',
+              checked: allIn,
+              disabled: !selectable.length,
+              onChange: () => toggleMany(all),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'wb-import-twisty',
+              'aria-expanded': open,
+              onClick: () => toggleOpen(ck),
+            }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
+            h('b', { className: 'wb-import-client-name' }, en ? (c.nameEn || c.clientName) : c.clientName)),
+            h('span', { className: 'wb-import-client-meta' },
+              `${sessions.length}${en ? ' chats' : ' 个会话'} · ${msgs}${en ? ' msgs' : ' 条'}`
+              + ` · ${c.users.length}${en ? ' accounts' : ' 个账号'}`
+              + (imported ? ` · ${imported}${en ? ' done' : ' 已导入'}` : '')),
+            h(Btn, {
+              sm: true,
+              disabled: busy !== '',
+              onClick: () => { void runImport({ clientId: c.clientId }); },
+            }, en ? 'Import client' : '导入此客户端')),
+          open ? h('div', null, ...c.users.map((u) => userOf(u, c))) : null);
       };
 
       return h(Fragment, null,
@@ -7489,7 +7598,7 @@ body.dark .wb-root,
               loading ? (en ? 'Refreshing…' : '刷新中…') : (en ? 'Refresh' : '刷新')),
             h('label', { className: 'wb-check' },
               h('input', { type: 'checkbox', checked: force, onChange: (e) => setForce(e.target.checked) }),
-              en ? 'Overwrite' : '覆盖已存在'),
+              en ? 'Overwrite' : '覆盖'),
             pickedList.length
               ? h(Btn, { primary: true, disabled: busy !== '', onClick: () => { void runImport({ sessionIds: pickedList.map((k) => k.split(':')[1]) }); } },
                 busy === 'import' ? (en ? 'Importing…' : '导入中…') : `${en ? 'Import selected' : '导入选中'} ${pickedList.length}`)
@@ -7503,51 +7612,17 @@ body.dark .wb-root,
               `${en ? 'Will import' : '将导入'} ${pickedList.length}${en ? ' chats / ' : ' 个会话 / '}${pickedMsgs}${en ? ' messages.' : ' 条消息。'}`)
             : null),
 
-        /* 不支持的客户端也列出来，免得用户以为没检测到 */
-        detected.some((c) => !c.supported)
-          ? h(Card, { title: en ? 'Other tools detected' : '检测到的其它工具' },
-            h('p', { className: 'wb-note', style: { marginTop: 0 } },
-              en ? 'These were found on this machine but their format is not supported yet.' : '这些工具本机有数据，但格式暂不支持导入。'),
-            ...detected.filter((c) => !c.supported).map((c) =>
-              h('div', { key: c.id, className: 'wb-import-group-head' },
-                h('span', null, en ? c.nameEn : c.name),
-                h('span', { className: 'wb-note', style: { margin: 0 } }, c.path))))
-          : null,
-
-        /* 客户端 → 账号 → 项目 → 会话 */
-        ...clients.map((c) => {
-          const clientSessions = c.users.flatMap((u) => u.groups.flatMap((g) =>
-            g.sessions.map((s) => ({ ...s, clientId: c.id }))));
-          const clientTotal = clientSessions.length;
-          const clientMsgs = c.users.flatMap((u) => u.groups).reduce((n, g) => n + g.msgs, 0);
-          return h(Card, { key: c.clientId, title: `${c.clientName}` },
-            h('div', { className: 'wb-import-client-head' },
-              h('span', { className: 'wb-import-client-badge' }, en ? 'Client' : '客户端'),
-              h('span', { className: 'wb-note', style: { margin: 0 } },
-                `${clientTotal}${en ? ' chats' : ' 个会话'} · ${clientMsgs}${en ? ' msgs' : ' 条消息'} · ${c.users.length}${en ? ' accounts' : ' 个账号'}`)),
-            ...c.users.map((u) => h('div', { key: u.userId || 'none', className: 'wb-import-user' },
-              h('div', { className: 'wb-import-user-head' },
-                h('b', null, u.shortId ? (en ? `Account ${u.shortId}` : `账号 ${u.shortId}`) : (en ? 'Account (unknown)' : '账号（未知）')),
-                h('span', { className: 'wb-note', style: { margin: 0 } },
-                  `${u.groups.reduce((n, g) => n + g.count, 0)}${en ? ' chats' : ' 个会话'}`),
-                h(Btn, {
-                  sm: true,
-                  disabled: busy !== '',
-                  onClick: () => { void runImport({ clientId: c.clientId, userId: u.userId }); },
-                }, en ? 'Import this account' : '导入此账号')),
-              ...u.groups.map((g) => renderGroup(g, c.clientId, u.userId)))))
-        }));
+        ...clients.map((c) => clientOf(c)));
     }
 
     /*
      * 账号页底部保留一个入口卡片 —— 用户在账号页时不必先去切页签。
-     * 点了就跳到导入页（由父组件传 onOpen）。
      */
     function ImportCard({ onOpen } = {}) {
       const en = useLang() === 'en';
       return h(Card, { title: en ? 'Import chats' : '导入对话' },
         h('p', { className: 'wb-note', style: { marginTop: 0 } },
-          en ? 'Bring conversations from WorkBuddy / WorkBuddyAI into dsh — chats only, no project files.' : '把 WorkBuddy / WorkBuddyAI 的历史对话搬进 dsh —— 只导对话，不含项目文件。'),
+          en ? 'Bring conversations from WorkBuddy / Qoder / Codex into dsh — chats only, no project files.' : '把 WorkBuddy / Qoder / Codex 的对话搬进 dsh —— 只导对话，不含项目文件。'),
         h('div', { className: 'wb-actions' },
           h(Btn, { onClick: onOpen }, en ? 'Open import page' : '打开导入页')));
     }

@@ -16,6 +16,7 @@ import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
 import { detectClients, groupByClientAndUser, importSessions, listWorkBuddySessions, mergeDuplicateSessionDirs } from './workbuddy-import.mjs';
+import { readAccountNicknames } from './workbuddy-accounts.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
@@ -1133,7 +1134,32 @@ export function createRouteTable(deps) {
             const url = new URL(req.url, 'http://127.0.0.1');
             const clientId = url.searchParams.get('client') || '';
             const list = listWorkBuddySessions({ clientId: clientId || undefined });
-            const clients = groupByClientAndUser(list);
+
+            /*
+             * 账号昵称从**桥**取，不从登录文件直接读。
+             *
+             * 原因：登录文件里 4 个账号有 3 个的 nickname 被 AtRest 加密成
+             * `{$wbEncrypted:1, envelope:"…"}`，我们这边没密钥解不开 ——
+             * 直接读会得到 [object Object]。桥有密钥，`/v1/checkin/accounts`
+             * 返回的已经是解密后的明文（实测：参樟 / ianzhyh / 176****0068 / …）。
+             *
+             * 桥没跑或读失败时不阻塞：退回登录文件里的明文（通常只有 1 个），
+             * 再退回 uid 短码。
+             */
+            let nicknames = new Map();
+            try {
+              const acc = await client.checkinAccounts();
+              for (const a of acc?.accounts || []) {
+                const uid = String(a.userId || a.uid || '');
+                const nick = String(a.nickname || '').trim();
+                if (uid && nick) nicknames.set(uid, nick);
+              }
+            } catch {
+              nicknames = readAccountNicknames();
+            }
+            if (!nicknames.size) nicknames = readAccountNicknames();
+
+            const clients = groupByClientAndUser(list, nicknames);
             /* 也把本机装了但还不支持的客户端报出来（Qoder / Codex），
                免得用户以为"没检测到" */
             const detected = detectClients();
