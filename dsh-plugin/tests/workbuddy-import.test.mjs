@@ -14,7 +14,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -262,13 +262,23 @@ test('mergeDuplicateSessionDirs：大小写不同的两个目录会合并成一�
 });
 
 test('mergeDuplicateSessionDirs：dry-run 不修改磁盘', () => {
-  const before = readdirSync(join(homedir(), '.dsh', 'sessions'), { withFileTypes: true })
-    .filter((d) => d.isDirectory()).length;
-  const r = mod.mergeDuplicateSessionDirs({ dryRun: true });
-  const after = readdirSync(join(homedir(), '.dsh', 'sessions'), { withFileTypes: true })
-    .filter((d) => d.isDirectory()).length;
-  assert.equal(after, before, 'dry-run 不能增删目录');
-  assert.ok(Array.isArray(r.groups), '应返回 groups 数组');
+  /* 用临时目录，不依赖本机 ~/.dsh/sessions（CI runner 上没有这个目录） */
+  const root = mkdtempSync(join(tmpdir(), 'wb-merge-dry-'));
+  try {
+    const sdir = join(root, 'sessions');
+    mkdirSync(join(sdir, '--E-A B--', 'session-a'), { recursive: true });
+    mkdirSync(join(sdir, '--E-A~0020B--', 'session-b'), { recursive: true });
+    writeFileSync(join(sdir, '--E-A B--', 'session-a', 'session.v4.jsonl.zstd'), 'a');
+    writeFileSync(join(sdir, '--E-A~0020B--', 'session-b', 'session.v4.jsonl.zstd'), 'b');
+    const before = readdirSync(sdir, { withFileTypes: true }).filter((d) => d.isDirectory()).length;
+    const r = mod.mergeDuplicateSessionDirs({ dryRun: true, sessionsDir: sdir });
+    const after = readdirSync(sdir, { withFileTypes: true }).filter((d) => d.isDirectory()).length;
+    assert.equal(after, before, 'dry-run 不能增删目录');
+    assert.ok(Array.isArray(r.groups), '应返回 groups 数组');
+    assert.equal(r.groups.length, 1, '应发现一组重复目录');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /* ── 客户端 × 账号分区 ── */
@@ -302,10 +312,15 @@ test('detectClients：只列本机真实存在的客户端，并标注是否支�
 });
 
 test('groupByClientAndUser：按客户端 → 账号分层，账号带短 id', () => {
-  const list = mod.listWorkBuddySessions();
+  /* 纯函数：喂固定列表，不依赖本机是否装过这些客户端（CI runner 上没有） */
+  const list = [
+    { key: 'workbuddy:s1', sessionId: 's1', clientId: 'workbuddy', clientName: 'WorkBuddy', userId: 'aaaa1111-bbbb-cccc', cwd: 'E:\\x', title: 't1', msgs: 3, exists: false },
+    { key: 'workbuddy:s2', sessionId: 's2', clientId: 'workbuddy', clientName: 'WorkBuddy', userId: 'aaaa1111-bbbb-cccc', cwd: 'E:\\x', title: 't2', msgs: 2, exists: true },
+    { key: 'qoder:s3', sessionId: 's3', clientId: 'qoder', clientName: 'Qoder', userId: '', cwd: 'E:\\y', title: 't3', msgs: 1, exists: false },
+  ];
   const grouped = mod.groupByClientAndUser(list);
 
-  assert.ok(grouped.length > 0, '应有分组');
+  assert.equal(grouped.length, 2, '应有分组');
   for (const c of grouped) {
     assert.ok(c.clientId, 'client 应有 id');
     assert.ok(c.clientName, 'client 应有展示名');
@@ -316,9 +331,12 @@ test('groupByClientAndUser：按客户端 → 账号分层，账号带短 id', (
       for (const g of u.groups) {
         assert.ok(g.cwd !== undefined, 'group 应有 cwd');
         assert.equal(g.sessions.length, g.count, 'sessions 长度应等于 count');
+        for (const s of g.sessions) assert.ok(s.key, '会话项带 clientId:sessionId 复合键');
       }
     }
   }
+  const qoder = grouped.find((c) => c.clientId === 'qoder');
+  assert.equal(qoder.users[0].isLocalOnly, true, '无 user_id 的客户端标「本机数据」');
 
   /* 会话总数守恒：分组前后不能丢 */
   const totalInGroups = grouped
