@@ -33,6 +33,14 @@ const ENTRIES = [
   ['dashboard', 'dashboard'],
   ['config.mjs', 'config.mjs'],
   ['lib', 'lib'],
+  /*
+   * 控制台（dashboard/server.mjs）直接复用插件的导入/昵称模块：
+   * 它们位于 `dsh-plugin/lib/`，不在根 `lib/` 里。不随 vendor 带上这三个文件的话，
+   * 独立包的 `vendor/dashboard/server.mjs` 一启动就 MODULE_NOT_FOUND（verify:standalone 会拦住）。
+   */
+  ['dsh-plugin/lib/workbuddy-import.mjs', 'dsh-plugin/lib/workbuddy-import.mjs'],
+  ['dsh-plugin/lib/workbuddy-accounts.mjs', 'dsh-plugin/lib/workbuddy-accounts.mjs'],
+  ['dsh-plugin/lib/client-parsers.mjs', 'dsh-plugin/lib/client-parsers.mjs'],
   ['LICENSE', 'LICENSE'],
   ['NOTICE.md', 'NOTICE.md'],
   ['.env.example', '.env.example'],

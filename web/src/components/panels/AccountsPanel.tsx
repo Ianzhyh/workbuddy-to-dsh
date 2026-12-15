@@ -70,6 +70,7 @@ export const AccountsPanel: React.FC = () => {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveItems, setArchiveItems] = useState<AccountArchiveEntry[] | null>(null);
+  const [archiveError, setArchiveError] = useState('');
 
   useEffect(() => {
     if (!regionTouched && pluginLogin?.loginRegion) {
@@ -110,6 +111,7 @@ export const AccountsPanel: React.FC = () => {
 
   const hiddenCount = desktopRows.filter((a) => a.hidden).length;
   const visibleDesktop = showHidden ? desktopRows : desktopRows.filter((a) => !a.hidden);
+  const archivedRows = accounts?.archivedAccounts || [];
   const activeSource = pluginLogin?.effective?.source || overview?.bridge?.auth?.source || 'desktop';
 
   // Auto-switch handler (fixes legacy missing handler & missing panel header!)
@@ -358,10 +360,15 @@ export const AccountsPanel: React.FC = () => {
   // Account Archive / Recovery
   const loadArchive = async () => {
     setArchiveBusy(true);
+    setArchiveError('');
     try {
       const r = await api<AccountArchiveResponse>('/api/account/archive');
-      const list = r.entries || r.archived || [];
+      const list = r.accounts || [];
       setArchiveItems(Array.isArray(list) ? list : []);
+      if (r.ok === false) setArchiveError(r.error || t('存档读取失败', 'Failed to read archive'));
+    } catch (e) {
+      setArchiveError(String((e as Error)?.message || e));
+      setArchiveItems([]);
     } finally {
       setArchiveBusy(false);
     }
@@ -372,8 +379,14 @@ export const AccountsPanel: React.FC = () => {
     try {
       const r = await api<AccountArchiveResponse>('/api/account/archive', { method: 'POST' });
       if (r.ok) {
-        setMsg(t('已扫描并保存本机账号快照。', 'Scanned and archived local account snapshots.'), 'good');
-        await loadArchive();
+        setMsg(
+          t('已扫描并保存本机账号快照。', 'Scanned and archived local account snapshots.')
+            + (r.degraded
+              ? t(` 其中 ${r.degraded} 份无法解密校验，仅备份原始文件。`, ` ${r.degraded} could not be decrypted and were backed up as raw files.`)
+              : ''),
+          'good',
+        );
+        await Promise.all([loadArchive(), loadAccounts()]);
       } else {
         setMsg(t('存档失败：', 'Archive failed: ') + (r.error || ''), 'err');
       }
@@ -382,19 +395,22 @@ export const AccountsPanel: React.FC = () => {
     }
   };
 
-  const handleRestoreArchive = async (entry: AccountArchiveEntry) => {
-    const ok = await confirm(t(`将存档快照 ${entry.account || entry.key} 恢复到登录目录？`, `Restore archived snapshot ${entry.account || entry.key} to login directory?`));
+  const restoreArchived = async (key: string, latest: string | undefined, label: string) => {
+    const ok = await confirm(t(
+      `将归档快照 ${label} 恢复到登录目录？（只写新快照，不覆盖客户端当前登录文件）`,
+      `Restore archived snapshot ${label} to the login directory? (New snapshot only; the active login file is untouched.)`,
+    ));
     if (!ok) return;
     setArchiveBusy(true);
     try {
       const r = await api<{ ok?: boolean; error?: string }>('/api/account/restore', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ key: entry.key, ...(entry.file ? { file: entry.file } : {}) }),
+        body: JSON.stringify({ key, ...(latest ? { file: latest } : {}) }),
       });
       if (r.ok) {
         setMsg(t('快照已恢复到登录目录。', 'Snapshot restored to login directory.'), 'good');
-        await Promise.all([loadAccounts(), loadOverview()]);
+        await Promise.all([loadAccounts(), loadOverview(), archiveOpen ? loadArchive() : Promise.resolve()]);
       } else {
         setMsg(t('恢复失败：', 'Restore failed: ') + (r.error || ''), 'err');
       }
@@ -517,7 +533,7 @@ export const AccountsPanel: React.FC = () => {
         <div id="accountList" className="space-y-2.5">
           {!accounts ? (
             <SkeletonBlock lines={3} />
-          ) : visibleDesktop.length === 0 && pluginOnlyCreds.length === 0 ? (
+          ) : visibleDesktop.length === 0 && pluginOnlyCreds.length === 0 && archivedRows.length === 0 ? (
             <EmptyState
               icon={<Users className="h-5 w-5" />}
               title={
@@ -743,6 +759,71 @@ export const AccountsPanel: React.FC = () => {
                   </div>
                 );
               })}
+
+              {/* Archived-only accounts: no live .info in login dir, but still in bridge archive */}
+              {archivedRows.length > 0 && (
+                <div className="pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <span className="text-[12px] font-semibold" style={{ color: 'var(--muted)' }}>
+                      {t('已归档（不在登录目录）', 'Archived (not in login directory)')} · {archivedRows.length}
+                    </span>
+                    <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      {t('恢复只写新快照，不覆盖客户端当前登录文件。', 'Restore writes a new snapshot and never overwrites the active login file.')}
+                    </span>
+                  </div>
+                  {archivedRows.map((row) => {
+                    const label = row.alias || row.nickname || row.account || row.uid || row.key;
+                    return (
+                      <div
+                        key={`arch:${row.key}`}
+                        className="rounded-xl p-3.5 mb-2 flex flex-wrap items-center justify-between gap-2.5"
+                        style={{ background: 'var(--surface-subtle)', border: '1px dashed var(--border)' }}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[13.5px] truncate" data-i18n-skip="" style={{ color: 'var(--text)' }}>
+                              {label}
+                            </span>
+                            <span className="wb-tag">{t('已归档', 'Archived')}</span>
+                            {row.expired && (
+                              <span className="wb-tag wb-tag-warn" title={t('上次记录的令牌到期时间已过', 'Last seen token expiry is in the past')}>
+                                {t('已过期', 'Expired')}
+                              </span>
+                            )}
+                            {row.verified === false && (
+                              <span className="wb-tag wb-tag-fail" title={t('当前无法解密校验，仅备份了原始文件', 'Could not decrypt to verify; raw file backed up only')}>
+                                {t('未验证', 'Unverified')}
+                              </span>
+                            )}
+                            {row.uid && pluginByUid.has(String(row.uid)) && (
+                              <span className="wb-tag wb-tag-info">{t('有插件凭据', 'Plugin credential')}</span>
+                            )}
+                          </div>
+                          <div className="mt-1 text-[11.5px] mono truncate" style={{ color: 'var(--muted)' }}>
+                            {[
+                              row.account || '',
+                              row.domain || '',
+                              row.lastSeenAt ? t(`上次见到 ${fmtDateTime(row.lastSeenAt)}`, `Last seen ${fmtDateTime(row.lastSeenAt)}`) : '',
+                              row.count ? t(`${row.count} 份存档`, `${row.count} snapshots`) : '',
+                            ].filter(Boolean).join(' · ')}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={archiveBusy}
+                            onClick={() => void restoreArchived(row.key, row.latest, label)}
+                            className="wb-btn wb-btn-sm"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            {t('恢复', 'Restore')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -772,34 +853,53 @@ export const AccountsPanel: React.FC = () => {
             </div>
             {archiveItems === null ? (
               <SkeletonBlock lines={2} />
+            ) : archiveError ? (
+              <div className="text-[12px] py-2" style={{ color: 'var(--danger, #c0392b)' }}>
+                {t('存档读取失败：', 'Archive read failed: ')}{archiveError}
+              </div>
             ) : archiveItems.length === 0 ? (
               <div className="text-[12px] py-2" style={{ color: 'var(--muted)' }}>
                 {t('暂无已存档快照，点击「立即存档」可保存当前登录目录快照。', 'No archived snapshots yet. Click "Archive now" to snapshot current login files.')}
               </div>
             ) : (
               <div className="space-y-1.5">
-                {archiveItems.map((entry) => (
-                  <div
-                    key={entry.key + (entry.file || '')}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12px]"
-                    style={{ background: 'var(--surface)', border: '1px solid var(--border-subtle)' }}
-                  >
-                    <div className="min-w-0">
-                      <span className="font-semibold mono" data-i18n-skip="">{entry.account || entry.uin || entry.key}</span>
-                      <span className="ml-2" style={{ color: 'var(--muted)' }}>
-                        {[entry.domain, entry.savedAt ? fmtDateTime(entry.savedAt) : ''].filter(Boolean).join(' · ')}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={archiveBusy}
-                      onClick={() => void handleRestoreArchive(entry)}
-                      className="wb-btn wb-btn-sm"
+                {archiveItems.map((entry) => {
+                  const label = entry.nickname || entry.uin || entry.uid || entry.key;
+                  return (
+                    <div
+                      key={entry.key + (entry.latest || '')}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12px]"
+                      style={{ background: 'var(--surface)', border: '1px solid var(--border-subtle)' }}
                     >
-                      {t('恢复', 'Restore')}
-                    </button>
-                  </div>
-                ))}
+                      <div className="min-w-0">
+                        <span className="font-semibold mono" data-i18n-skip="">{label}</span>
+                        {entry.expired && (
+                          <span className="wb-tag wb-tag-warn ml-1.5">{t('已过期', 'Expired')}</span>
+                        )}
+                        {entry.verified === false && (
+                          <span className="wb-tag wb-tag-fail ml-1.5" title={t('当前无法解密校验，仅备份了原始文件', 'Could not decrypt to verify; raw file backed up only')}>
+                            {t('未验证', 'Unverified')}
+                          </span>
+                        )}
+                        <span className="ml-2" style={{ color: 'var(--muted)' }}>
+                          {[
+                            entry.domain,
+                            entry.lastSeenAt ? fmtDateTime(entry.lastSeenAt) : '',
+                            entry.count ? t(`${entry.count} 份`, `${entry.count} files`) : '',
+                          ].filter(Boolean).join(' · ')}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={archiveBusy}
+                        onClick={() => void restoreArchived(entry.key, entry.latest, label)}
+                        className="wb-btn wb-btn-sm"
+                      >
+                        {t('恢复', 'Restore')}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

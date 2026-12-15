@@ -600,6 +600,7 @@ body.dark .wb-root,
  * 分隔线 + 小标题 + 自己的呼吸空间。
  */
 .wb-account-recover{margin-top:14px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l2,light-dark(#00000014,#ffffff1f))}
+.wb-account-archived{border-style:dashed;opacity:.92}
 .wb-account-recover-title{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--dsw-alias-text-weak,light-dark(#3b3f48,#c2c5cc))}
 .wb-account-recover-note{margin:6px 0 0}
 
@@ -2345,6 +2346,16 @@ body.dark .wb-root,
         'Use "Archive login state now" to keep a copy of the login directory, and "Recover a lost account" to rebuild a missing account from its plugin credential.',
       '客户端「换号」会用新账号覆盖同名登录文件（只有「登出」才留快照），所以换号后原来的号可能从列表里消失。点「立即存档」把当前登录目录保存一份；点「找回消失的账号」用插件凭据把消失的号重建回来。':
         'Switching accounts in the desktop app overwrites the login file in place (only signing out leaves a snapshot), so the previous account can disappear from this list. Use "Archive login state now" to keep a copy of the login directory, and "Recover a lost account" to rebuild a missing account from its plugin credential.',
+      // ── 已归档账号（不在登录目录，但存档里还有）──
+      '已归档': 'Archived',
+      '已归档（不在登录目录）': 'Archived (not in login directory)',
+      '有插件凭据': 'Has plugin credential',
+      '上次记录的令牌到期时间已过': 'Last seen token expiry is in the past',
+      '当前无法解密校验，仅备份了原始文件': 'Could not decrypt to verify; raw file backed up only',
+      '快照已恢复到登录目录（新快照，不覆盖客户端当前登录文件）。':
+        'Snapshot restored to the login directory (new snapshot; active login file untouched).',
+      '换号前会自动存档；已归档的账号会保留在上方列表并标「已归档」，可直接点恢复。':
+        'Credentials are archived before an account switch; archived accounts stay in the list above marked "Archived" and can be restored with one click.',
 
       // ── 用量 ──
       '用量统计': 'Usage',
@@ -6932,6 +6943,9 @@ body.dark .wb-root,
       const desktopUids = new Set(distinct.map((a) => a.userId).filter(Boolean).map(String));
       // 桌面端没有对应账号的插件凭据：也放进同一个账号列表，不再单独列一张卡。
       const pluginOnly = pluginCredentials.filter((c) => !desktopUids.has(String(c.uid)));
+      // 已归档账号（不在登录目录里、但存档里还有）：只展示 + 恢复，不参与拖拽/隐藏/切换。
+      const archived = (Array.isArray(data?.archivedAccounts) ? data.archivedAccounts : [])
+        .filter((row) => row && row.key && !(row.uid && desktopUids.has(String(row.uid))));
       /*
        * 列表壳的稳定依赖：只由「行结构」决定，而不是每次渲染都新建的 visible 数组。
        * 否则插件登录数据/轮询导致的任何父级重渲染都会让 effect 清理掉正在进行的拖拽。
@@ -7129,7 +7143,27 @@ body.dark .wb-root,
        * 首次安装（一个账号都没有）：把插件登录卡放到最上面。桌面账号列表对
        * "纯插件"用户没有意义，先看到「开始登录」才是最短路径。
        */
-      const firstRun = distinct.length === 0 && pluginOnly.length === 0;
+      const restoreArchived = async (row) => {
+        const label = row.alias || row.nickname || row.account || row.uid || row.key;
+        const ask = en
+          ? `Restore archived snapshot ${label} to the login directory? (New snapshot only; the active login file is untouched.)`
+          : `将归档快照 ${label} 恢复到登录目录？（只写新快照，不覆盖客户端当前登录文件）`;
+        if (!window.confirm(ask)) return;
+        setWorking('restore:' + row.key);
+        setMessage('');
+        const payload = { key: row.key, ...(row.latest ? { file: row.latest } : {}) };
+        const res = await postJson(CONSOLE_API + '/account/restore', payload);
+        setWorking('');
+        if (res.data?.ok) {
+          setMessage('快照已恢复到登录目录（新快照，不覆盖客户端当前登录文件）。');
+          reload();
+          if (reloadStatus) reloadStatus();
+          notifyAuthChanged();
+        } else {
+          setMessage('恢复失败：' + (res.data?.error || res.status));
+        }
+      };
+      const firstRun = distinct.length === 0 && pluginOnly.length === 0 && archived.length === 0;
       return h(Fragment, null,
         firstRun ? loginCard : null,
         h(Card, { title: '账号' },
@@ -7184,7 +7218,7 @@ body.dark .wb-root,
            要么逐字折断、要么被卡片裁掉（用户截图里的样子）。账号通常就 2~3 个，
            列表既能容纳长域名，也不会有列宽问题。 */
         h(AccountListShell, { place, deps: accountListKey },
-          visible.length === 0 && pluginOnly.length === 0
+          visible.length === 0 && pluginOnly.length === 0 && archived.length === 0
             ? h('p', { className: 'wb-note' }, distinct.length === 0
               ? '还没有账号。插件登录后，账号会出现在这里。'
               : '全部账号都被隐藏了 —— 勾选下方「显示已隐藏」可以恢复。')
@@ -7345,6 +7379,29 @@ body.dark .wb-root,
                 c.expiresAt ? h('span', null, fmtRemaining(c.expiresAt)) : null),
               h('div', { className: 'wb-account-sub' }, 'UID ' + String(c.uid).slice(0, 8) + '…'));
           }),
+          // 已归档账号：不在登录目录里，但存档里还有 —— 换号覆盖后可一键恢复。
+          ...archived.map((row) => {
+            const label = row.alias || row.nickname || row.account || row.uid || row.key;
+            return h('div', { key: 'a:' + row.key, className: 'wb-account wb-account-archived' },
+              h('div', { className: 'wb-account-head' },
+                h('div', { className: 'wb-account-title' },
+                  h('b', { title: row.uid || row.key, 'data-wb-raw': '' }, h(Raw, { text: label })),
+                  h(Pill, { tone: '', text: '已归档' }),
+                  row.expired ? h(Pill, { tone: 'warn', text: '已过期', title: '上次记录的令牌到期时间已过' }) : null,
+                  row.verified === false ? h(Pill, { tone: 'bad', text: '未验证', title: '当前无法解密校验，仅备份了原始文件' }) : null,
+                  row.uid && pluginByUid.has(String(row.uid)) ? h(Pill, { tone: '', text: '有插件凭据' }) : null),
+                h('div', { className: 'wb-account-primary' },
+                  h(Btn, {
+                    disabled: working === 'restore:' + row.key,
+                    onClick: () => { void restoreArchived(row); },
+                  }, working === 'restore:' + row.key ? '恢复中…' : '恢复'))),
+              h('div', { className: 'wb-account-sub' },
+                [row.account || row.uid || row.key, row.domain || '',
+                  row.lastSeenAt
+                    ? (en ? 'Last seen ' : '上次见到 ') + String(row.lastSeenAt).slice(0, 16).replace('T', ' ')
+                    : '',
+                  row.count ? (en ? `${row.count} snapshots` : `${row.count} 份存档`) : ''].filter(Boolean).join(' · ')));
+          }),
         // 不可用的账号把原因**写在页面上**，不要只藏在 tooltip 里
         visible.some((a) => !a.usable)
           ? h('div', { style: { marginTop: '10px' } },
@@ -7413,7 +7470,7 @@ body.dark .wb-root,
               },
             }, working === 'archive-sweep' ? '存档中…' : '立即存档登录状态')),
           h('p', { className: 'wb-note wb-account-recover-note' },
-            '客户端「换号」会用新账号覆盖同名登录文件（只有「登出」才留快照），所以换号后原来的号可能从列表里消失。点「立即存档」把当前登录目录保存一份；点「找回消失的账号」用插件凭据把消失的号重建回来。'))),
+            '换号前会自动存档；已归档的账号会保留在上方列表并标「已归档」，可直接点恢复。'))),
         firstRun ? null : loginCard,
         h(ImportCard, { onOpen: onOpenImport }));
     }
@@ -7444,6 +7501,7 @@ body.dark .wb-root,
       const [picked, setPicked] = useState(() => new Set());
       const [expanded, setExpanded] = useState(() => new Set());
       const [force, setForce] = useState(false);
+      const [failures, setFailures] = useState([]);
 
       const load = async () => {
         setLoading(true);
@@ -7494,6 +7552,7 @@ body.dark .wb-root,
       const runImport = async (opts) => {
         setBusy('import');
         setMsg('');
+        setFailures([]);
         const body = { ...opts };
         if (force) body.force = true;
         const res = await postJson('/workbuddy/import', body);
@@ -7501,16 +7560,65 @@ body.dark .wb-root,
         if (res.data?.ok) {
           const d = res.data;
           setMsg(
-            (en ? 'Imported ' : '已导入 ') + d.imported
-            + (en ? ', skipped ' : '，跳过 ') + d.skipped
-            + (en ? ', failed ' : '，失败 ') + d.failed
+            (en ? 'Imported ' : '已导入 ') + (d.imported ?? 0)
+            + (en ? ', skipped ' : '，跳过 ') + (d.skipped ?? 0)
+            + (en ? ', failed ' : '，失败 ') + (d.failed ?? 0)
+            + (d.backups ? (en ? ', backed up ' : '，已备份 ') + d.backups : '')
             + (en ? '. ' : '。')
             + (d.needRestart ? (en ? 'Restart dsh to see them.' : '重启 dsh 后可见。') : ''),
+          );
+          setFailures(
+            (Array.isArray(d.items) ? d.items : [])
+              .filter((it) => it && it.status === 'failed')
+              .map((it) => ({
+                key: `${it.clientId || ''}:${it.sessionId || ''}:${it.error || ''}`,
+                label: it.title || it.sessionId || '',
+                error: it.error || (en ? 'unknown error' : '未知错误'),
+              })),
           );
           setPicked(new Set());
           void load();
         } else {
           setMsg((en ? 'Import failed: ' : '导入失败：') + (res.data?.error || res.status));
+        }
+      };
+
+      /* 整理重复会话目录：先 dryRun 预览，确认后再真正移动 */
+      const handleMerge = async () => {
+        setBusy('merge');
+        setMsg('');
+        setFailures([]);
+        const dryRes = await postJson('/workbuddy/import', { action: 'merge', dryRun: true });
+        if (!dryRes.data?.ok) {
+          setBusy('');
+          setMsg((en ? 'Merge failed: ' : '整理失败：') + (dryRes.data?.error || dryRes.status));
+          return;
+        }
+        const groups = Array.isArray(dryRes.data.groups) ? dryRes.data.groups : [];
+        if (!groups.length) {
+          setBusy('');
+          setMsg(en ? 'No duplicate session directories found.' : '没有发现重复的会话目录。');
+          return;
+        }
+        const ask = en
+          ? `Found ${groups.length} duplicate directory group(s): ${dryRes.data.moved || 0} chat(s) will be moved, ${dryRes.data.renamed || 0} renamed, ${dryRes.data.removed || 0} empty dir(s) removed. Continue?`
+          : `发现 ${groups.length} 组重复目录：将移动 ${dryRes.data.moved || 0} 个会话、重命名 ${dryRes.data.renamed || 0} 个重名会话、删除 ${dryRes.data.removed || 0} 个空目录。继续？`;
+        if (!window.confirm(ask)) {
+          setBusy('');
+          return;
+        }
+        const done = await postJson('/workbuddy/import', { action: 'merge' });
+        setBusy('');
+        if (done.data?.ok) {
+          setMsg(
+            (en
+              ? `Merged ${groups.length} group(s) · moved ${done.data.moved || 0} · renamed ${done.data.renamed || 0} · removed ${done.data.removed || 0}`
+              : `已合并 ${groups.length} 组 · 移动 ${done.data.moved || 0} · 重命名 ${done.data.renamed || 0} · 删除空目录 ${done.data.removed || 0}`)
+            + (done.data.needRestart ? (en ? ' — restart dsh to see them' : ' — 重启 dsh 后可见') : ''),
+          );
+          void load();
+        } else {
+          setMsg((en ? 'Merge failed: ' : '整理失败：') + (done.data?.error || done.status));
         }
       };
 
@@ -7543,6 +7651,9 @@ body.dark .wb-root,
       const clients = Array.isArray(data.clients) ? data.clients : [];
       const totalMsgs = allSessions.reduce((n, s) => n + (s.msgs || 0), 0);
       const importable = allSessions.filter((s) => !s.exists).length;
+      const searchActive = Boolean(keyword.trim());
+      const matchSessions = (g, clientId, userId, nickname) =>
+        g.sessions.filter((s) => matchKeyword({ ...s, cwd: g.cwd, userId, clientId, nickname }));
 
       /* ── 单个会话 ── */
       const rowOf = (s, clientId) => h('label', {
@@ -7560,12 +7671,14 @@ body.dark .wb-root,
         `${s.msgs}${en ? ' msgs' : ' 条'}${s.exists ? (en ? ' · done' : ' · 已导入') : ''}`));
 
       /* ── 项目层 ── */
-      const groupOf = (g, clientId, userId) => {
-        const items = g.sessions.filter((s) => matchKeyword({ ...s, cwd: g.cwd, userId, clientId }));
+      const groupOf = (g, clientId, userId, nickname, prefiltered) => {
+        const items = prefiltered || matchSessions(g, clientId, userId, nickname);
+        if (!items.length) return null;
         const gk = `g:${clientId}|${userId}|${g.cwd}`;
-        const open = isOpen(gk) || Boolean(keyword.trim());
+        const open = isOpen(gk) || searchActive;
         const selectable = items.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf({ ...s, clientId })));
+        const msgs = items.reduce((n, s) => n + (s.msgs || 0), 0);
         return h('div', { key: gk, className: 'wb-import-group' },
           h('div', { className: 'wb-import-head' },
             h('input', {
@@ -7582,18 +7695,23 @@ body.dark .wb-root,
             }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
             h('span', { className: 'wb-import-group-name' }, g.cwd || (en ? '(unknown)' : '(未知)'))),
             h('span', { className: 'wb-import-meta' },
-              `${g.count}${en ? ' / ' : ' / '}${g.msgs}${en ? ' msgs' : ' 条'}`)),
+              `${items.length}${en ? ' / ' : ' / '}${msgs}${en ? ' msgs' : ' 条'}`)),
           h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
           h('div', { className: 'wb-import-list' }, ...items.map((s) => rowOf(s, clientId)))));
       };
 
       /* ── 账号层 ── */
       const userOf = (u, c) => {
+        const matchedGroups = u.groups
+          .map((g) => ({ g, items: matchSessions(g, c.clientId, u.userId, u.nickname) }))
+          .filter((x) => x.items.length > 0);
+        if (!matchedGroups.length) return null;
         const uk = `u:${c.clientId}|${u.userId}`;
-        const open = isOpen(uk) || Boolean(keyword.trim());
-        const total = u.groups.reduce((n, g) => n + g.count, 0);
-        const msgs = u.groups.reduce((n, g) => n + g.msgs, 0);
-        const all = u.groups.flatMap((g) => g.sessions.map((s) => ({ ...s, clientId: c.clientId })));
+        const open = isOpen(uk) || searchActive;
+        const matched = matchedGroups.flatMap((x) => x.items);
+        const total = matched.length;
+        const msgs = matched.reduce((n, s) => n + (s.msgs || 0), 0);
+        const all = matched.map((s) => ({ ...s, clientId: c.clientId }));
         const selectable = all.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
         return h('div', { key: uk, className: 'wb-import-user' },
@@ -7627,22 +7745,27 @@ body.dark .wb-root,
               `${total}${en ? ' chats · ' : ' 个 · '}${msgs}${en ? ' msgs' : ' 条'}`),
             h(Btn, {
               sm: true,
-              disabled: busy !== '',
+              disabled: busy !== '' || searchActive,
+              title: searchActive ? (en ? 'Unavailable while searching — clear the search first' : '搜索时不可用，请清空搜索') : undefined,
               onClick: () => { void runImport({ clientId: c.clientId, userId: u.userId }); },
             }, en ? 'Import account' : '导入此账号')),
           h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
-            h('div', { className: 'wb-import-groups' }, ...u.groups.map((g) => groupOf(g, c.clientId, u.userId)))));
+            h('div', { className: 'wb-import-groups' }, ...matchedGroups.map(({ g, items }) => groupOf(g, c.clientId, u.userId, u.nickname, items)))));
       };
 
       /* ── 客户端层 ── */
       const clientOf = (c) => {
+        const userHasMatch = (u) => u.groups.some((g) => matchSessions(g, c.clientId, u.userId, u.nickname).length > 0);
+        const visibleUsers = c.users.filter((u) => !searchActive || userHasMatch(u));
+        if (!visibleUsers.length) return null;
         const ck = `c:${c.clientId}`;
-        const open = isOpen(ck) || Boolean(keyword.trim());
-        const sessions = c.users.flatMap((u) => u.groups.flatMap((g) => g.sessions));
-        const msgs = c.users.flatMap((u) => u.groups).reduce((n, g) => n + g.msgs, 0);
-        const imported = sessions.filter((s) => s.exists).length;
-        const all = c.users.flatMap((u) => u.groups.flatMap((g) =>
-          g.sessions.map((s) => ({ ...s, clientId: c.clientId }))));
+        const open = isOpen(ck) || searchActive;
+        const matchedSessions = visibleUsers.flatMap((u) =>
+          u.groups.flatMap((g) => matchSessions(g, c.clientId, u.userId, u.nickname)));
+        const sessionsCount = matchedSessions.length;
+        const msgs = matchedSessions.reduce((n, s) => n + (s.msgs || 0), 0);
+        const imported = matchedSessions.filter((s) => s.exists).length;
+        const all = matchedSessions.map((s) => ({ ...s, clientId: c.clientId }));
         const selectable = all.filter((s) => force || !s.exists);
         const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
         /*
@@ -7666,16 +7789,17 @@ body.dark .wb-root,
             }, h('span', { className: 'wb-import-caret' + (open ? ' open' : '') }, '▸'),
             h('b', { className: 'wb-import-client-name' }, en ? (c.nameEn || c.clientName) : c.clientName)),
             h('span', { className: 'wb-import-meta' },
-              `${sessions.length}${en ? ' chats' : ' 个会话'} · ${msgs}${en ? ' msgs' : ' 条'}`
-              + ` · ${c.users.length}${en ? ' accounts' : ' 个账号'}`
+              `${sessionsCount}${en ? ' chats' : ' 个会话'} · ${msgs}${en ? ' msgs' : ' 条'}`
+              + ` · ${visibleUsers.length}${en ? ' accounts' : ' 个账号'}`
               + (imported ? ` · ${imported}${en ? ' done' : ' 已导入'}` : '')),
             h(Btn, {
               sm: true,
-              disabled: busy !== '',
+              disabled: busy !== '' || searchActive,
+              title: searchActive ? (en ? 'Unavailable while searching — clear the search first' : '搜索时不可用，请清空搜索') : undefined,
               onClick: () => { void runImport({ clientId: c.clientId }); },
             }, en ? 'Import client' : '导入此客户端')),
           h('div', { className: 'wb-import-collapse' + (open ? ' open' : '') },
-            h('div', { className: 'wb-import-users' }, ...c.users.map((u) => userOf(u, c)))));
+            h('div', { className: 'wb-import-users' }, ...visibleUsers.map((u) => userOf(u, c)))));
       };
 
       return h(Fragment, null,
@@ -7704,16 +7828,34 @@ body.dark .wb-root,
               h('input', { type: 'checkbox', checked: force, onChange: (e) => setForce(e.target.checked) }),
               en ? 'Overwrite' : '覆盖'),
             pickedList.length
-              ? h(Btn, { primary: true, disabled: busy !== '', onClick: () => { void runImport({ sessionIds: pickedList.map((k) => k.split(':')[1]) }); } },
+              ? h(Btn, { primary: true, disabled: busy !== '', onClick: () => { void runImport({ keys: pickedList }); } },
                 busy === 'import' ? (en ? 'Importing…' : '导入中…') : `${en ? 'Import selected' : '导入选中'} ${pickedList.length}`)
               : null,
             importable > 0
-              ? h(Btn, { disabled: busy !== '', onClick: () => { void runImport({}); } },
+              ? h(Btn, {
+                disabled: busy !== '' || searchActive,
+                title: searchActive ? (en ? 'Unavailable while searching — clear the search first' : '搜索时不可用，请清空搜索') : undefined,
+                onClick: () => { void runImport({}); },
+              },
                 `${en ? 'Import all' : '全部导入'} ${importable}`)
-              : null),
+              : null,
+            h(Btn, {
+              disabled: busy !== '',
+              onClick: () => { void handleMerge(); },
+            }, busy === 'merge' ? (en ? 'Merging…' : '整理中…') : (en ? 'Merge duplicate folders' : '整理重复目录'))),
           pickedList.length
             ? h('p', { className: 'wb-note' },
               `${en ? 'Will import' : '将导入'} ${pickedList.length}${en ? ' chats / ' : ' 个会话 / '}${pickedMsgs}${en ? ' messages.' : ' 条消息。'}`)
+            : null,
+          failures.length
+            ? h(Alert, { bad: true },
+              h('div', null,
+                h('div', null, `${en ? 'Failure details' : '失败明细'} (${failures.length})`),
+                h('ul', { style: { margin: '4px 0 0', paddingLeft: '18px' } },
+                  ...failures.slice(0, 20).map((f) => h('li', { key: f.key }, `${f.label} — ${f.error}`))),
+                failures.length > 20
+                  ? h('div', null, `${en ? 'and' : '还有'} ${failures.length - 20} ${en ? 'more' : '条'}`)
+                  : null))
             : null),
 
         ...clients.map((c) => clientOf(c)));

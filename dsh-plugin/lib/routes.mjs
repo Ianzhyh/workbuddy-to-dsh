@@ -15,7 +15,7 @@ import { writeFileSync } from 'node:fs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
-import { detectClients, groupByClientAndUser, importSessions, listWorkBuddySessions, mergeDuplicateSessionDirs } from './workbuddy-import.mjs';
+import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from './workbuddy-import.mjs';
 import { readAccountNicknames } from './workbuddy-accounts.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
@@ -90,6 +90,8 @@ export function createRouteTable(deps) {
    */
   getAutoSwitch = () => ({ after: 0, envKey: '', envFile: '' }),
   setAutoSwitch = async () => { throw new Error('auto-switch editing is unavailable'); },
+  /** 对话导入请求入口（`/workbuddy/import` POST；测试可注入）。 */
+  importRequest = runImportRequest,
   readDefaultModel = () => null,
     saveDefaultModel = async () => { throw new Error('default model editing is unavailable'); },
     /** 用量上限快照：哪个账号的哪个模型触顶了（见 /workbuddy/limits）。 */
@@ -1174,32 +1176,21 @@ export function createRouteTable(deps) {
           }
 
           if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
-          if (readOnly(req, res)) return;
 
           const body = await readJsonBody(req);
 
           /*
-           * body.action === 'merge'：合并重复的会话目录。
+           * 统一走 workbuddy-import.mjs 的 runImportRequest：
+           *   · action === 'merge'：合并重复的会话目录（同一 cwd 的不同编码写法）
+           *   · 默认 import：映射 keys / sessionIds / clientId / userId / cwd / force / minMsgs / dryRun
            *
-           * 为什么要这个：dsh 的目录名是 cwd 编码，同一路径的不同写法（盘符
-           * 大小写、斜杠方向、空格）会生成不同目录，历史上已经产生过重复。
-           * mangleCwd 已修（盘符统一大写），但旧目录还在，需要一次性合并。
+           * 之前这里手工拼 importSessions 参数，**漏了 clientId / userId** ——
+           * 面板「导入此账号 / 导入此客户端」于是会变成全量导入。集中到共享入口
+           * 后两条 HTTP 路由（插件 + 控制台）不会再各写一份而漂移。
            */
-          if (body?.action === 'merge') {
-            const merged = mergeDuplicateSessionDirs({ dryRun: body?.dryRun === true });
-            log(`会话目录合并 ${body?.dryRun ? '(dry-run) ' : ''}组 ${merged.groups.length} / 移动 ${merged.moved} / 删除 ${merged.removed}`);
-            return sendJson(res, 200, { ok: true, ...merged, needRestart: body?.dryRun !== true && (merged.moved > 0 || merged.renamed > 0) });
-          }
-
-          const result = importSessions({
-            sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds.map(String) : undefined,
-            cwd: body?.cwd ? String(body.cwd) : undefined,
-            force: body?.force === true,
-            minMsgs: Number.isFinite(Number(body?.minMsgs)) ? Number(body.minMsgs) : 1,
-            dryRun: body?.dryRun === true,
-          });
-          log(`对话导入 ${body?.dryRun ? '(dry-run) ' : ''}导入 ${result.imported} / 跳过 ${result.skipped} / 失败 ${result.failed}`);
-          return sendJson(res, 200, { ok: true, ...result, needRestart: !body?.dryRun && result.imported > 0 });
+          const payload = await importRequest(body);
+          log(`对话导入 ${body?.dryRun ? '(dry-run) ' : ''}${payload.action || 'import'} 导入 ${payload.imported ?? 0} / 跳过 ${payload.skipped ?? 0} / 失败 ${payload.failed ?? 0}`);
+          return sendJson(res, 200, payload);
         } catch (error) {
           log('对话导入失败', error);
           return sendJson(res, 500, { ok: false, error: String(error?.message || error) });

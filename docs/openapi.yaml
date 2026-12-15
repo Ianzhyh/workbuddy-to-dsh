@@ -576,16 +576,18 @@ paths:
     get:
       summary: 账号存档清单（不含任何令牌）
       description: |
-        存档是每份**能解开**的桌面登录文件的原始密文副本，按账号（uid / uin）分目录。
-        存在理由：客户端「换号」会**原地覆盖**同名登录文件（只有「登出」才留快照），
-        被覆盖的账号在本机就没有第二份了。属管理面，`client key` 一律 403。
+        存档是每份桌面登录文件（含解不开但带明文 account.uid/uin 的降级副本）的原始密文副本，
+        按账号（uid / uin）分目录。存在理由：客户端「换号」会**原地覆盖/删掉**同名登录文件
+        （只有「登出」才留快照），被覆盖的账号在本机就没有第二份了。
+        桥在启动时、登录目录变化时（fs.watch + 指纹轮询）以及读到登录文件时自动存档。
+        属管理面，`client key` 一律 403。
       responses:
-        '200': { description: '`dir` / `lastSweepAt` / `scanned` / `accounts[]`（key、uid、uin、domain、latest、count、lastSeenAt、restoredAt、rebuiltAt）' }
+        '200': { description: '`dir` / `lastSweepAt` / `scanned` / `degraded` / `accounts[]`（key、uid、uin、domain、nickname、latest、count、lastSeenAt、restoredAt、rebuiltAt、expiresAt、expired、verified）' }
         '403': { description: 非本地令牌 }
     post:
       summary: 立刻扫一遍登录目录并保存（`{}` 即可）
       responses:
-        '200': { description: '`stored`（本次新增份数）/ `scanned` / 最新 `accounts[]`' }
+        '200': { description: '`stored`（本次新增份数）/ `scanned` / `degraded`（解不开仅备份原始字节的份数）/ 最新 `accounts[]`' }
   /v1/accounts/restore:
     post:
       summary: 把存档里的某份登录文件放回登录目录（生成新快照）

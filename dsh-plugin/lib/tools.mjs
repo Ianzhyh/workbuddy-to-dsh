@@ -1194,7 +1194,20 @@ export function createTools(deps) {
         sessionIds: {
           type: 'array',
           items: { type: 'string' },
-          description: '只处理这些会话 id（不传=全部）。',
+          description: '只处理这些会话 id（不传=全部）。跨客户端同 id 请改用 keys。',
+        },
+        keys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '只处理这些会话，格式 "clientId:sessionId"（如 workbuddy:abc）。存在时优先于 sessionIds；空数组=不导任何会话。',
+        },
+        clientId: {
+          type: 'string',
+          description: '只处理这个客户端的会话（workbuddy / workbuddy-ai / qoder / codex）。',
+        },
+        userId: {
+          type: 'string',
+          description: '只处理这个账号（WorkBuddy 的 user_id）的会话。',
         },
         cwd: {
           type: 'string',
@@ -1220,6 +1233,7 @@ export function createTools(deps) {
     async execute(args) {
       const action = String(args?.action || 'list');
       const sessionIds = Array.isArray(args?.sessionIds) ? args.sessionIds.map(String) : undefined;
+      const keys = Array.isArray(args?.keys) ? args.keys.map(String) : undefined;
       const cwd = args?.cwd ? String(args.cwd) : undefined;
       const minMsgs = Number.isFinite(Number(args?.minMsgs)) ? Number(args.minMsgs) : 1;
 
@@ -1256,7 +1270,10 @@ export function createTools(deps) {
 
       if (action === 'import') {
         const result = importSessions({
+          keys,
           sessionIds,
+          clientId: args?.clientId ? String(args.clientId) : undefined,
+          userId: args?.userId ? String(args.userId) : undefined,
           cwd,
           minMsgs,
           force: Boolean(args?.force),

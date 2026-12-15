@@ -248,6 +248,8 @@ export interface AccountsResponse {
   desktopAuth?: string;
   desktopUid?: string;
   accounts: AccountEntry[];
+  archivedAccounts?: ArchivedAccountRow[];
+  archive?: { ok: boolean; dir?: string; lastSweepAt?: string; count?: number; error?: string };
   error?: string;
   keyError?: string | null;
 }
@@ -280,23 +282,52 @@ export interface PluginLoginResponse {
   error?: string;
 }
 
+export interface ArchivedAccountRow {
+  key: string;
+  uid?: string;
+  uin?: string;
+  domain?: string;
+  nickname?: string;
+  account?: string;
+  userId?: string;
+  aliasKey?: string;
+  alias?: string;
+  lastSeenAt?: string;
+  latest?: string;
+  count?: number;
+  restoredAt?: string;
+  rebuiltAt?: string;
+  expiresAt?: number;
+  expired?: boolean;
+  verified?: boolean;
+  archivedOnly?: boolean;
+}
+
 export interface AccountArchiveEntry {
   key: string;
   uid?: string;
   uin?: string;
-  account?: string;
   domain?: string;
-  file?: string;
-  savedAt?: number | string;
+  nickname?: string;
+  lastSeenAt?: string;
+  latest?: string;
+  count?: number;
+  restoredAt?: string;
+  rebuiltAt?: string;
   expiresAt?: number;
   expired?: boolean;
+  verified?: boolean;
 }
 
 export interface AccountArchiveResponse {
   ok: boolean;
-  entries?: AccountArchiveEntry[];
-  archived?: AccountArchiveEntry[];
-  saved?: number;
+  dir?: string;
+  lastSweepAt?: string;
+  scanned?: number;
+  stored?: number;
+  degraded?: number;
+  ms?: number;
+  accounts?: AccountArchiveEntry[];
   error?: string;
 }
 

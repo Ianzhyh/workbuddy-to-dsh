@@ -30,15 +30,17 @@
  * 反过来读的时候也要逐帧解，`zstdDecompressSync` 只解第一帧。
  */
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeSync, closeSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeSync, closeSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { parseCodexSession, parseQoderSession } from './client-parsers.mjs';
 
 export const WB_PROJECTS = join(homedir(), '.workbuddy', 'projects');
 export const WB_DB = join(homedir(), '.workbuddy', 'workbuddy.db');
 export const DSH_SESSIONS = join(homedir(), '.dsh', 'sessions');
+export const DSH_BACKUP_DIR = join(homedir(), '.dsh', 'import-backups');
 
 /**
  * 本机所有「有对话数据」的客户端。
@@ -438,14 +440,51 @@ export function toDshEvents({ title, msgs }, sessionId, createdAt) {
  * @param {Array<object>} events
  */
 export function writeZstdFrames(file, events) {
-  const fd = openSync(file, 'w');
+  // 先在内存里完成序列化与压缩：序列化错误发生在碰盘之前，旧文件不受影响
+  const frames = events.map((e) => zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`, 'utf8')));
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  let fd = null;
   try {
-    for (const e of events) {
-      writeSync(fd, zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`, 'utf8')));
-    }
-  } finally {
+    fd = openSync(tmp, 'wx');
+    for (const frame of frames) writeSync(fd, frame);
     closeSync(fd);
+    fd = null;
+    renameSync(tmp, file);
+  } catch (error) {
+    if (fd !== null) { try { closeSync(fd); } catch { /* 已关闭 */ } }
+    try { rmSync(tmp, { force: true }); } catch { /* 无残留 */ }
+    throw error;
   }
+}
+
+/**
+ * 覆盖前备份一份已有会话文件（每会话滚动保留一份 `.bak`）。
+ *
+ * 放 `~/.dsh/import-backups/<cwd编码>/session-<id>/session.v4.jsonl.zstd.bak`，
+ * 镜像 DSH 会话目录结构（一眼能对回原路径）。**不能放 `DSH_SESSIONS` 内** ——
+ * `mergeDuplicateSessionDirs` 会把那下面每个目录当成 cwd 目录来扫。
+ *
+ * @param {string} targetFile
+ * @param {{sessionsDir?: string, backupDir?: string}} [opts]
+ * @returns {string} 备份文件路径
+ */
+export function backupSessionFile(targetFile, { sessionsDir = DSH_SESSIONS, backupDir } = {}) {
+  const root = backupDir || join(dirname(sessionsDir), 'import-backups');
+  const rel = relative(sessionsDir, targetFile);
+  if (!rel || rel.startsWith('..') || /^[a-zA-Z]:/.test(rel)) {
+    throw new Error('备份路径越界：目标不在 dsh 会话目录内');
+  }
+  const bak = join(root, `${rel}.bak`);
+  mkdirSync(dirname(bak), { recursive: true });
+  const tmp = `${bak}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    copyFileSync(targetFile, tmp);
+    renameSync(tmp, bak);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch { /* 无残留 */ }
+    throw error;
+  }
+  return bak;
 }
 
 /**
@@ -535,9 +574,9 @@ export function readSessionIndex(dbPath = WB_DB) {
  * @param {string} [opts.userId] 只列这个账号
  * @returns {Array<object>}
  */
-export function listWorkBuddySessions({ minMsgs = 1, clientId, userId } = {}) {
+export function listWorkBuddySessions({ minMsgs = 1, clientId, userId, sources = CLIENT_SOURCES, sessionsDir = DSH_SESSIONS } = {}) {
   const out = [];
-  const clients = CLIENT_SOURCES.filter(
+  const clients = sources.filter(
     (c) => existsSync(c.projects) && (!clientId || c.id === clientId),
   );
 
@@ -608,12 +647,13 @@ export function listWorkBuddySessions({ minMsgs = 1, clientId, userId } = {}) {
       if (userId && uid !== userId) continue;
 
       const targetFile = join(
-        DSH_SESSIONS,
+        sessionsDir,
         mangleCwd(sess.cwd),
         `session-${sessionId}`,
         'session.v4.jsonl.zstd',
       );
       out.push({
+        key: `${client.id}:${sessionId}`,
         sessionId,
         project,
         title: sess.title,
@@ -686,6 +726,7 @@ export function groupByClientAndUser(list, nicknames = new Map()) {
     g.msgs += s.msgs;
     if (s.exists) g.imported += 1;
     g.sessions.push({
+      key: `${s.clientId}:${s.sessionId}`,
       sessionId: s.sessionId,
       title: s.title,
       msgs: s.msgs,
@@ -723,28 +764,45 @@ function normPath(p) {
  * 导入会话。
  *
  * @param {object} opts
- * @param {string[]} [opts.sessionIds] 只导这些（空 = 全部可导的）
+ * @param {string[]} [opts.keys] 复合键 `clientId:sessionId`（存在时**唯一生效**；空数组 = 0 条）
+ * @param {string[]} [opts.sessionIds] 只导这些（旧语义，仅按 id；空 = 全部可导的）
  * @param {string} [opts.cwd] 只导这个 cwd 下的。**按归一化路径比较** ——
  *   DB 里混用正反斜杠（45 个正斜杠 / 30 个反斜杠），直接 `===` 会比不上。
  * @param {string} [opts.clientId] 只导这个客户端的
  * @param {string} [opts.userId] 只导这个账号的
- * @param {boolean} [opts.force] 覆盖已存在的
+ * @param {boolean} [opts.force] 覆盖已存在的（覆盖前备份一份 `.bak`）
  * @param {number} [opts.minMsgs]
  * @param {boolean} [opts.dryRun]
- * @returns {{scanned:number, imported:number, skipped:number, failed:number, msgs:number, items:Array<object>}}
+ * @param {Array<object>} [opts.sources] 可注入的客户端源（测试用）
+ * @param {string} [opts.sessionsDir] 可注入的 dsh 会话目录（测试用）
+ * @param {string} [opts.backupDir] 可注入的备份根目录（测试用）
+ * @returns {{scanned:number, imported:number, skipped:number, failed:number, backups:number, msgs:number, items:Array<object>}}
  */
 export function importSessions({
-  sessionIds, cwd, clientId, userId, force = false, minMsgs = 1, dryRun = false,
+  sessionIds, keys, cwd, clientId, userId, force = false, minMsgs = 1, dryRun = false, sources, sessionsDir, backupDir,
 } = {}) {
-  const wanted = sessionIds && sessionIds.length ? new Set(sessionIds) : null;
+  const hasKeys = Array.isArray(keys);
+  const wantedKeys = hasKeys
+    ? new Set(keys.map(String).filter((k) => {
+      const i = k.indexOf(':');
+      return i > 0 && i < k.length - 1;
+    }))
+    : null;
+  const wanted = !hasKeys && sessionIds && sessionIds.length ? new Set(sessionIds.map(String)) : null;
   const wantCwd = cwd ? normPath(cwd) : '';
-  const list = listWorkBuddySessions({ minMsgs, clientId, userId }).filter((s) => {
-    if (wanted && !wanted.has(s.sessionId)) return false;
+  const listOpts = { minMsgs, clientId, userId };
+  if (sources) listOpts.sources = sources;
+  if (sessionsDir) listOpts.sessionsDir = sessionsDir;
+  const list = listWorkBuddySessions(listOpts).filter((s) => {
+    if (wantedKeys) {
+      if (!wantedKeys.has(`${s.clientId}:${s.sessionId}`)) return false;
+    } else if (wanted && !wanted.has(s.sessionId)) return false;
     if (wantCwd && normPath(s.cwd) !== wantCwd) return false;
     return true;
   });
 
-  const result = { scanned: list.length, imported: 0, skipped: 0, failed: 0, msgs: 0, items: [] };
+  const result = { scanned: list.length, imported: 0, skipped: 0, failed: 0, backups: 0, msgs: 0, items: [] };
+  const sessionsRoot = sessionsDir || DSH_SESSIONS;
 
   for (const s of list) {
     if (s.exists && !force) {
@@ -756,13 +814,30 @@ export function importSessions({
       const sess = parseByKind(s.kind || 'workbuddy', s.src);
       const createdAt = sess.msgs[0]?.time || Date.now();
       const events = toDshEvents(sess, s.sessionId, createdAt);
+      let backupPath;
       if (!dryRun) {
+        if (s.exists && force) {
+          try {
+            backupPath = backupSessionFile(s.targetFile, {
+              sessionsDir: sessionsRoot,
+              ...(backupDir ? { backupDir } : {}),
+            });
+            result.backups += 1;
+          } catch (error) {
+            throw new Error(`覆盖前备份失败：${String(error?.message || error)}`, { cause: error });
+          }
+        }
         mkdirSync(dirname(s.targetFile), { recursive: true });
         writeZstdFrames(s.targetFile, events);
       }
       result.imported += 1;
       result.msgs += sess.msgs.length;
-      result.items.push({ ...s, events: events.length, status: dryRun ? 'convertible' : 'imported' });
+      result.items.push({
+        ...s,
+        events: events.length,
+        status: dryRun ? 'convertible' : 'imported',
+        ...(backupPath ? { backup: backupPath } : {}),
+      });
     } catch (error) {
       result.failed += 1;
       result.items.push({ ...s, status: 'failed', error: String(error?.message || error) });
@@ -825,11 +900,11 @@ export function backupSessionIndex(outFile) {
  * @param {boolean} [opts.dryRun] 只报告不实际移动
  * @returns {{groups: Array<object>, moved: number, renamed: number, removed: number}}
  */
-export function mergeDuplicateSessionDirs({ dryRun = true } = {}) {
+export function mergeDuplicateSessionDirs({ dryRun = true, sessionsDir = DSH_SESSIONS } = {}) {
   const result = { groups: [], moved: 0, renamed: 0, removed: 0 };
-  if (!existsSync(DSH_SESSIONS)) return result;
+  if (!existsSync(sessionsDir)) return result;
 
-  const dirs = readdirSync(DSH_SESSIONS, { withFileTypes: true })
+  const dirs = readdirSync(sessionsDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name);
 
@@ -850,7 +925,7 @@ export function mergeDuplicateSessionDirs({ dryRun = true } = {}) {
 
     /* 统计每组的会话数，选最多的当目标 */
     const stats = group.map((name) => {
-      const p = join(DSH_SESSIONS, name);
+      const p = join(sessionsDir, name);
       let sessions = [];
       try {
         sessions = readdirSync(p, { withFileTypes: true })
@@ -876,14 +951,14 @@ export function mergeDuplicateSessionDirs({ dryRun = true } = {}) {
         /* 空壳：直接删（或 dry-run 只报告） */
         groupReport.sources.push({ name: src.name, sessions: 0, action: 'remove-empty' });
         if (!dryRun) {
-          try { rmSync(join(DSH_SESSIONS, src.name), { recursive: true, force: true }); result.removed += 1; } catch { /* 忽略 */ }
+          try { rmSync(join(sessionsDir, src.name), { recursive: true, force: true }); result.removed += 1; } catch { /* 忽略 */ }
         }
         continue;
       }
 
       for (const sid of src.sessions) {
         let destName = sid;
-        if (existsSync(join(DSH_SESSIONS, target.name, destName))) {
+        if (existsSync(join(sessionsDir, target.name, destName))) {
           destName = `${sid}-merged`;
           groupReport.sources.push({ name: src.name, session: sid, action: 'rename', to: destName });
           result.renamed += 1;
@@ -893,16 +968,16 @@ export function mergeDuplicateSessionDirs({ dryRun = true } = {}) {
         }
         if (!dryRun) {
           try {
-            mkdirSync(join(DSH_SESSIONS, target.name), { recursive: true });
-            renameSync(join(DSH_SESSIONS, src.name, sid), join(DSH_SESSIONS, target.name, destName));
+            mkdirSync(join(sessionsDir, target.name), { recursive: true });
+            renameSync(join(sessionsDir, src.name, sid), join(sessionsDir, target.name, destName));
           } catch { /* 单个挪失败不影响其它 */ }
         }
       }
       if (!dryRun) {
         try {
           /* 只剩空目录就删掉 */
-          const left = readdirSync(join(DSH_SESSIONS, src.name));
-          if (!left.length) { rmSync(join(DSH_SESSIONS, src.name), { recursive: true, force: true }); result.removed += 1; }
+          const left = readdirSync(join(sessionsDir, src.name));
+          if (!left.length) { rmSync(join(sessionsDir, src.name), { recursive: true, force: true }); result.removed += 1; }
         } catch { /* 忽略 */ }
       }
     }
@@ -911,4 +986,51 @@ export function mergeDuplicateSessionDirs({ dryRun = true } = {}) {
   }
 
   return result;
+}
+
+/**
+ * 两条 HTTP 路由共用的请求入口（插件 `/workbuddy/import` 与控制台 `/api/import`）。
+ *
+ * 集中做参数映射，避免两边各写一份再次漂移（插件路由曾漏传 clientId/userId，
+ * 导致「导入此账号 / 此客户端」变成全量导入）。
+ *
+ * @param {object} [body]
+ * @param {{sources?: Array<object>, sessionsDir?: string, backupDir?: string}} [opts]
+ * @returns {object}
+ */
+export function runImportRequest(body = {}, opts = {}) {
+  const b = body && typeof body === 'object' ? body : {};
+  const dryRun = b.dryRun === true;
+  if (b.action === 'merge') {
+    const merged = mergeDuplicateSessionDirs({
+      dryRun,
+      ...(opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}),
+    });
+    return {
+      ok: true,
+      action: 'merge',
+      ...merged,
+      needRestart: !dryRun && (merged.moved > 0 || merged.renamed > 0),
+    };
+  }
+  const request = {
+    keys: Array.isArray(b.keys) ? b.keys.map(String) : undefined,
+    sessionIds: Array.isArray(b.sessionIds) ? b.sessionIds.map(String) : undefined,
+    clientId: b.clientId ? String(b.clientId) : undefined,
+    userId: b.userId ? String(b.userId) : undefined,
+    cwd: b.cwd ? String(b.cwd) : undefined,
+    force: b.force === true,
+    minMsgs: Number.isFinite(Number(b.minMsgs)) ? Number(b.minMsgs) : 1,
+    dryRun,
+  };
+  if (opts.sources) request.sources = opts.sources;
+  if (opts.sessionsDir) request.sessionsDir = opts.sessionsDir;
+  if (opts.backupDir) request.backupDir = opts.backupDir;
+  const result = importSessions(request);
+  return {
+    ok: true,
+    action: 'import',
+    ...result,
+    needRestart: !dryRun && result.imported > 0,
+  };
 }

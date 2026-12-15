@@ -10,6 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useI18n } from '../../lib/i18n';
+import { useDialog } from '../ui/Dialog';
 import { Panel, SkeletonBlock } from '../ui/Panel';
 
 /* ───────────────── 类型 ───────────────── */
@@ -53,14 +54,30 @@ interface ImportIndex {
   error?: string;
 }
 
+interface ImportResultItem {
+  sessionId: string;
+  title?: string;
+  clientId?: string;
+  status?: string;
+  error?: string;
+  backup?: string;
+}
+
 interface ImportResult {
   ok: boolean;
-  imported: number;
-  skipped: number;
-  failed: number;
-  msgs: number;
+  action?: string;
+  imported?: number;
+  skipped?: number;
+  failed?: number;
+  backups?: number;
+  msgs?: number;
   needRestart?: boolean;
   error?: string;
+  items?: ImportResultItem[];
+  groups?: Array<Record<string, unknown>>;
+  moved?: number;
+  renamed?: number;
+  removed?: number;
 }
 
 /* ───────────────── 小组件 ───────────────── */
@@ -121,11 +138,13 @@ const KEY = (kind: string, ...parts: string[]) => `${kind}:${parts.join('|')}`;
 
 export function ImportPanel() {
   const { t } = useI18n();
+  const { confirm } = useDialog();
   const [data, setData] = useState<ImportIndex | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [lastResult, setLastResult] = useState<ImportResult | null>(null);
   const [keyword, setKeyword] = useState('');
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [open, setOpen] = useState<Set<string>>(() => new Set());
@@ -224,28 +243,75 @@ export function ImportPanel() {
     [force, picked],
   );
 
+  const postImport = async (body: Record<string, unknown>): Promise<ImportResult> => {
+    const res = await fetch('/api/import', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return (await res.json()) as ImportResult;
+  };
+
   const runImport = async (body: Record<string, unknown>) => {
     setBusy(true);
     setMsg('');
+    setLastResult(null);
     try {
-      const res = await fetch('/api/import', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ...body, ...(force ? { force: true } : {}) }),
-      });
-      const json = (await res.json()) as ImportResult;
+      const json = await postImport({ ...body, ...(force ? { force: true } : {}) });
       if (json?.ok) {
+        setLastResult(json);
         setMsg(
-          `${t('已导入', 'Imported')} ${json.imported} · ${t('跳过', 'skipped')} ${json.skipped} · ${t('失败', 'failed')} ${json.failed}` +
+          `${t('已导入', 'Imported')} ${json.imported ?? 0} · ${t('跳过', 'skipped')} ${json.skipped ?? 0} · ${t('失败', 'failed')} ${json.failed ?? 0}` +
+            (json.backups ? ` · ${t('已备份', 'backed up')} ${json.backups}` : '') +
             (json.needRestart ? ` — ${t('重启 dsh 后可见', 'restart dsh to see them')}` : ''),
         );
         setPicked(new Set());
         await load();
       } else {
-        setMsg(`${t('导入失败', 'Import failed')}: ${json?.error || res.status}`);
+        setMsg(`${t('导入失败', 'Import failed')}: ${json?.error || ''}`);
       }
     } catch (e) {
       setMsg(`${t('导入失败', 'Import failed')}: ${String((e as Error)?.message || e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /* 整理重复会话目录：先 dryRun 预览，用户确认后再真正移动 */
+  const handleMerge = async () => {
+    setBusy(true);
+    setMsg('');
+    setLastResult(null);
+    try {
+      const dry = await postImport({ action: 'merge', dryRun: true });
+      if (!dry?.ok) {
+        setMsg(`${t('整理失败', 'Merge failed')}: ${dry?.error || ''}`);
+        return;
+      }
+      const groups = Array.isArray(dry.groups) ? dry.groups : [];
+      if (!groups.length) {
+        setMsg(t('没有发现重复的会话目录。', 'No duplicate session directories found.'));
+        return;
+      }
+      const go = await confirm(t(
+        `发现 ${groups.length} 组重复目录：将移动 ${dry.moved || 0} 个会话、重命名 ${dry.renamed || 0} 个重名会话、删除 ${dry.removed || 0} 个空目录。继续？`,
+        `Found ${groups.length} duplicate directory group(s): ${dry.moved || 0} chat(s) will be moved, ${dry.renamed || 0} renamed, ${dry.removed || 0} empty dir(s) removed. Continue?`,
+      ));
+      if (!go) return;
+      const done = await postImport({ action: 'merge' });
+      if (done?.ok) {
+        setMsg(
+          t(
+            `已合并 ${groups.length} 组 · 移动 ${done.moved || 0} · 重命名 ${done.renamed || 0} · 删除空目录 ${done.removed || 0}`,
+            `Merged ${groups.length} group(s) · moved ${done.moved || 0} · renamed ${done.renamed || 0} · removed ${done.removed || 0}`,
+          ) + (done.needRestart ? ` — ${t('重启 dsh 后可见', 'restart dsh to see them')}` : ''),
+        );
+        await load();
+      } else {
+        setMsg(`${t('整理失败', 'Merge failed')}: ${done?.error || ''}`);
+      }
+    } catch (e) {
+      setMsg(`${t('整理失败', 'Merge failed')}: ${String((e as Error)?.message || e)}`);
     } finally {
       setBusy(false);
     }
@@ -298,13 +364,18 @@ export function ImportPanel() {
     </label>
   );
 
-  const renderGroup = (g: ImportGroup, clientId: string, userId: string) => {
-    const items = g.sessions.filter((s) => match({ ...s, cwd: g.cwd, userId, nickname: '' }));
+  const searchActive = Boolean(keyword.trim());
+  const matchSessions = (g: ImportGroup, userId: string, nickname: string) =>
+    g.sessions.filter((s) => match({ ...s, cwd: g.cwd, userId, nickname }));
+
+  const renderGroup = (g: ImportGroup, clientId: string, userId: string, nickname: string, prefiltered?: ImportSession[]) => {
+    const items = prefiltered || matchSessions(g, userId, nickname);
     if (!items.length) return null;
     const gk = KEY('g', clientId, userId, g.cwd);
-    const isOpen = open.has(gk) || Boolean(keyword.trim());
+    const isOpen = open.has(gk) || searchActive;
     const selectable = items.filter((s) => force || !s.exists);
     const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf({ clientId, sessionId: s.sessionId })));
+    const msgs = items.reduce((n, s) => n + s.msgs, 0);
 
     return (
       <div key={gk} className="wb-imp-group">
@@ -314,7 +385,7 @@ export function ImportPanel() {
           checked={allIn}
           onCheck={() => toggleMany(items.map((s) => ({ clientId, sessionId: s.sessionId, exists: s.exists })))}
           checkDisabled={!selectable.length}
-          meta={`${g.count}${t(' 个 · ', ' · ')}${g.msgs}${t(' 条', ' msgs')}`}
+          meta={`${items.length}${t(' 个 · ', ' · ')}${msgs}${t(' 条', ' msgs')}`}
         >
           <span className="wb-imp-name" title={g.cwd}>
             <FolderOpen className="h-[12px] w-[12px] shrink-0 opacity-60" strokeWidth={1.8} />
@@ -327,11 +398,16 @@ export function ImportPanel() {
   };
 
   const renderUser = (u: ImportUser, c: ImportClient) => {
+    const matchedGroups = u.groups
+      .map((g) => ({ g, items: matchSessions(g, u.userId, u.nickname) }))
+      .filter((x) => x.items.length > 0);
+    if (!matchedGroups.length) return null;
     const uk = KEY('u', c.clientId, u.userId);
-    const isOpen = open.has(uk) || Boolean(keyword.trim());
-    const total = u.groups.reduce((n, g) => n + g.count, 0);
-    const msgs = u.groups.reduce((n, g) => n + g.msgs, 0);
-    const all = u.groups.flatMap((g) => g.sessions.map((s) => ({ clientId: c.clientId, sessionId: s.sessionId, exists: s.exists })));
+    const isOpen = open.has(uk) || searchActive;
+    const matchedSessions = matchedGroups.flatMap((x) => x.items);
+    const total = matchedSessions.length;
+    const msgs = matchedSessions.reduce((n, s) => n + s.msgs, 0);
+    const all = matchedSessions.map((s) => ({ clientId: c.clientId, sessionId: s.sessionId, exists: s.exists }));
     const selectable = all.filter((s) => force || !s.exists);
     const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
 
@@ -348,7 +424,8 @@ export function ImportPanel() {
             <button
               type="button"
               className="wb-imp-btn sm"
-              disabled={busy}
+              disabled={busy || searchActive}
+              title={searchActive ? t('搜索时不可用，请清空搜索', 'Unavailable while searching — clear the search first') : undefined}
               onClick={() => void runImport({ clientId: c.clientId, userId: u.userId })}
             >
               <Download className="h-3 w-3" />
@@ -364,20 +441,29 @@ export function ImportPanel() {
           {/* 有昵称时把 uid 短码降级成淡色小标签，便于对照 */}
           {u.nickname && u.shortId ? <span className="wb-imp-uid">{u.shortId}</span> : null}
         </TwistRow>
-        {isOpen ? <div className="wb-imp-groups">{u.groups.map((g) => renderGroup(g, c.clientId, u.userId))}</div> : null}
+        {isOpen ? (
+          <div className="wb-imp-groups">
+            {matchedGroups.map(({ g, items }) => renderGroup(g, c.clientId, u.userId, u.nickname, items))}
+          </div>
+        ) : null}
       </div>
     );
   };
 
   const renderClient = (c: ImportClient) => {
+    const userHasMatch = (u: ImportUser) =>
+      u.groups.some((g) => matchSessions(g, u.userId, u.nickname).length > 0);
+    const visibleUsers = c.users.filter((u) => !searchActive || userHasMatch(u));
+    if (!visibleUsers.length) return null;
     const ck = KEY('c', c.clientId);
-    const isOpen = open.has(ck) || Boolean(keyword.trim());
-    const sessions = c.users.flatMap((u) => u.groups.flatMap((g) => g.sessions));
-    const msgs = c.users.flatMap((u) => u.groups).reduce((n, g) => n + g.msgs, 0);
-    const imported = sessions.filter((s) => s.exists).length;
-    const all = c.users.flatMap((u) =>
-      u.groups.flatMap((g) => g.sessions.map((s) => ({ clientId: c.clientId, sessionId: s.sessionId, exists: s.exists }))),
+    const isOpen = open.has(ck) || searchActive;
+    const matchedSessions = visibleUsers.flatMap((u) =>
+      u.groups.flatMap((g) => matchSessions(g, u.userId, u.nickname)),
     );
+    const sessionsCount = matchedSessions.length;
+    const msgs = matchedSessions.reduce((n, s) => n + s.msgs, 0);
+    const imported = matchedSessions.filter((s) => s.exists).length;
+    const all = matchedSessions.map((s) => ({ clientId: c.clientId, sessionId: s.sessionId, exists: s.exists }));
     const selectable = all.filter((s) => force || !s.exists);
     const allIn = selectable.length > 0 && selectable.every((s) => picked.has(keyOf(s)));
 
@@ -390,15 +476,16 @@ export function ImportPanel() {
           onCheck={() => toggleMany(all)}
           checkDisabled={!selectable.length}
           meta={
-            `${sessions.length}${t(' 个会话 · ', ' chats · ')}${msgs}${t(' 条', ' msgs')}` +
-            ` · ${c.users.length}${t(' 个账号', ' accounts')}` +
+            `${sessionsCount}${t(' 个会话 · ', ' chats · ')}${msgs}${t(' 条', ' msgs')}` +
+            ` · ${visibleUsers.length}${t(' 个账号', ' accounts')}` +
             (imported ? ` · ${imported}${t(' 已导入', ' done')}` : '')
           }
           action={
             <button
               type="button"
               className="wb-imp-btn sm"
-              disabled={busy}
+              disabled={busy || searchActive}
+              title={searchActive ? t('搜索时不可用，请清空搜索', 'Unavailable while searching — clear the search first') : undefined}
               onClick={() => void runImport({ clientId: c.clientId })}
             >
               <Download className="h-3 w-3" />
@@ -408,7 +495,7 @@ export function ImportPanel() {
         >
           <span className="wb-imp-client-name">{c.clientName}</span>
         </TwistRow>
-        {isOpen ? <div className="wb-imp-users">{c.users.map((u) => renderUser(u, c))}</div> : null}
+        {isOpen ? <div className="wb-imp-users">{visibleUsers.map((u) => renderUser(u, c))}</div> : null}
       </div>
     );
   };
@@ -461,17 +548,26 @@ export function ImportPanel() {
             type="button"
             className="wb-imp-btn primary"
             disabled={busy}
-            onClick={() => void runImport({ sessionIds: pickedList.map((k) => k.split(':')[1]) })}
+            onClick={() => void runImport({ keys: pickedList })}
           >
             <Download className="h-3.5 w-3.5" />
             {t('导入选中', 'Import selected')} {pickedList.length}
           </button>
         ) : null}
         {importable > 0 ? (
-          <button type="button" className="wb-imp-btn" disabled={busy} onClick={() => void runImport({})}>
+          <button
+            type="button"
+            className="wb-imp-btn"
+            disabled={busy || searchActive}
+            title={searchActive ? t('搜索时不可用，请清空搜索', 'Unavailable while searching — clear the search first') : undefined}
+            onClick={() => void runImport({})}
+          >
             {t('全部导入', 'Import all')} {importable}
           </button>
         ) : null}
+        <button type="button" className="wb-imp-btn" disabled={busy} onClick={() => void handleMerge()}>
+          {t('整理重复目录', 'Merge duplicate folders')}
+        </button>
       </div>
 
       {pickedList.length ? (
@@ -489,6 +585,28 @@ export function ImportPanel() {
           <span>{msg}</span>
         </div>
       ) : null}
+
+      {lastResult && (lastResult.failed || 0) > 0 && Array.isArray(lastResult.items) ? (() => {
+        const failedItems = lastResult.items.filter((it) => it.status === 'failed');
+        return (
+          <div className="wb-imp-alert bad" style={{ alignItems: 'flex-start' }}>
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <div className="min-w-0">
+              <div>{t('失败明细', 'Failure details')} ({failedItems.length})</div>
+              <ul className="mt-1 space-y-0.5 text-[11.5px]">
+                {failedItems.slice(0, 20).map((it, i) => (
+                  <li key={`${it.clientId || ''}:${it.sessionId}:${i}`} className="truncate" title={`${it.title || it.sessionId}: ${it.error || ''}`}>
+                    {it.title || it.sessionId} — {it.error || t('未知错误', 'unknown error')}
+                  </li>
+                ))}
+              </ul>
+              {failedItems.length > 20 ? (
+                <div>{t('还有', 'and')} {failedItems.length - 20} {t('条', 'more')}</div>
+              ) : null}
+            </div>
+          </div>
+        );
+      })() : null}
 
       {clients.length === 0 ? (
         <p className="wb-imp-desc">{t('本机没有找到可导入的对话。', 'No importable conversations found on this machine.')}</p>

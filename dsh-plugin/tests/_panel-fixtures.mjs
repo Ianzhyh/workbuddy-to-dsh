@@ -264,6 +264,11 @@ FIXTURES.consoleAccounts = {
     { name: 'workbuddy-desktop.2026-10-12.info', path: 'C:\\Users\\demo\\AppData\\Local\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.2026-10-12.info', active: false, usable: true, account: '330000000000', userId: 'uid-fixture-0001', domain: 'copilot.tencent.com', encrypted: true, expiresAt: now + 44 * 86400000, remainingMs: 44 * 86400000, aliasKey: '330000000000', alias: '', hidden: false, sameAccount: 2 },
     { name: 'workbuddy-desktop-ai.info', path: 'C:\\Users\\demo\\AppData\\Local\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop-ai.info', active: false, usable: true, account: '450000000000', userId: 'uid-fixture-0002', domain: 'www.workbuddy.ai', encrypted: true, expiresAt: now + 342 * 86400000, remainingMs: 342 * 86400000, aliasKey: '450000000000', alias: '', hidden: false, sameAccount: 1 },
   ],
+  archivedAccounts: [
+    { key: 'uid-fixture-0003', uid: 'uid-fixture-0003', uin: '330000000003', account: '330000000003', userId: 'uid-fixture-0003', domain: 'www.workbuddy.cn', nickname: 'Archived One', lastSeenAt: '2026-12-01T08:00:00.000Z', latest: 'abcd1234abcd1234.info', count: 2, expiresAt: now - 3600000, expired: true, verified: true, archivedOnly: true },
+    { key: 'uid-fixture-0004', uid: 'uid-fixture-0004', uin: '330000000004', account: '330000000004', userId: 'uid-fixture-0004', domain: 'www.workbuddy.cn', nickname: 'Raw Backup', lastSeenAt: '2026-12-02T08:00:00.000Z', latest: 'ef567890ef567890.info', count: 1, expiresAt: 0, expired: false, verified: false, archivedOnly: true },
+  ],
+  archive: { ok: true, dir: 'C:\\Users\\demo\\.workbuddy-bridge\\account-archive', lastSweepAt: '2026-12-02T08:00:00.000Z', count: 2, error: '' },
 };
 FIXTURES.consoleDiagnose = {
   items: [
@@ -860,6 +865,7 @@ export function buildRoutes(data) {
     // 形状与控制台一致。
     '/workbuddy/console-api/overview': FIXTURES.consoleOverview,
     '/workbuddy/console-api/accounts': FIXTURES.consoleAccounts,
+    '/workbuddy/console-api/account/restore': { ok: true, path: 'C:\\Users\\demo\\AppData\\Local\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.restored.info', name: 'workbuddy-desktop.restored.info' },
     '/workbuddy/console-api/diagnose': FIXTURES.consoleDiagnose,
     '/workbuddy/console-api/probe-results': FIXTURES.consoleProbe,
     '/workbuddy/console-api/checkin': FIXTURES.consoleCheckin,

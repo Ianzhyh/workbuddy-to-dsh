@@ -128,6 +128,9 @@ async function startBridge({ authDir, authFileName, archiveDir, credDir, credKey
     'CODEBUDDY_API_KEY', 'WORKBUDDY_CREDENTIAL_KEY', 'WORKBUDDY_CREDENTIAL_SOURCE',
     'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_AUTH_DIR', 'WORKBUDDY_AUTH_FILE',
     'WORKBUDDY_ACCOUNT_ARCHIVE_DIR', 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
+    'WORKBUDDY_ACCOUNT_ARCHIVE_AUTO', 'WORKBUDDY_ACCOUNT_ARCHIVE_WATCH',
+    'WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS', 'WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS',
+    'WORKBUDDY_ACCOUNT_ARCHIVE_DEGRADED',
   ]) delete inherited[key];
 
   const attempts = 5;
@@ -317,6 +320,8 @@ test('存档幂等：内容没变时重复扫描不新增文件', async () => {
   const bridge = await startBridge({
     authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
     archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    // 关掉启动自动存档，让 "first.stored===1" 的强断言依然由这次 POST 触发
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_AUTO: '0' },
   });
   try {
     const first = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, { method: 'POST', headers: auth, body: '{}', signal: AbortSignal.timeout(60_000) })).json();
@@ -408,6 +413,8 @@ test('恢复：存档有多份且没有 latest 时，错误里把候选文件名
   const bridge = await startBridge({
     authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
     archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    // 关掉自动存档，保持"meta 没有 latest"这个夹具形态（否则启动扫描会写入 latest）
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_AUTO: '0' },
   });
   try {
     const body = await (await fetch(`${bridge.baseUrl}/v1/accounts/restore`, {
@@ -804,6 +811,151 @@ test('重建：拿不到 uin 时把后果写进 warnings，而不是悄悄返回
       assert.match(String(row.error), /AtRest|密钥|无法解开/u);
       assert.deepEqual(readdirSync(ws.authDir).filter((f) => f.includes('rebuild')), []);
     }
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+// ── 8. 自动存档：启动即扫、覆写不丢、监听/轮询、降级 ──────────────────────
+
+async function waitArchive(bridge, predicate, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let body = { accounts: [] };
+  while (Date.now() < deadline) {
+    body = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, {
+      headers: auth, signal: AbortSignal.timeout(20_000),
+    })).json();
+    if (predicate(body)) return body;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return body;
+}
+
+test('启动自动存档：没有任何请求触发也会把现有登录文件存下来（含昵称/过期时间）', async () => {
+  const ws = workspace();
+  const sub = 'ssss1111-0000-0000-0000-000000000021';
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.info'), JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() - 1000 },
+    account: { uid: sub, uin: '330126184144', nickname: 'Alice' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    // 只打 GET（不会触发 sweep）；等启动时的自动扫描落档
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    const row = (body.accounts || []).find((a) => a.key === sub);
+    assert.ok(row, `启动后应自动存档：${JSON.stringify(body.accounts)}`);
+    assert.equal(row.uin, '330126184144');
+    assert.equal(row.nickname, 'Alice');
+    assert.equal(row.verified, true);
+    assert.ok(row.expiresAt > 0);
+    assert.equal(row.expired, true);
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('覆写不丢：同名登录文件被原地换成新账号后，旧账号仍在存档里且字节一致', async () => {
+  const ws = workspace();
+  const subA = 'tttt1111-0000-0000-0000-000000000022';
+  const subB = 'uuuu2222-0000-0000-0000-000000000023';
+  const activePath = join(ws.authDir, 'workbuddy-desktop.info');
+  const docA = JSON.stringify({
+    auth: { accessToken: jwt(subA), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: subA, uin: '330126184145' },
+  });
+  writeFileSync(activePath, docA);
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS: '50', WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subA));
+    // 模拟客户端换号：原地覆盖同一个文件
+    writeFileSync(activePath, JSON.stringify({
+      auth: { accessToken: jwt(subB), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+      account: { uid: subB, uin: '330126184146' },
+    }));
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subB));
+    const keys = (body.accounts || []).map((a) => a.key);
+    assert.ok(keys.includes(subA), '被覆盖的旧账号必须仍在存档里');
+    assert.ok(keys.includes(subB), '新写入的凭证也必须立刻存档');
+    const rowA = body.accounts.find((a) => a.key === subA);
+    const dirA = join(ws.archiveDir, rowA.key);
+    const archived = readdirSync(dirA).filter((f) => f.endsWith('.info'));
+    const hit = archived.some((f) => readFileSync(join(dirA, f), 'utf8') === docA);
+    assert.ok(hit, '旧账号的存档内容必须与覆写前逐字节一致');
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('轮询兜底：关闭 fs.watch 后，新增登录文件仍会被周期扫描发现', async () => {
+  const ws = workspace();
+  const subA = 'vvvv1111-0000-0000-0000-000000000024';
+  const subB = 'wwww2222-0000-0000-0000-000000000025';
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.info'), JSON.stringify({
+    auth: { accessToken: jwt(subA), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: subA, uin: '330126184147' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: {
+      WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0',
+      WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '150',
+      WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS: '50',
+    },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subA));
+    writeFileSync(join(ws.authDir, 'workbuddy-desktop.2026-01-02.info'), JSON.stringify({
+      auth: { accessToken: jwt(subB), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+      account: { uid: subB, uin: '330126184148' },
+    }));
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subB), 10_000);
+    assert.ok((body.accounts || []).some((a) => a.key === subB), '轮询兜底应发现新增的登录文件');
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('降级存档：解不开但带明文 account.uid/uin 的文件也存原始字节（verified:false）；无身份不存', async () => {
+  const ws = workspace();
+  const sub = 'xxxx3333-0000-0000-0000-000000000026';
+  const badField = { $wbEncrypted: 1, envelope: Buffer.from('not-json', 'utf8').toString('base64') };
+  const doc = JSON.stringify({
+    auth: { accessToken: badField, refreshToken: badField, domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330126184149' },
+  });
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.info'), doc);
+  writeFileSync(join(ws.authDir, 'unknown.info'), JSON.stringify({
+    auth: { accessToken: badField, refreshToken: badField, domain: 'www.workbuddy.cn' },
+    account: { nickname: 'no-id' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    const row = (body.accounts || []).find((a) => a.key === sub);
+    assert.ok(row, `解不开但带身份的文件也应降级存档：${JSON.stringify(body.accounts)}`);
+    assert.equal(row.verified, false);
+    assert.equal(row.uin, '330126184149');
+    const dir = join(ws.archiveDir, sub);
+    const files = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    assert.ok(files.some((f) => readFileSync(join(dir, f), 'utf8') === doc), '降级存档也必须是原始字节');
+    assert.ok(!(body.accounts || []).some((a) => a.key === 'unknown'), '无稳定身份的文件不许用文件名兜底存档');
   } finally {
     await bridge.stop();
     ws.cleanup();

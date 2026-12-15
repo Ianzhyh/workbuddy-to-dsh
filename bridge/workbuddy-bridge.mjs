@@ -23,7 +23,7 @@
  */
 import {
   readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, statSync, renameSync,
-  mkdirSync, chmodSync, unlinkSync, openSync, closeSync, copyFileSync,
+  mkdirSync, chmodSync, unlinkSync, openSync, closeSync, copyFileSync, watch,
 } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -2527,6 +2527,23 @@ async function readStoredAuth() {
     domain,
   };
   /*
+   * 读到即存：这份文件刚被读出来（说明此刻还在盘上），立刻把原始字节归档。
+   * 客户端换号是原地覆盖同名文件 —— 等下一轮定时 sweep 可能已经晚了。
+   */
+  try {
+    if (loginArchiveAutoEnabled() && result.userId) {
+      archiveOneLoginFile({
+        path: AUTH_PATH,
+        name: basename(AUTH_PATH),
+        uid: result.userId,
+        uin: String(raw?.account?.uin || ''),
+        domain: result.domain,
+        expiresAt: result.expiresAt,
+        verified: true,
+      });
+    }
+  } catch { /* 存档失败不影响鉴权 */ }
+  /*
    * 同一个登录文件被客户端原地换号时，路径没变、`syncAuthPathFollow` 也可能
    * 因为 followPath === AUTH_PATH 而不走“切换路径”分支。目录属于账号：
    * 身份或区域变了就必须作废，否则模型/倍率/思考档位会继续用上一个账号的。
@@ -2539,6 +2556,7 @@ async function readStoredAuth() {
     invalidateCatalogCache();
     log('desktop login identity changed; catalog invalidated',
       `${previousAuth.userId || '?'} -> ${result.userId || '?'}`);
+    scheduleLoginArchiveSweep('identity-change');
   }
   authFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, auth: result };
   /*
@@ -3352,9 +3370,9 @@ function writeArchiveMeta(key, patch) {
   /** @type {Record<string, any>} */
   const next = { ...prev };
   for (const [k, v] of Object.entries(rest)) {
-    const isIdentity = k === 'uid' || k === 'uin' || k === 'domain' || k === 'nickname';
+    const isIdentity = k === 'uid' || k === 'uin' || k === 'domain' || k === 'nickname' || k === 'expiresAt';
     // 身份字段：空串/缺省一律视为「这次没读到」，保留旧值
-    if (isIdentity && (v === '' || v === null || v === undefined)) continue;
+    if (isIdentity && (v === '' || v === null || v === undefined || (k === 'expiresAt' && !(Number(v) > 0)))) continue;
     next[k] = v;
   }
   next.key = key;
@@ -3369,7 +3387,7 @@ function writeArchiveMeta(key, patch) {
 /**
  * 把一个账号的登录文件存一份档（幂等；内容没变就不写）。
  *
- * @param {{path: string, name: string, uid?: string, uin?: string, domain?: string}} entry
+ * @param {{path: string, name: string, uid?: string, uin?: string, domain?: string, nickname?: string, expiresAt?: number, verified?: boolean}} entry
  * @returns {{stored: boolean, file?: string, key?: string, reason?: string}}
  */
 function archiveOneLoginFile(entry) {
@@ -3382,20 +3400,46 @@ function archiveOneLoginFile(entry) {
   if (!hash) return { stored: false, reason: 'unreadable' };
   const file = `${hash}.info`;
   const target = join(ACCOUNT_ARCHIVE_DIR, key, file);
-  if (existsSync(target)) return { stored: false, file, key, reason: 'already' };
+  const metaPatch = {
+    uid: String(entry.uid || ''),
+    uin: String(entry.uin || ''),
+    domain: String(entry.domain || ''),
+    nickname: String(entry.nickname || ''),
+    expiresAt: Number(entry.expiresAt) || 0,
+    verified: entry.verified !== false,
+    latest: file,
+    file,
+    lastSeenAt: new Date().toISOString(),
+  };
+  if (existsSync(target)) {
+    /*
+     * 内容没变：不新增文件，也不每次 sweep 都写 meta —— 只在缺字段 /
+     * 身份或到期时间变化 / lastSeenAt 超过 5 分钟时才补写。
+     */
+    try {
+      const prev = JSON.parse(readFileSync(join(ACCOUNT_ARCHIVE_DIR, key, 'meta.json'), 'utf8'));
+      const stale = !prev.uid || !prev.uin || !prev.domain || !prev.nickname
+        || !(Number(prev.expiresAt) > 0)
+        || prev.verified !== metaPatch.verified
+        || prev.latest !== file
+        || (Date.now() - (Date.parse(prev.lastSeenAt || '') || 0)) > 5 * 60_000;
+      if (stale) writeArchiveMeta(key, metaPatch);
+    } catch {
+      writeArchiveMeta(key, metaPatch);
+    }
+    return { stored: false, file, key, reason: 'already' };
+  }
   try {
     mkdirSync(join(ACCOUNT_ARCHIVE_DIR, key), { recursive: true, mode: 0o700 });
-    const tmp = `${target}.tmp-${process.pid}`;
-    copyFileSync(path, tmp);
-    renameSync(tmp, target);
-    writeArchiveMeta(key, {
-      uid: String(entry.uid || ''),
-      uin: String(entry.uin || ''),
-      domain: String(entry.domain || ''),
-      latest: file,
-      file,
-      lastSeenAt: new Date().toISOString(),
-    });
+    const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    try {
+      copyFileSync(path, tmp);
+      renameSync(tmp, target);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch { /* 无残留 */ }
+      throw error;
+    }
+    writeArchiveMeta(key, metaPatch);
     log('login file archived', `${key} ${file}`);
     return { stored: true, file, key, reason: 'archived' };
   } catch (error) {
@@ -3459,24 +3503,30 @@ function loginWriteDir() {
  *    「桥未运行」（本文件对同类问题已有过教训）。
  */
 let archiveSweepAt = 0;
-let archiveSweepResult = { at: 0, stored: 0, scanned: 0 };
-/** @type {Promise<{at:number, stored:number, scanned:number}> | null} */
+let archiveSweepResult = { at: 0, stored: 0, scanned: 0, degraded: 0 };
+/** @type {Promise<{at:number, stored:number, scanned:number, degraded:number}> | null} */
 let archiveSweepPending = null;
+let archiveRescanRequested = false;
 async function sweepLoginArchive(force = false) {
   if (force) {
-    // 强制刷新：已有在跑的扫描就直接复用它的结果，别叠加第二遍
-    if (archiveSweepPending) return archiveSweepPending;
+    // 正在扫时又来了强制请求（文件刚变化）：记下来，这一轮结束后补扫一遍
+    if (archiveSweepPending) {
+      archiveRescanRequested = true;
+      return archiveSweepPending;
+    }
   } else if (Date.now() - archiveSweepAt < 60_000) {
     // 节流命中：若有一轮正在跑，把**那一轮**的结果给它（而不是旧的 0）
     return archiveSweepPending || archiveSweepResult;
   }
   if (archiveSweepPending) return archiveSweepPending;
-  archiveSweepPending = (async () => {
+  const run = (async () => {
     // 让出一次事件循环：让正在等响应的 /health、流式请求先走完
     await new Promise((r) => setImmediate(r));
     const scanDirs = loginScanDirs();
     let stored = 0;
     let scanned = 0;
+    let degraded = 0;
+    const allowDegraded = String(process.env.WORKBUDDY_ACCOUNT_ARCHIVE_DEGRADED || '') !== '0';
     for (const dir of scanDirs) {
       let names = [];
       try { names = readdirSync(dir).filter((n) => n.endsWith('.info')); } catch { continue; }
@@ -3487,30 +3537,170 @@ async function sweepLoginArchive(force = false) {
         const field = raw?.auth?.accessToken;
         if (!field) continue;
         let access = '';
-        try { access = await openAuthField(field, 'accessToken'); } catch { continue; } // 解不开就不存
-        const claims = decodeJwt(access);
-        if (!claims.sub) continue;
+        try { access = await openAuthField(field, 'accessToken'); } catch { /* 解不开：看是否可降级存档 */ }
+        const claims = access ? decodeJwt(access) : {};
+        const uin = String(raw?.account?.uin || '');
+        const rawUid = String(raw?.account?.uid || '');
+        const domain = String(raw?.auth?.domain || claims.iss || '');
+        const expiresAt = Number(raw?.auth?.expiresAt || claims.exp * 1000 || 0);
+        let nickname = '';
+        try {
+          const value = raw?.account?.nickname;
+          if (typeof value === 'string') nickname = value.trim();
+          else if (value) nickname = String((await openAuthField(value, 'nickname')) || '').trim();
+        } catch { /* 昵称只用于展示 */ }
+        const sub = String(claims.sub || '');
+        if (sub) {
+          scanned += 1;
+          const res = archiveOneLoginFile({
+            path, name, uid: sub, uin, domain, nickname, expiresAt, verified: true,
+          });
+          if (res.stored) stored += 1;
+          continue;
+        }
+        /*
+         * 降级存档：解不开（密钥取不到 / 另一个 build 写的）但文件自带明文的
+         * account.uid/uin —— 仍把原始字节存下来，标 verified:false。身份目录
+         * 只认文件自带的稳定身份，**禁止用文件名兜底**（换号覆盖后会同名混账）。
+         */
+        if (!allowDegraded || !archiveKeyOf(rawUid, uin, '')) continue;
         scanned += 1;
+        degraded += 1;
         const res = archiveOneLoginFile({
-          path,
-          name,
-          uid: String(claims.sub || ''),
-          uin: String(raw?.account?.uin || ''),
-          domain: String(raw?.auth?.domain || claims.iss || ''),
+          path, name, uid: rawUid, uin, domain, nickname, expiresAt, verified: false,
         });
         if (res.stored) stored += 1;
       }
     }
-    archiveSweepResult = { at: Date.now(), stored, scanned };
+    archiveSweepResult = { at: Date.now(), stored, scanned, degraded };
     // 窗口在**完成时**推进：失败/提前返回都不会把 60 秒白白占掉
     archiveSweepAt = Date.now();
     return archiveSweepResult;
   })();
+  archiveSweepPending = run;
   try {
-    return await archiveSweepPending;
+    return await run;
   } finally {
-    archiveSweepPending = null;
+    if (archiveSweepPending === run) archiveSweepPending = null;
+    if (archiveRescanRequested) {
+      archiveRescanRequested = false;
+      setImmediate(() => { void sweepLoginArchive(true).catch(() => {}); });
+    }
   }
+}
+
+/* ── 登录目录自动存档守卫：启动即扫 + 目录监听 + 轮询兜底 ──────────────── */
+
+const loginArchiveAutoEnabled = () => !ARCHIVE_DISABLED_REASON
+  && String(process.env.WORKBUDDY_ACCOUNT_ARCHIVE_AUTO || '') !== '0';
+
+let loginArchiveGuard = null;
+let loginArchiveDebounceTimer = null;
+
+/** 登录目录指纹（只看 stat，不解密）：轮询只在真有变化时才触发 sweep。 */
+function loginArchiveFingerprint() {
+  const parts = [];
+  for (const dir of loginScanDirs()) {
+    let names = [];
+    try { names = readdirSync(dir).filter((n) => n.endsWith('.info')).sort(); } catch { continue; }
+    for (const name of names) {
+      try {
+        const st = statSync(join(dir, name));
+        parts.push(`${dir}\0${name}\0${st.mtimeMs}\0${st.size}`);
+      } catch { /* 刚被删掉 */ }
+    }
+  }
+  return parts.join('\n');
+}
+
+function triggerArchiveSweep(reason) {
+  sweepLoginArchive(true).then(
+    (r) => { if (r?.stored) log('login archive sweep', reason, `stored=${r.stored}`); },
+    () => {},
+  );
+}
+
+function scheduleLoginArchiveSweep(reason = 'change') {
+  if (loginArchiveDebounceTimer) return;
+  const delay = numEnv('WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS', 400, { min: 0, max: 60_000 });
+  loginArchiveDebounceTimer = setTimeout(() => {
+    loginArchiveDebounceTimer = null;
+    triggerArchiveSweep(reason);
+  }, delay);
+  loginArchiveDebounceTimer.unref?.();
+}
+
+/**
+ * 为什么需要这个守卫：客户端换号会原地覆盖/删掉 `.info`，旧账号只有在**被覆盖
+ * 之前**已经存档才救得回来。只在 `/health`、`/v1/identity` 上按 60 秒节流扫不够：
+ * 桥启动时没人保证先扫过，文件变化也不会马上被发现。
+ * 三层兜底：启动即扫、fs.watch 目录变化（去抖 + 单飞）、指纹轮询（fs.watch 在
+ * Windows 上可能丢事件/目录重建）。
+ */
+function startLoginArchiveGuard() {
+  if (loginArchiveGuard || !loginArchiveAutoEnabled()) return;
+  const state = { watchers: new Map(), pollTimer: null };
+  loginArchiveGuard = state;
+  const watchDisabled = String(process.env.WORKBUDDY_ACCOUNT_ARCHIVE_WATCH || '') === '0';
+  const attach = () => {
+    if (watchDisabled || !loginArchiveGuard) return;
+    const seen = new Set();
+    for (const dir of loginScanDirs()) {
+      if (!dir) continue;
+      let real = dir;
+      try { real = resolve(dir); } catch { /* 保留原值 */ }
+      const key = real.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (state.watchers.has(key) || !existsSync(dir)) continue;
+      try {
+        const watcher = watch(dir, { persistent: false }, (_event, filename) => {
+          if (filename && !String(filename).endsWith('.info')) return;
+          scheduleLoginArchiveSweep('watch');
+        });
+        watcher.on('error', () => {
+          try { watcher.close(); } catch { /* 已关闭 */ }
+          if (state.watchers.get(key) === watcher) state.watchers.delete(key);
+        });
+        watcher.on('close', () => {
+          if (state.watchers.get(key) === watcher) state.watchers.delete(key);
+        });
+        state.watchers.set(key, watcher);
+      } catch { /* 目录不存在/平台不支持：靠轮询兜底 */ }
+    }
+  };
+  attach();
+  const pollMs = numEnv('WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS', 30_000, { min: 0, max: 3_600_000 });
+  if (pollMs > 0) {
+    let fp = loginArchiveFingerprint();
+    state.pollTimer = setInterval(() => {
+      if (!loginArchiveGuard) return;
+      attach();
+      const next = loginArchiveFingerprint();
+      if (next !== fp) {
+        fp = next;
+        scheduleLoginArchiveSweep('poll');
+      }
+    }, pollMs);
+    state.pollTimer.unref?.();
+  }
+  // 启动即扫，但不抢在启动日志与 resolveAuth 前面
+  setImmediate(() => { triggerArchiveSweep('startup'); });
+}
+
+function stopLoginArchiveGuard() {
+  if (loginArchiveDebounceTimer) {
+    clearTimeout(loginArchiveDebounceTimer);
+    loginArchiveDebounceTimer = null;
+  }
+  const state = loginArchiveGuard;
+  loginArchiveGuard = null;
+  if (!state) return;
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  for (const watcher of state.watchers.values()) {
+    try { watcher.close(); } catch { /* 已关闭 */ }
+  }
+  state.watchers.clear();
 }
 
 /** 存档清单（不含令牌；只有身份 + 文件名 + 时间）。 */
@@ -3525,6 +3715,7 @@ function listArchivedAccounts() {
     try { meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')); } catch { /* 缺元数据 */ }
     const files = readdirSync(dir).filter((f) => f.endsWith('.info'));
     if (!files.length) continue;
+    const expiresAt = Number(meta.expiresAt) || 0;
     out.push({
       key,
       uid: String(meta.uid || ''),
@@ -3536,6 +3727,9 @@ function listArchivedAccounts() {
       count: files.length,
       restoredAt: String(meta.restoredAt || ''),
       rebuiltAt: String(meta.rebuiltAt || ''),
+      expiresAt,
+      expired: expiresAt > 0 && expiresAt <= Date.now(),
+      verified: meta.verified !== false,
     });
   }
   return out.sort((a, b) => String(b.lastSeenAt).localeCompare(String(a.lastSeenAt)));
@@ -15412,6 +15606,7 @@ if (url.pathname === '/v1/quota') {
           dir: ACCOUNT_ARCHIVE_DIR,
           lastSweepAt: archiveSweepResult.at ? new Date(archiveSweepResult.at).toISOString() : '',
           scanned: archiveSweepResult.scanned,
+          degraded: archiveSweepResult.degraded || 0,
           accounts: listArchivedAccounts(),
         });
       }
@@ -15424,6 +15619,7 @@ if (url.pathname === '/v1/quota') {
           ms: Date.now() - started,
           stored: result.stored,
           scanned: result.scanned,
+          degraded: result.degraded || 0,
           accounts: listArchivedAccounts(),
         });
       }
@@ -17096,6 +17292,9 @@ server.listen(PORT, HOST, async () => {
    * 而还没有任何请求会读这些表。读失败一律当空状态 —— 它是缓存，不是真相源。
    */
   loadRateState();
+  // 启动即扫描存档 + 监听登录目录变化：客户端换号会原地覆盖同名登录文件，
+  // 必须赶在覆盖之前把旧账号的原始字节留下来。
+  startLoginArchiveGuard();
   // 只报**已经定位过**的 exe：这里不触发探测。探测要起 PowerShell（数秒），
   // 启动日志不该为一行诊断信息付这个代价；真正需要时 atRestKey 会异步定位。
   console.log(`client exe : ${atRestUsedExe || wbExeCache || '未定位（首次读取桌面凭据时再探测）'}`);
@@ -17158,5 +17357,5 @@ server.listen(PORT, HOST, async () => {
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => { console.log('\nworkbuddy-bridge stopped'); process.exit(0); });
+  process.on(sig, () => { stopLoginArchiveGuard(); console.log('\nworkbuddy-bridge stopped'); process.exit(0); });
 }

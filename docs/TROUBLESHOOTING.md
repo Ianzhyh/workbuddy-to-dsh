@@ -115,14 +115,28 @@ curl -X POST http://127.0.0.1:8790/v1/accounts/rebuild ^
 **② 从存档恢复**（本功能上线后丢的号）
 
 存档在 `%USERPROFILE%\.workbuddy-bridge\account-archive\<uid>\`，是登录文件的
-**原始密文副本**（不含任何新明文）。桥在 `/health`、`/v1/identity` 被轮询时
-自动扫一遍（60 秒节流），也可以手动：
+**原始密文副本**（不含任何新明文）。
+
+桥现在**自动**存档，不需要用户点：
+- **启动即扫**一遍登录目录；
+- `fs.watch` 监听登录目录：`.info` 新增/改写/删除后去抖触发扫描；
+- **指纹轮询**兜底（默认 30 秒，对比文件名 + mtime + size）；
+- 热路径读到登录文件就立刻存一份（不等定时器）；
+- 解不开（AtRest 密钥取不到 / 另一个 build 写的）但带明文 `account.uid/uin` 的
+  `.info` 也会降级存档（`verified:false`，仅备份原始字节）。
+
+被覆盖/删掉的账号不会从账号列表消失：两套界面都会在列表里保留「已归档」行
+（标 `已归档` / `已过期` / `未验证`），点「恢复」即可把它以新快照放回登录目录。
+也可以手动：
 
 ```cmd
 curl -X POST http://127.0.0.1:8790/v1/accounts/restore ^
   -H "Authorization: Bearer <bridge-token>" -H "content-type: application/json" ^
   -d "{\"key\":\"<uid 或 uin>\"}"
 ```
+
+相关开关见 `docs/CONFIGURATION.md` 的 `WORKBUDDY_ACCOUNT_ARCHIVE_*`。
+**边界**：桥没在运行期间客户端换号、且旧号从未入过档的，无法恢复（只能走上面的插件凭据重建）。
 
 **边界（刻意如此）**
 

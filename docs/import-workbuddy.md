@@ -1,29 +1,49 @@
-# 导入 WorkBuddy 的对话
+# 导入其它 AI 工具的对话
 
-把本机 WorkBuddy 的历史对话搬进 dsh，让它们在 dsh 的会话列表里直接可见、可继续。
+把本机 **WorkBuddy（国内）、WorkBuddyAI（国际版）、Qoder、Codex** 的历史对话搬进 dsh，
+让它们在 dsh 的会话列表里直接可见、可继续。
 
 只导**对话内容**（提问、回答、思考过程、工具调用），不含项目代码、依赖和运行环境。
 
 ---
 
-## 三种用法
+## 支持的客户端
 
-### 1. 对话里让模型做（最简单）
+| clientId | 客户端 | 会话目录 | 解析器 |
+|---|---|---|---|
+| `workbuddy` | WorkBuddy（国内） | `~/.workbuddy/projects/<项目>/<sessionId>.jsonl` | workbuddy |
+| `workbuddy-ai` | WorkBuddyAI（国际版） | `~/.workbuddy-ai/projects/<项目>/<sessionId>.jsonl` | workbuddy |
+| `qoder` | Qoder | `~/.qoder/projects/<项目>/<sessionId>.jsonl` | qoder |
+| `codex` | Codex | `~/.codex/sessions/<年>/<月>/<日>/rollout-….jsonl` | codex |
 
-对模型说「把 WorkBuddy 的对话导进来」，模型会调用 `workbuddy_import` 工具：
+WorkBuddy 系还会读 `~/.workbuddy/workbuddy.db`（或 `.workbuddy-ai/` 下的）`sessions` 表补
+`cwd` / 标题 / `user_id`（账号维度；Qoder / Codex 没有账号概念，显示「本机数据」）。
+
+---
+
+## 四种用法
+
+### 1. 网页控制台（独立「对话导入」导航项）
+
+搜索（标题 / 项目 / 账号 / 昵称）、按「客户端 → 账号 → 项目 → 会话」三级折叠、
+逐条勾选或按账号 / 客户端 / 全部导入、覆盖开关、**失败明细**、**整理重复目录**。
+
+### 2. dsh 插件面板「导入」页签
+
+同一份数据与操作（与网页控制台共用后端逻辑）。
+
+### 3. 对话里让模型做（`workbuddy_import` 工具）
 
 | 动作 | 说明 |
 |---|---|
 | `action=list` | 盘点：多少个会话、多少条消息、落在哪些工作目录、哪些已导入 |
 | `action=import` | 执行导入（默认跳过已存在的；`dryRun=true` 只统计不落盘） |
+| `action=merge` | 合并重复的会话目录（同 cwd 不同编码写法），先 `dryRun` 预览 |
 
-工具参数还支持 `cwd`（只导某个项目）、`sessionIds`（只导指定会话）、`force`（覆盖已存在的）。
+参数：`keys`（`clientId:sessionId` 复合键，存在时优先且唯一生效，空数组 = 不导任何会话）、
+`sessionIds`（兼容旧调用，仅按 id）、`clientId`、`userId`、`cwd`、`force`、`minMsgs`、`dryRun`。
 
-### 2. 面板
-
-「设置 → 账号」页底部有「导入 WorkBuddy 对话」卡片：点「查看」盘点，然后按工作目录逐个「导入」，或「全部导入」。
-
-### 3. 命令行
+### 4. 命令行（仅 WorkBuddy，旧脚本）
 
 ```bash
 # 只盘点，不写盘（默认行为）
@@ -46,6 +66,21 @@ npm run import:workbuddy -- --report ./import-report.json
 ```
 
 **写完必须重启 dsh** 才能在会话列表里看到。
+
+---
+
+## HTTP 接口与写入语义
+
+- 插件路由：`GET/POST /workbuddy/import`；控制台：`GET/POST /api/import`。
+- POST body 共用同一映射（`workbuddy-import.mjs` 的 `runImportRequest`）：
+  `keys` / `sessionIds` / `clientId` / `userId` / `cwd` / `force` / `minMsgs` / `dryRun` / `action:'merge'`。
+  响应含 `scanned/imported/skipped/failed/backups/msgs/items[]`（每项 `status`，失败带 `error`）与 `needRestart`。
+- **原子写**：会话文件先写同目录临时文件再 `rename`；失败时旧文件保持不变、临时文件清理。
+- **覆盖前备份**：`force` 覆盖已存在会话前，把旧文件滚动备份到
+  `~/.dsh/import-backups/<cwd编码>/session-<id>/session.v4.jsonl.zstd.bak`（每会话保留一份；
+  备份失败则该项记失败、不覆盖目标）。
+- **整理重复目录**（`action:'merge'`）：先 `dryRun` 预览再确认；选会话最多的目录为目标，
+  冲突会话改名 `<id>-merged`，只删除挪空的源目录。
 
 ---
 
