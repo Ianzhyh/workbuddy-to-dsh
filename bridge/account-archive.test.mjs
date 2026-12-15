@@ -28,7 +28,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -956,6 +956,124 @@ test('降级存档：解不开但带明文 account.uid/uin 的文件也存原始
     const files = readdirSync(dir).filter((f) => f.endsWith('.info'));
     assert.ok(files.some((f) => readFileSync(join(dir, f), 'utf8') === doc), '降级存档也必须是原始字节');
     assert.ok(!(body.accounts || []).some((a) => a.key === 'unknown'), '无稳定身份的文件不许用文件名兜底存档');
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+// ── 9. 同一账号只保留一份最新存档（不按内容哈希累积多份）──────────────────
+
+test('同一账号合并：令牌刷新后新凭证替换旧存档，目录里只保留一份最新 .info', async () => {
+  const ws = workspace();
+  const sub = 'yyyy4444-0000-0000-0000-000000000031';
+  const active = join(ws.authDir, 'workbuddy-desktop.info');
+  const docV1 = JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'r1', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330126184150' },
+  });
+  writeFileSync(active, docV1);
+  const t1 = new Date(Date.now() - 60_000);
+  utimesSync(active, t1, t1);
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS: '50', WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '100' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    const dir = join(ws.archiveDir, sub);
+    assert.equal(readdirSync(dir).filter((f) => f.endsWith('.info')).length, 1, '首次存档只有一份');
+
+    // 同一账号令牌刷新：内容变了、mtime 更新 —— 应替换旧存档而不是新增一份
+    const docV2 = JSON.stringify({
+      auth: { accessToken: jwt(sub), refreshToken: 'r2-refreshed', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 2 * 86_400_000 },
+      account: { uid: sub, uin: '330126184150' },
+    });
+    writeFileSync(active, docV2);
+    const t2 = new Date(Date.now() + 60_000);
+    utimesSync(active, t2, t2);
+
+    const deadline = Date.now() + 15_000;
+    let files = [];
+    while (Date.now() < deadline) {
+      files = readdirSync(dir).filter((f) => f.endsWith('.info'));
+      if (files.length === 1 && readFileSync(join(dir, files[0]), 'utf8') === docV2) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(files.length, 1, `同一账号只保留一份存档（旧版本被替换，不累积），实际：${files.join(',')}`);
+    assert.equal(readFileSync(join(dir, files[0]), 'utf8'), docV2, '保留的必须是最新凭证');
+    const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'));
+    assert.equal(meta.latest, files[0]);
+    assert.deepEqual(meta.files, [files[0]], 'meta.files 也必须合并成一份');
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub && a.count === 1));
+    assert.equal(body.accounts.find((a) => a.key === sub).count, 1);
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('合并旧存档：残留旧快照不覆盖较新凭证；历史多份 .info 收敛为最新一份', async () => {
+  const ws = workspace();
+  const sub = 'zzzz5555-0000-0000-0000-000000000032';
+  const active = join(ws.authDir, 'workbuddy-desktop.info');
+  const oldSnap = join(ws.authDir, 'workbuddy-desktop.2025-01-01.info');
+  const docNew = JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'new', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330126184151' },
+  });
+  const docOld = JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'old', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330126184151' },
+  });
+  writeFileSync(active, docNew);
+  writeFileSync(oldSnap, docOld);
+  const tNew = new Date(Date.now() + 60_000);
+  const tOld = new Date(Date.now() - 60_000);
+  utimesSync(active, tNew, tNew);
+  utimesSync(oldSnap, tOld, tOld);
+
+  // 预置"历史堆积"：同一账号目录里已有 3 份旧版本存档（meta.latest 还指向较旧那份）
+  const dir = join(ws.archiveDir, sub);
+  mkdirSync(dir, { recursive: true });
+  for (const name of ['aaaa000000000001.info', 'aaaa000000000002.info', 'aaaa000000000003.info']) {
+    writeFileSync(join(dir, name), JSON.stringify({ legacy: name }));
+  }
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify({
+    key: sub, uid: sub, uin: '330126184151', domain: 'www.workbuddy.cn',
+    latest: 'aaaa000000000001.info',
+    files: ['aaaa000000000001.info', 'aaaa000000000002.info', 'aaaa000000000003.info'],
+    lastSeenAt: '2026-01-01T00:00:00.000Z',
+  }));
+
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    const deadline = Date.now() + 10_000;
+    let files = [];
+    while (Date.now() < deadline) {
+      files = readdirSync(dir).filter((f) => f.endsWith('.info'));
+      if (files.length === 1 && readFileSync(join(dir, files[0]), 'utf8') === docNew) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(files.length, 1, `历史多份应合并成一份，实际：${files.join(',')}`);
+    assert.equal(readFileSync(join(dir, files[0]), 'utf8'), docNew, '必须保留 mtime 最新的凭证，不能被旧快照覆盖');
+
+    // 再强制扫一轮：旧快照仍在登录目录里，不能再把较新的存档顶掉
+    const post = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, {
+      method: 'POST', headers: auth, body: '{}', signal: AbortSignal.timeout(60_000),
+    })).json();
+    assert.equal(post.ok, true);
+    const after = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    assert.equal(after.length, 1, '再次扫描后仍只有一份');
+    assert.equal(readFileSync(join(dir, after[0]), 'utf8'), docNew, '残留旧快照不能覆盖较新的存档');
+    const row = (post.accounts || []).find((a) => a.key === sub);
+    assert.equal(row.count, 1);
   } finally {
     await bridge.stop();
     ws.cleanup();

@@ -29,7 +29,7 @@ copy .env.example .env
 | `WORKBUDDY_HOST` | `127.0.0.1` | 桥绑定地址。**不要改成 `0.0.0.0`** |
 | `WORKBUDDY_PORT` | `8790` | 桥监听端口 |
 | `WORKBUDDY_DATA_DIR` | `%USERPROFILE%\.workbuddy-bridge` | 运行期数据目录（state / usage / 本地令牌 / 媒体任务）。**不要放安装目录**：换 tgz / 重装会丢账号钉住、用量和令牌，旧客户端随之 401 |
-| `WORKBUDDY_ACCOUNT_ARCHIVE_DIR` | `<数据目录>\account-archive` | 账号存档目录：每份能解开的桌面登录文件的**原始密文副本**，按账号（uid / uin）分目录。客户端「换号」是**原地覆盖**登录文件，只有存档能在覆盖前留一份 —— 见 `docs/TROUBLESHOOTING.md` 的「客户端账号不见了」 |
+| `WORKBUDDY_ACCOUNT_ARCHIVE_DIR` | `<数据目录>\account-archive` | 账号存档目录：每份桌面登录文件的**原始密文副本**，按账号（uid / uin）分目录，**每账号只保留最新一份**（同一账号刷新令牌/重新登录时新版本替换旧版本，历史多份自动合并）。客户端「换号」是**原地覆盖**登录文件，只有存档能在覆盖前留一份 —— 见 `docs/TROUBLESHOOTING.md` 的「客户端账号不见了」 |
 | `WORKBUDDY_ACCOUNT_ARCHIVE` | 启用 | `0` = 完全不写账号存档。不想保留第二份登录态副本时用它。登录目录位于系统临时目录时存档默认关闭（那是测试夹具） |
 | `WORKBUDDY_ACCOUNT_ARCHIVE_AUTO` | 启用 | `0` = 关闭「启动即扫描 + 登录目录监听 + 轮询兜底」自动存档（热路径 60s sweep 与手动 POST 仍可用） |
 | `WORKBUDDY_ACCOUNT_ARCHIVE_WATCH` | 启用 | `0` = 关闭 `fs.watch` 目录监听（只靠轮询兜底） |

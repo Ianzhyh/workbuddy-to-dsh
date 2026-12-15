@@ -3364,8 +3364,10 @@ function writeArchiveMeta(key, patch) {
   /** @type {Record<string, any>} */
   let prev = {};
   try { prev = JSON.parse(readFileSync(metaPath, 'utf8')); } catch { /* 首次 */ }
+  const { file, replaceFiles, ...rest } = patch;
   const files = new Set(Array.isArray(prev.files) ? prev.files : []);
-  const { file, ...rest } = patch;
+  // 同一账号只保留一份存档：replaceFiles 时清掉旧的 files 列表，只留本次这份
+  if (replaceFiles) files.clear();
   if (file) files.add(file);
   /** @type {Record<string, any>} */
   const next = { ...prev };
@@ -3384,8 +3386,79 @@ function writeArchiveMeta(key, patch) {
   } catch { /* 元数据不是关键路径 */ }
 }
 
+/** 存档文件对应的源文件 mtime（没有记录时退回存档副本自己的 mtime）。 */
+function archiveFileMtimeMs(dir, name) {
+  try { return statSync(join(dir, name)).mtimeMs; } catch { return 0; }
+}
+
+function effectiveSourceMtime(meta, dir, file) {
+  const map = meta && meta.sourceMtimes && typeof meta.sourceMtimes === 'object' ? meta.sourceMtimes : null;
+  const fromMap = Number(map?.[file]);
+  if (fromMap > 0) return fromMap;
+  if (meta && meta.latest === file && Number(meta.sourceMtimeMs) > 0) return Number(meta.sourceMtimeMs);
+  return archiveFileMtimeMs(dir, file);
+}
+
+/** 同一账号只保留一份存档：删掉归档目录里除 keepFile 外的 .info（失败留给下次）。 */
+function pruneArchiveKeyFiles(key, keepFile) {
+  const dir = join(ACCOUNT_ARCHIVE_DIR, key);
+  let names = [];
+  try { names = readdirSync(dir).filter((f) => f.endsWith('.info')); } catch { return 0; }
+  if (!keepFile || !names.includes(keepFile)) return 0;
+  let removed = 0;
+  for (const name of names) {
+    if (name === keepFile) continue;
+    try { unlinkSync(join(dir, name)); removed += 1; } catch { /* 占用/权限：下次再试 */ }
+  }
+  return removed;
+}
+
 /**
- * 把一个账号的登录文件存一份档（幂等；内容没变就不写）。
+ * 存量合并：历史上同一账号每次刷新令牌都会多存一个 `<hash>.info`（同一凭证的
+ * 不同版本），这里把每个账号目录收敛到一份最新存档（按记录的源 mtime；旧数据
+ * 退回存档副本 mtime）。在 sweep 末尾顺手跑；只动我们的存档，不碰登录目录。
+ */
+function consolidateArchiveDirs() {
+  let keys = [];
+  try { keys = readdirSync(ACCOUNT_ARCHIVE_DIR).filter((n) => !n.startsWith('.')); } catch { return 0; }
+  let removedTotal = 0;
+  for (const key of keys) {
+    const dir = join(ACCOUNT_ARCHIVE_DIR, key);
+    let names = [];
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      names = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    } catch { continue; }
+    if (names.length <= 1) continue;
+    let meta = {};
+    try { meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')); } catch { /* 缺元数据 */ }
+    let keeper = '';
+    let keeperM = -1;
+    for (const name of names) {
+      const m = effectiveSourceMtime(meta, dir, name);
+      if (m > keeperM) { keeperM = m; keeper = name; }
+    }
+    if (!keeper) continue;
+    const removed = pruneArchiveKeyFiles(key, keeper);
+    removedTotal += removed;
+    if (removed > 0) {
+      writeArchiveMeta(key, {
+        file: keeper,
+        latest: keeper,
+        replaceFiles: true,
+        ...(keeperM > 0 ? { sourceMtimeMs: keeperM, sourceMtimes: { [keeper]: keeperM } } : {}),
+      });
+    }
+  }
+  return removedTotal;
+}
+
+/**
+ * 把一个账号的登录文件存一份档。
+ *
+ * **同一账号只保留一份最新存档**：新版本（源文件 mtime 更新）原子替换旧存档并
+ * 删掉旧版本文件，不再按内容哈希累积多份；较旧的残留快照（源 mtime 更早）
+ * 不会把更新过的存档顶回去。内容没变时只按需补写元数据（幂等）。
  *
  * @param {{path: string, name: string, uid?: string, uin?: string, domain?: string, nickname?: string, expiresAt?: number, verified?: boolean}} entry
  * @returns {{stored: boolean, file?: string, key?: string, reason?: string}}
@@ -3399,7 +3472,22 @@ function archiveOneLoginFile(entry) {
   const hash = archiveFileHash(path);
   if (!hash) return { stored: false, reason: 'unreadable' };
   const file = `${hash}.info`;
-  const target = join(ACCOUNT_ARCHIVE_DIR, key, file);
+  const keyDir = join(ACCOUNT_ARCHIVE_DIR, key);
+  const target = join(keyDir, file);
+  let prevMeta = {};
+  try { prevMeta = JSON.parse(readFileSync(join(keyDir, 'meta.json'), 'utf8')); } catch { /* 首次 */ }
+  let existingFiles = [];
+  try { existingFiles = readdirSync(keyDir).filter((f) => f.endsWith('.info')); } catch { /* 首次 */ }
+  let sourceMtimeMs = 0;
+  try { sourceMtimeMs = statSync(path).mtimeMs; } catch { /* 读不到 mtime */ }
+  const incomingMtime = sourceMtimeMs || Date.now();
+  // 现有存档里最新的一份（按记录的源 mtime；旧数据退回副本 mtime）
+  let keeper = '';
+  let keeperMtime = 0;
+  for (const f of existingFiles) {
+    const m = effectiveSourceMtime(prevMeta, keyDir, f);
+    if (!keeper || m > keeperMtime) { keeper = f; keeperMtime = m; }
+  }
   const metaPatch = {
     uid: String(entry.uid || ''),
     uin: String(entry.uin || ''),
@@ -3409,28 +3497,43 @@ function archiveOneLoginFile(entry) {
     verified: entry.verified !== false,
     latest: file,
     file,
+    replaceFiles: true,
     lastSeenAt: new Date().toISOString(),
   };
-  if (existsSync(target)) {
+
+  if (existingFiles.includes(file)) {
     /*
-     * 内容没变：不新增文件，也不每次 sweep 都写 meta —— 只在缺字段 /
-     * 身份或到期时间变化 / lastSeenAt 超过 5 分钟时才补写。
+     * 同一份内容已在档。如果它不是最新那份（例如残留旧快照晚扫到），保持现有
+     * 最新，不把存档降级回旧内容；否则把它收口成唯一一份。
      */
+    if (keeper && file !== keeper && incomingMtime < keeperMtime) {
+      return { stored: false, file: keeper, key, reason: 'stale' };
+    }
+    const removed = pruneArchiveKeyFiles(key, file);
+    const bestMtime = Math.max(incomingMtime, keeperMtime, effectiveSourceMtime(prevMeta, keyDir, file));
     try {
-      const prev = JSON.parse(readFileSync(join(ACCOUNT_ARCHIVE_DIR, key, 'meta.json'), 'utf8'));
-      const stale = !prev.uid || !prev.uin || !prev.domain || !prev.nickname
-        || !(Number(prev.expiresAt) > 0)
-        || prev.verified !== metaPatch.verified
-        || prev.latest !== file
-        || (Date.now() - (Date.parse(prev.lastSeenAt || '') || 0)) > 5 * 60_000;
-      if (stale) writeArchiveMeta(key, metaPatch);
+      const stale = removed > 0 || !prevMeta.uid || !prevMeta.uin || !prevMeta.domain || !prevMeta.nickname
+        || !(Number(prevMeta.expiresAt) > 0)
+        || prevMeta.verified !== metaPatch.verified
+        || prevMeta.latest !== file
+        || !(Number(prevMeta.sourceMtimeMs) > 0)
+        || (Date.now() - (Date.parse(prevMeta.lastSeenAt || '') || 0)) > 5 * 60_000;
+      if (stale) {
+        writeArchiveMeta(key, { ...metaPatch, sourceMtimeMs: bestMtime, sourceMtimes: { [file]: bestMtime } });
+      }
     } catch {
-      writeArchiveMeta(key, metaPatch);
+      writeArchiveMeta(key, { ...metaPatch, sourceMtimeMs: bestMtime, sourceMtimes: { [file]: bestMtime } });
     }
     return { stored: false, file, key, reason: 'already' };
   }
+
+  // 新内容比现有最新还旧（扫到残留旧快照）：不覆盖更新过的存档
+  if (keeper && incomingMtime < keeperMtime) {
+    return { stored: false, file: keeper, key, reason: 'stale' };
+  }
+
   try {
-    mkdirSync(join(ACCOUNT_ARCHIVE_DIR, key), { recursive: true, mode: 0o700 });
+    mkdirSync(keyDir, { recursive: true, mode: 0o700 });
     const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     try {
       copyFileSync(path, tmp);
@@ -3439,7 +3542,8 @@ function archiveOneLoginFile(entry) {
       try { unlinkSync(tmp); } catch { /* 无残留 */ }
       throw error;
     }
-    writeArchiveMeta(key, metaPatch);
+    pruneArchiveKeyFiles(key, file);
+    writeArchiveMeta(key, { ...metaPatch, sourceMtimeMs: incomingMtime, sourceMtimes: { [file]: incomingMtime } });
     log('login file archived', `${key} ${file}`);
     return { stored: true, file, key, reason: 'archived' };
   } catch (error) {
@@ -3503,8 +3607,8 @@ function loginWriteDir() {
  *    「桥未运行」（本文件对同类问题已有过教训）。
  */
 let archiveSweepAt = 0;
-let archiveSweepResult = { at: 0, stored: 0, scanned: 0, degraded: 0 };
-/** @type {Promise<{at:number, stored:number, scanned:number, degraded:number}> | null} */
+let archiveSweepResult = { at: 0, stored: 0, scanned: 0, degraded: 0, merged: 0 };
+/** @type {Promise<{at:number, stored:number, scanned:number, degraded:number, merged:number}> | null} */
 let archiveSweepPending = null;
 let archiveRescanRequested = false;
 async function sweepLoginArchive(force = false) {
@@ -3572,7 +3676,9 @@ async function sweepLoginArchive(force = false) {
         if (res.stored) stored += 1;
       }
     }
-    archiveSweepResult = { at: Date.now(), stored, scanned, degraded };
+    let merged = 0;
+    try { merged = consolidateArchiveDirs(); } catch { /* 存量合并失败不影响扫描 */ }
+    archiveSweepResult = { at: Date.now(), stored, scanned, degraded, merged };
     // 窗口在**完成时**推进：失败/提前返回都不会把 60 秒白白占掉
     archiveSweepAt = Date.now();
     return archiveSweepResult;
@@ -15607,6 +15713,7 @@ if (url.pathname === '/v1/quota') {
           lastSweepAt: archiveSweepResult.at ? new Date(archiveSweepResult.at).toISOString() : '',
           scanned: archiveSweepResult.scanned,
           degraded: archiveSweepResult.degraded || 0,
+          merged: archiveSweepResult.merged || 0,
           accounts: listArchivedAccounts(),
         });
       }
@@ -15620,6 +15727,7 @@ if (url.pathname === '/v1/quota') {
           stored: result.stored,
           scanned: result.scanned,
           degraded: result.degraded || 0,
+          merged: result.merged || 0,
           accounts: listArchivedAccounts(),
         });
       }
