@@ -1154,8 +1154,21 @@ if (process.env.WORKBUDDY_MEDIA_STORE !== '0') {
 }
 const WIN_LOCAL_APPDATA = process.env.LOCALAPPDATA
   || (process.platform === 'win32' ? join(HOME_FOR_AUTH, 'AppData', 'Local') : '');
-const AUTH_DIRS = [
-  process.env.WORKBUDDY_AUTH_DIR,
+/*
+ * 新版客户端（WorkBuddy 5.13+）的登录目录：`~/.workbuddy/auth`（国际版迁移后是
+ * `~/.workbuddy-ai/auth`）。5.13 把登录文件从旧的 `%LOCALAPPDATA%\CodeBuddyExtension\
+ * Data\Public\auth` **迁移**到这里，旧位置只剩不再更新的副本。
+ *
+ * 优先级：显式 `WORKBUDDY_AUTH_DIR`（覆盖）→ 新版共享目录 → 旧版平台目录。
+ * 与 `config.mjs` 的 `sharedAuthDirs()/legacyAuthDir()/resolveAuthFile()` 同一判据。
+ */
+const SHARED_AUTH_DIRS = process.env.WORKBUDDY_AUTH_DIR
+  ? []
+  : [
+    join(HOME_FOR_AUTH, '.workbuddy', 'auth'),
+    join(HOME_FOR_AUTH, '.workbuddy-ai', 'auth'),
+  ];
+const LEGACY_AUTH_DIRS = [
   WIN_LOCAL_APPDATA && join(WIN_LOCAL_APPDATA, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
   /*
    * macOS / Linux 这两条**必须用 `HOME_FOR_AUTH`（三级兜底）**，
@@ -1163,7 +1176,7 @@ const AUTH_DIRS = [
    *
    * 现场（CI 矩阵实测）：`LOCALAPPDATA` / `HOME` / `XDG_DATA_HOME` 三者全空时
    * （精简环境、计划任务启动、CI），上面第二条在**非 Windows 平台**上是空串，
-   * 而这两条又都依赖 `process.env.HOME` —— 于是整个 AUTH_DIRS 为空，
+   * 而这两条又都依赖 `process.env.HOME` —— 于是整个候选列表为空，
    * 末尾 `AUTH_DIRS[0] || '.'` 拼出**相对路径** `workbuddy-desktop.info`。
    * 相对路径按 cwd 解析，于是「桥找不到登录文件」会表现成「用户没登录」，
    * 真凶却是环境变量缺失 —— 极难查。
@@ -1175,6 +1188,11 @@ const AUTH_DIRS = [
   join(HOME_FOR_AUTH, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
   join(HOME_FOR_AUTH, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
   process.env.XDG_DATA_HOME && join(process.env.XDG_DATA_HOME, 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
+];
+const AUTH_DIRS = [
+  process.env.WORKBUDDY_AUTH_DIR,
+  ...SHARED_AUTH_DIRS,
+  ...LEGACY_AUTH_DIRS,
   /*
    * 最后一道闸：**只放行绝对路径**。
    * 家目录万一还是解析不出来（极端容器 / 被剥光的 env），宁可让这个候选为空，
@@ -1202,16 +1220,18 @@ const AUTH_DIRS = [
 const ACTIVE_AUTH_NAMES = ['workbuddy-desktop.info', 'workbuddy-desktop-ai.info'];
 
 /**
- * 挑活动登录文件：两个客户端同时装着时，用**最近被写入**的那个。
+ * 挑活动登录文件。
  *
- * 旧逻辑写死优先 `workbuddy-desktop.info`（国内版）。只用国际版、或两个都装
- * 但当前用国际版时，桥一直读国内版旧账号 —— 客户端换号当然看不到变化。
- * 与 config.mjs 的 resolveAuthFile() 必须同一判据。
+ * 按目录优先级：新版共享目录（`~/.workbuddy/auth`、`~/.workbuddy-ai/auth`）
+ * 只要存在活动登录文件就用它（**同一目录内**两个客户端并存时取最近写入的）；
+ * 都没有才落到旧版平台目录。这样「新版客户端里刚登录的账号」不会被旧版
+ * 客户端后台刷新令牌（mtime 更新）压住 —— 与 config.mjs 的 resolveAuthFile()
+ * 必须同一判据。
  */
 function pickActiveAuthFile() {
-  let best = '';
-  let bestAt = -1;
   for (const dir of AUTH_DIRS) {
+    let best = '';
+    let bestAt = -1;
     for (const name of ACTIVE_AUTH_NAMES) {
       const full = join(dir, name);
       try {
@@ -1219,8 +1239,9 @@ function pickActiveAuthFile() {
         if (st.mtimeMs > bestAt) { best = full; bestAt = st.mtimeMs; }
       } catch { /* 这个客户端没装 */ }
     }
+    if (best) return best;
   }
-  return best;
+  return '';
 }
 
 function defaultAuthPath() {
@@ -1280,8 +1301,8 @@ const AUTH_FOLLOW_UID = String(process.env.WORKBUDDY_AUTH_FOLLOW_UID || '').trim
  */
 const AUTH_PINNED_PATH = resolveAuthPath();
 let AUTH_PATH = AUTH_PINNED_PATH;
-const authFollowProbe = { path: '', mtimeMs: -1, size: -1, uid: '', error: '' };
-const authPinnedProbe = { mtimeMs: -1, size: -1, uid: '' };
+const authFollowProbe = { path: '', mtimeMs: -1, size: -1, uid: '', expiresAt: 0, error: '' };
+const authPinnedProbe = { mtimeMs: -1, size: -1, uid: '', expiresAt: 0 };
 
 const log = (...a) => { if (LOG) console.error(`[${new Date().toISOString()}]`, ...a); };
 
@@ -2227,6 +2248,23 @@ async function openAuthField(value, label) {
 }
 
 /**
+ * 取登录文件里展示用的昵称（`account.nickname`，可能是明文也可能是 AtRest 信封）。
+ *
+ * 失败一律返回空串：昵称只用于展示，不能让它挡住鉴权 / 存档。
+ * 独立成函数是因为「读到即存」和「目录扫描」两处都要用 —— 之前「读到即存」
+ * 没带昵称，先落盘的 meta 就成了空名字；而钉在旧目录时扫描又看不到新目录，
+ * 于是空名字一直补不回来（WorkBuddy 5.13 迁移后的新账号就是这样）。
+ */
+async function loginNicknameOf(raw) {
+  try {
+    const value = raw?.account?.nickname;
+    if (typeof value === 'string') return value.trim();
+    if (value) return String((await openAuthField(value, 'nickname')) || '').trim();
+  } catch { /* 昵称只用于展示，解不开就不显示 */ }
+  return '';
+}
+
+/**
  * 按登录域名选择上游网关。
  *
  * 国际版与国内版是**不同的网关**，用错会直接 401：
@@ -2257,12 +2295,19 @@ function pickUpstream(domain) {
 let authFileCache = null;
 
 /** 读取某个登录文件里的账号 uid（只解密 accessToken，不缓存全量 auth）。 */
-async function fileAccountUid(path) {
+async function fileAccountState(path) {
   const raw = JSON.parse(readFileSync(path, 'utf8'));
   const field = raw?.auth?.accessToken;
-  if (!field) return '';
+  if (!field) return { uid: '', expiresAt: 0 };
   const token = await openAuthField(field, 'accessToken');
-  return decodeJwt(token).sub || '';
+  const claims = decodeJwt(token);
+  // 过期时间与 readStoredAuth() 同口径：文件里的 expiresAt 优先，缺了退回 JWT exp。
+  const expiresAt = Number(raw?.auth?.expiresAt) || (claims.exp ? Number(claims.exp) * 1000 : 0);
+  return { uid: claims.sub || '', expiresAt };
+}
+
+async function fileAccountUid(path) {
+  return (await fileAccountState(path)).uid;
 }
 
 /**
@@ -2298,33 +2343,52 @@ async function syncAuthPathFollow() {
     && authFollowProbe.size === stat.size) {
     // 结论已缓存，直接按上次结果执行下方切换
   } else {
-    let uid = '';
+    let state = { uid: '', expiresAt: 0 };
     let error = '';
-    try { uid = await fileAccountUid(followPath); }
+    try { state = await fileAccountState(followPath); }
     catch (e) { error = String(e?.message || e).slice(0, 160); }
     Object.assign(authFollowProbe, {
-      path: followPath, mtimeMs: stat.mtimeMs, size: stat.size, uid, error,
+      path: followPath, mtimeMs: stat.mtimeMs, size: stat.size,
+      uid: state.uid || '', expiresAt: Number(state.expiresAt) || 0, error,
     });
     if (error) log('auth follow file is unreadable; keeping the pinned account', error);
   }
   const followUid = authFollowProbe.uid;
   if (!followUid) return;
+  // 钉住快照的账号与令牌有效期（供"同账号最新状态覆盖"判断；旧控制台的基线迁移也用它）。
+  let pinnedUid = '';
+  let pinnedExpiresAt = 0;
+  try {
+    const st = statSync(AUTH_PINNED_PATH);
+    if (authPinnedProbe.mtimeMs !== st.mtimeMs || authPinnedProbe.size !== st.size) {
+      const state = await fileAccountState(AUTH_PINNED_PATH);
+      authPinnedProbe.uid = state.uid;
+      authPinnedProbe.expiresAt = Number(state.expiresAt) || 0;
+      authPinnedProbe.mtimeMs = st.mtimeMs;
+      authPinnedProbe.size = st.size;
+    }
+    pinnedUid = authPinnedProbe.uid || '';
+    pinnedExpiresAt = Number(authPinnedProbe.expiresAt) || 0;
+  } catch { /* 读不出钉住文件：按已过期处理，旧逻辑的"跟随桌面"仍生效 */ }
   let shouldFollow = false;
   if (AUTH_FOLLOW_UID) {
     shouldFollow = followUid !== AUTH_FOLLOW_UID;
   } else {
-    // 旧控制台只写了 authFile：以钉住文件里的账号为基准迁移一次。
-    let pinnedUid = '';
-    try {
-      const st = statSync(AUTH_PINNED_PATH);
-      if (authPinnedProbe.mtimeMs !== st.mtimeMs || authPinnedProbe.size !== st.size) {
-        authPinnedProbe.uid = await fileAccountUid(AUTH_PINNED_PATH);
-        authPinnedProbe.mtimeMs = st.mtimeMs;
-        authPinnedProbe.size = st.size;
-      }
-      pinnedUid = authPinnedProbe.uid;
-    } catch { /* 读不出就跟随桌面 */ }
     shouldFollow = !pinnedUid || followUid !== pinnedUid;
+  }
+  /*
+   * 同一账号（uid 没变）也有"最新状态覆盖"：钉住的快照是静态的，客户端刷新
+   * 令牌写的是桌面登录文件。桌面文件带有效令牌、且钉住的快照已过期或令牌更旧
+   * 时，继续读快照会把同一账号卡在过期令牌上 —— 跟随桌面文件。
+   * 只在两边确实是**同一个账号**时生效：不同账号时 followUid === AUTH_FOLLOW_UID
+   * 代表桌面换回了钉住那一刻的桌面账号，应回到钉住快照（用户显式选择，issue #6）。
+   */
+  if (!shouldFollow && pinnedUid && pinnedUid === followUid) {
+    const followExpiresAt = Number(authFollowProbe.expiresAt) || 0;
+    if (followExpiresAt > Date.now()
+      && (pinnedExpiresAt <= Date.now() || followExpiresAt > pinnedExpiresAt)) {
+      shouldFollow = true;
+    }
   }
   if (shouldFollow && AUTH_PATH !== followPath) {
     AUTH_PATH = followPath;
@@ -2332,7 +2396,9 @@ async function syncAuthPathFollow() {
     authFileCache = null;
     // 目录属于账号：换号后旧目录的模型/倍率/官方标记都不再成立。
     invalidateCatalogCache();
-    log('desktop switched account; following', followPath);
+    log(followUid === AUTH_FOLLOW_UID && pinnedUid === followUid
+      ? 'pinned snapshot is stale; following newer desktop login'
+      : 'desktop switched account; following', followPath);
   } else if (!shouldFollow && AUTH_PATH !== AUTH_PINNED_PATH) {
     AUTH_PATH = AUTH_PINNED_PATH;
     memoryAuth = null;
@@ -2532,12 +2598,15 @@ async function readStoredAuth() {
    */
   try {
     if (loginArchiveAutoEnabled() && result.userId) {
+      /* 昵称一起带上：先写一个空昵称的 meta 后，目录扫描若看不到这份文件就再也补不回来。 */
+      const nickname = await loginNicknameOf(raw);
       archiveOneLoginFile({
         path: AUTH_PATH,
         name: basename(AUTH_PATH),
         uid: result.userId,
         uin: String(raw?.account?.uin || ''),
         domain: result.domain,
+        nickname,
         expiresAt: result.expiresAt,
         verified: true,
       });
@@ -3566,7 +3635,22 @@ function loginScanDirs() {
   const explicitDir = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
   if (explicitDir && isAbsolute(explicitDir)) return [explicitDir];
   const explicitFile = String(process.env.WORKBUDDY_AUTH_FILE || '').trim();
-  if (explicitFile && isAbsolute(explicitFile)) return [dirname(explicitFile)];
+  if (explicitFile && isAbsolute(explicitFile)) {
+    const dirs = [dirname(explicitFile)];
+    /*
+     * 桥被钉在某个快照（WORKBUDDY_AUTH_FILE）时，桌面端换号会由跟随逻辑把
+     * AUTH_PATH 切到**桌面当前登录文件** —— WorkBuddy 5.13 迁移后它在另一个目录
+     * （~/.workbuddy/auth）。扫描仍只看钉住文件所在目录，就会漏掉新账号：
+     * 「读到即存」虽然把它存了进来，但扫描看不到它，昵称之类的元数据补不上。
+     * 只追加 AUTH_PATH 的实际所在目录：桥没跟随到别处时，显式文件仍只扫它自己的目录
+     * （测试 / 便携部署不碰真实用户目录）。
+     */
+    try {
+      const activeDir = dirname(AUTH_PATH);
+      if (activeDir && isAbsolute(activeDir) && !dirs.includes(activeDir) && existsSync(activeDir)) dirs.push(activeDir);
+    } catch { /* AUTH_PATH 尚未就绪：只扫显式文件所在目录 */ }
+    return dirs;
+  }
   return AUTH_DIRS;
 }
 
@@ -3647,12 +3731,7 @@ async function sweepLoginArchive(force = false) {
         const rawUid = String(raw?.account?.uid || '');
         const domain = String(raw?.auth?.domain || claims.iss || '');
         const expiresAt = Number(raw?.auth?.expiresAt || claims.exp * 1000 || 0);
-        let nickname = '';
-        try {
-          const value = raw?.account?.nickname;
-          if (typeof value === 'string') nickname = value.trim();
-          else if (value) nickname = String((await openAuthField(value, 'nickname')) || '').trim();
-        } catch { /* 昵称只用于展示 */ }
+        const nickname = await loginNicknameOf(raw);
         const sub = String(claims.sub || '');
         if (sub) {
           scanned += 1;
@@ -13900,12 +13979,89 @@ async function fetchEnterpriseQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {})
 }
 
 /**
+ * 把积分数字收敛到两位小数。
+ *
+ * 上游的精确字段是字符串（如 `477.71000003`），直接累加会出现
+ * `1977.7100000300002` 这类浮点尾巴；展示与比较都按两位小数。
+ */
+const roundCredits = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+/**
+ * 个人积分余额的**权威口径**：`POST /billing/meter/get-user-resource-summary`。
+ *
+ * 为什么不用 `get-user-resource` 的 Accounts 自己求和（issue #37）：
+ *   - 那个接口把「资源点包」（`CapacityUnit: "point"`，例如体验版送的 15000 点）
+ *     也列在 Accounts 里。它和 credits 是两种计价单位，直接累加会把余额
+ *     虚报一个数量级（15000 点 + 2100 积分 = 17100）。
+ *   - 它只给整数 `CycleCapacityRemain`，精确值在 `CycleRemainCapacity` 字符串里；
+ *     客户端「套餐与积分」页面显示的是 `TotalCredits`（两位小数的精确值）。
+ *
+ * 注意路径**没有 `/v2`**：`/v2/billing/meter/get-user-resource-summary` 是 404，
+ * 客户端走的就是 `/billing/meter/get-user-resource-summary`，body 为 `{}`。
+ *
+ * @returns {Promise<{total:number, packages:Array<{packageCode:string, remain:number, size:number}>, subscriptionName:string}>}
+ */
+async function fetchQuotaSummary(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
+  const res = await fetch(`${billingBase(auth)}/billing/meter/get-user-resource-summary`, {
+    method: 'POST',
+    headers: billingHeaders(auth),
+    body: '{}',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body || body.code !== 0) {
+    throw new Error((body && (body.msg || body.message || body.error_msg)) || `HTTP ${res.status}`);
+  }
+  const data = body?.data;
+  if (!data || typeof data !== 'object') throw new Error('resource summary has no data');
+  const toNum = (v) => {
+    if (v === null || v === undefined || v === '') return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const rawPackages = Array.isArray(data.Packages) ? data.Packages : null;
+  if (!rawPackages && !Number.isFinite(toNum(data.TotalCredits))) {
+    throw new Error('resource summary has neither Packages nor TotalCredits');
+  }
+  const packages = [];
+  for (const p of rawPackages || []) {
+    if (!p || typeof p !== 'object') continue;
+    /* 只认 credits；point 等其它单位即使出现在这里也不算积分 */
+    const unit = String(p.CapacityUnit || '').trim().toLowerCase();
+    if (unit && unit !== 'credits') continue;
+    const remain = toNum(p.CycleRemainCapacity);
+    if (!Number.isFinite(remain)) continue;
+    const size = toNum(p.CycleTotalCapacity);
+    packages.push({
+      packageCode: String(p.PackageCode || ''),
+      remain: Math.max(0, remain),
+      size: Number.isFinite(size) ? Math.max(0, size) : 0,
+    });
+  }
+  const totalRaw = toNum(data.TotalCredits);
+  const total = Number.isFinite(totalRaw) ? Math.max(0, totalRaw) : packages.reduce((n, p) => n + p.remain, 0);
+  return {
+    total: roundCredits(total),
+    packages: packages.map((p) => ({ ...p, remain: roundCredits(p.remain), size: roundCredits(p.size) })),
+    subscriptionName: String(data.SubscriptionPackageName || ''),
+  };
+}
+
+/**
  * 只读查询积分余额（按套餐聚合）。
  *
  * 该端点不会消耗积分，可安全地按需调用。月度套餐（CapacityType=4）看
  * CycleCapacityRemain，一次性套餐看 CapacityRemain。
  * 到期时刻不能只读 ExpiredTime：上游对非月度包经常把它留空，真实到期写在
  * CycleEndTime（如裂变包 2026-11-16）；月度包的 CycleEndTime 是本周期结束。
+ *
+ * ## 口径（issue #37）
+ *
+ * `total` / `packages` **只统计 credits**。资源点包（`CapacityUnit: "point"`）
+ * 不是积分，不能加进余额；它们被单独收进 `nonCreditPackages` 供排查，不参与
+ * `total`。`total` 优先取 `get-user-resource-summary` 的 `TotalCredits`（与客户端
+ * 「套餐与积分」一致）；摘要接口不可用时退回 `get-user-resource` 的 credits 包
+ * 精确字段求和。名称/到期时间/是否月度仍来自 `get-user-resource`。
  */
 async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
   /*
@@ -13970,25 +14126,74 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
 
   const accounts = body?.data?.Response?.Data?.Accounts;
   const list = Array.isArray(accounts) ? accounts : [];
+
+  /*
+   * 同时取「权威积分摘要」（issue #37）。
+   *
+   * `get-user-resource-summary` 的 TotalCredits 才是客户端「套餐与积分」显示的
+   * 数字（精确到小数）；`get-user-resource` 的 Accounts 里混着资源点包，
+   * 只拿它求和会虚高。摘要失败（旧网关 / 404 / 超时）不报错，退回本地求和。
+   */
+  let summary = null;
+  try {
+    summary = await fetchQuotaSummary(auth, { timeoutMs: remaining() });
+  } catch (e) {
+    log('quota summary unavailable; summing credits packages only', shortError(e?.message || e, 160));
+  }
+
+  /** 单位是否属于积分。字段缺失（旧网关 / 测试桩）按积分处理，兼容旧数据。 */
+  const isCreditUnit = (a) => {
+    const unit = String(a?.CapacityUnit ?? a?.OriginUnit ?? '').trim().toLowerCase();
+    return !unit || unit === 'credits' || unit === 'credit';
+  };
+
   let total = 0;
   const packages = [];
+  /** 非积分单位的包（如资源点 point）：如实带出，但不计入 total / packages。 */
+  const nonCreditPackages = [];
   for (const a of list) {
     if (!a || typeof a !== 'object') continue;
     const num = (k) => (typeof a[k] === 'number' ? a[k] : 0);
+    /** 精确值优先（字符串小数），缺了退回整数。 */
+    const precise = (k, fallback) => {
+      const raw = a[k];
+      if (raw === null || raw === undefined || raw === '') return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : fallback;
+    };
     const monthly = num('CapacityType') === 4;
-    const size = monthly ? num('CycleCapacitySize') : num('CapacitySize');
-    const remainRaw = monthly ? num('CycleCapacityRemain') : num('CapacityRemain');
+    const remainRaw = monthly
+      ? precise('CycleCapacityRemainPrecise', num('CycleCapacityRemain'))
+      : precise('CapacityRemainPrecise', num('CapacityRemain'));
     const remain = remainRaw < 0 ? 0 : remainRaw;
     if (!monthly && remain <= 0) continue;
-    total += remain;
-    packages.push({
+    const size = monthly
+      ? precise('CycleCapacitySizePrecise', num('CycleCapacitySize'))
+      : precise('CapacitySizePrecise', num('CapacitySize'));
+    const unit = String(a.CapacityUnit ?? a.OriginUnit ?? '').trim().toLowerCase();
+    const entry = {
       name: a.PackageName || '(unnamed)',
-      remain,
-      size,
+      remain: roundCredits(remain),
+      size: roundCredits(size),
       monthly,
       expiresAt: a.ExpiredTime || a.CycleEndTime || undefined,
-    });
+      packageCode: String(a.PackageCode || ''),
+      unit: unit || 'credits',
+    };
+    if (!isCreditUnit(a)) {
+      nonCreditPackages.push(entry);
+      continue;
+    }
+    packages.push(entry);
   }
+  /*
+   * 金额口径：
+   *   - 摘要可用 → 用 TotalCredits（客户端同口径，两位小数）；
+   *   - 否则 → 只用 credits 单位包求和（绝不把 point 加进来）。
+   */
+  total = summary
+    ? roundCredits(summary.total)
+    : roundCredits(packages.reduce((n, p) => n + p.remain, 0));
   /*
    * 同一档权益会被上游拆成多条，且到期日可能不同。按到期时间由近到远排，
    * 没有到期日的排最后；相同到期日先看剩余量。消费端直接按这个顺序展示，
@@ -14000,6 +14205,8 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
     return byExpiry !== 0 ? byExpiry : b.remain - a.remain;
   });
   const result = { total, packages, productCode: 'p_tcaca' };
+  if (nonCreditPackages.length) result.nonCreditPackages = nonCreditPackages;
+  if (summary?.subscriptionName) result.subscriptionPackageName = summary.subscriptionName;
   if (enterpriseError && total === 0 && packages.length === 0) {
     /*
      * 企业接口失败时，个人端点返回空只说明"那边也没有数据"，不代表企业额度是 0。

@@ -886,13 +886,17 @@ export class WorkBuddyAdapter {
    * 宽高与字节上限都取图片自身的值，表示「不要为我预缩放，按原图发」。
    * 桥把图片作为 image_url 原样转发给上游，正是这个语义。
    *
-   * 返回 `{ width, height, maxBytes }`（`ImageRequestTarget`，三个字段都必填）。
+   * **0.3.0 字段改名**（dsh 0.3.0-rc.2 `ImageRequestTarget`）：
+   *   - `maxBytes` → `maxImageBytes`（硬上限）
+   *   - 新增 `imageTargetBytes`（编码前的目标字节数，透传同值）
+   * 旧形状缺这两个字段，0.3.0 的图片预算/读取方拿到 undefined。
    */
   imageRequestTarget(_provider, _model, image) {
     return {
       width: image?.width,
       height: image?.height,
-      maxBytes: image?.bytes,
+      maxImageBytes: image?.bytes,
+      imageTargetBytes: image?.bytes,
     };
   }
 

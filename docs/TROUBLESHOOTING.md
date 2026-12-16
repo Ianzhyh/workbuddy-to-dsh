@@ -140,6 +140,12 @@ curl -X POST http://127.0.0.1:8790/v1/accounts/restore ^
 相关开关见 `docs/CONFIGURATION.md` 的 `WORKBUDDY_ACCOUNT_ARCHIVE_*`。
 **边界**：桥没在运行期间客户端换号、且旧号从未入过档的，无法恢复（只能走上面的插件凭据重建）。
 
+**同账号多份 `.info`（新老快照）**：账号列表把同一账号折叠成一行，**代表行与状态取最新的一份**
+（可用 → 未过期 → 最近修改优先，`active` 只在时间相同时兜底）。被钉住（切号）的旧快照如果
+已过期、或比客户端活动登录文件旧：`/api/accounts` 的钉住校正会解除钉住跟随桌面，桥的
+`syncAuthPathFollow` 也会改读桌面文件里的新令牌（只在两边是**同一账号**时；不同账号仍回到
+用户钉住的快照）。旧快照文件本身不会被删改。
+
 **边界（刻意如此）**
 
 - 恢复/重建只写**新快照**，绝不覆盖客户端的活动登录文件；改动前不需要关客户端。
@@ -831,6 +837,32 @@ WORKBUDDY_AUTH_FILE=C:\Users\<you>\AppData\Local\CodeBuddyExtension\Data\Public\
 ```
 
 用「最近修改时间」判断哪个是当前活跃的：在客户端里登录一次，看哪个文件的 `mtime` 变了。
+
+### 新登录的账号没出现在面板里（WorkBuddy 5.13 迁移了登录目录）
+
+**症状**：在 WorkBuddy 桌面端（例如国内版 5.13.1）刚登录的账号，插件/控制台的账号列表、
+签到账号、归档里都没有它；`/health` 仍显示另一个旧账号。反馈原话：
+「我现在登录的账号怎么没有记上去」。
+
+**根因**：5.13 起客户端把登录文件从 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\`
+**迁移到** `~/.workbuddy/auth/`（`C:\Users\<you>\.workbuddy\auth\workbuddy-desktop.info`）。
+旧目录里的同名文件只剩迁移前那份（旁边有 `workbuddy-desktop.info.migrated`），客户端不再写它；
+而旧代码的 `config.mjs` / 桥 / `diagnostics` / 预检都只扫旧目录，于是新账号从发现阶段就漏了。
+单改路径还不够：旧目录里尚未升级的国际版客户端后台刷新令牌会把旧文件 `mtime` 刷得
+比新版登录文件还新，全局按 mtime 取最新仍会选到旧账号。
+
+**现在的规则**：
+
+1. `WORKBUDDY_AUTH_FILE` 显式指定 → 直接用；
+2. 新版共享目录 `~/.workbuddy/auth`、`~/.workbuddy-ai/auth` 里有活动登录文件 → 优先用它
+   （同一目录内才按 mtime；不看旧目录的 mtime）；
+3. 否则回落旧版平台目录。
+
+账号列表 / 签到账号 / 归档 / 诊断扫描**所有**目录，新旧两边的账号都看得到；
+`.state.json` 里钉住的是旧账号、而桌面当前账号已变时，`reconcileAccountPin()` 会解除钉住并跟随桌面。
+自检项「当前使用的登录文件」也按同一优先级给出。
+回归：`lib/config.test.mjs`（新版共享目录优先 / 显式覆盖语义）、
+`bridge/bridge.test.mjs`（临时 HOME 起真桥：当前账号、枚举、归档都包含新号）。
 
 ### 两个客户端被装进同一目录（国内版 + 国际版「合并」了）
 

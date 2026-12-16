@@ -245,6 +245,22 @@ maxInputTokens 缺失或 <= 0   // 未声明上下文窗口
 
 端点 `POST /v2/billing/meter/get-user-resource`（**只读，不消耗积分**），
 按套餐聚合：月度包看 `CycleCapacityRemain`，一次性包看 `CapacityRemain`。
+它返回的 `Accounts[]` 混合了**两种计量单位**：`CapacityUnit: "credits"`（积分）与
+`"point"`（资源点，如「Buddy AI 体验版资源点包」）。资源点不是人民币/积分余额，
+**不能加进 total**（issue #37：把 15000 点当积分加上去，余额显示 17100，实际只有
+约 2099 积分）。
+
+同一网关上还有客户端实际使用的
+`POST /billing/meter/get-user-resource-summary`（注意**没有 `/v2`**，带 `/v2` 是 404），
+body `{}`。它直接给出精确的 `TotalCredits`（字符串，如 `"1977.71000003"`）、
+`Packages[]`（仅积分包，带精确 `CycleRemainCapacity` / `CycleTotalCapacity`）和
+`SubscriptionPackageName`。`fetchQuota()` 先调它，结果作为 `total`；summary 不可用时
+才回退把 `get-user-resource` 的 `Accounts[]` 按 `CapacityUnit` 过滤后求和
+（空单位视作 credits 以兼容旧网关）。
+
+因此 `GET /v1/quota` 的 `total` 只含积分；`packages[]` 只列 credits 包（带
+`packageCode` / `unit`）；资源点包单独放在 `nonCreditPackages[]`（有才出现），
+`subscriptionPackageName` 是套餐名。旧客户端不读这两个新字段，不受影响。
 企业/教育号（凭据带 `enterprise_id`）改走
 `POST /v2/billing/meter/get-enterprise-user-usage`：`limitNum` 是总额、
 `credit` 是已用量，剩余 = `limitNum - credit`；`limitNum < 0` 表示不限量
@@ -255,7 +271,8 @@ maxInputTokens 缺失或 <= 0   // 未声明上下文窗口
 
 | 端点 | 作用 |
 |---|---|
-| `POST /v2/billing/meter/get-user-resource` | 积分余额（按套餐聚合） |
+| `POST /v2/billing/meter/get-user-resource` | 套餐资源（积分 + 资源点，按 `CapacityUnit` 区分） |
+| `POST /billing/meter/get-user-resource-summary` | 客户端同款积分摘要（精确 `TotalCredits`；无 `/v2`） |
 | `POST /v2/billing/meter/checkin-activity-status` | 签到状态（**只读**） |
 | `POST /v2/billing/meter/daily-checkin` | 领取当天签到积分 |
 

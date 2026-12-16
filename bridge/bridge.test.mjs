@@ -1372,7 +1372,7 @@ test('账号跟随：桌面端换号后桥自动改读桌面登录文件；换�
     assert.equal(after.authFilePinned, join(bridge.dir, 'fake-auth.info'), '健康信息里要能看出钉住的是哪份文件');
     assert.equal(after.authFollow, true, '跟随桌面后必须如实报告');
 
-    // 用户在客户端换回原账号：钉住仍然有效，桥回到快照
+    // 用户在客户端换回原账号（钉住那一刻的桌面账号）：不同账号 → 回到用户钉住的快照
     writeFileSync(followPath, JSON.stringify(authFileFor(desktopAtPin)));
     const restored = await waitForUid(pinSub);
     assert.equal(restored.authFollow, undefined, '桌面账号恢复后应回到钉住的快照');
@@ -1397,6 +1397,35 @@ test('账号跟随：没有 uid 元数据的旧钉住按“快照账号 ≠ 桌�
     }
     assert.equal(h?.auth?.userId, 'desktop-current', '旧状态必须跟随桌面当前账号，而不是继续用过期快照');
     assert.equal(h?.authFollow, true);
+  } finally { await bridge.stop(); rmSync(aux, { recursive: true, force: true }); }
+});
+
+test('账号跟随：同账号钉住的快照已过期时，跟随桌面文件里的新令牌（最新状态覆盖）', { timeout: 90_000 }, async () => {
+  /*
+   * 线上故障：钉住的快照（同 uid）令牌 2026-11-09 就过期了，客户端 12-11 在
+   * 默认登录文件里刷新出到 2027-01-08 的新令牌 —— 旧逻辑只看 uid 变没变，
+   * 于是桥一直读旧快照报 expired，请求全挂。
+   */
+  const aux = mkdtempSync(join(tmpdir(), 'wb-bridge-follow-same-uid-'));
+  const followPath = join(aux, 'workbuddy-desktop.info');
+  writeFileSync(followPath, JSON.stringify(authFileFor('same-account')));
+  const expiredPin = authFileFor('same-account');
+  expiredPin.auth.expiresAt = Date.now() - 60_000;
+  const bridge = await startBridge(
+    { WORKBUDDY_AUTH_FILE_FOLLOW: followPath, WORKBUDDY_AUTH_FOLLOW_UID: 'same-account' },
+    { auth: expiredPin },
+  );
+  try {
+    const deadline = Date.now() + 10_000;
+    let h = null;
+    while (Date.now() < deadline) {
+      h = await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json().catch(() => null);
+      if (h?.authFollow === true && h?.auth?.expired === false) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(h?.auth?.userId, 'same-account', '仍是同一账号');
+    assert.equal(h?.auth?.expired, false, '不能继续用已过期的钉住快照');
+    assert.equal(h?.authFollow, true, '必须跟随桌面文件并按最新状态报告');
   } finally { await bridge.stop(); rmSync(aux, { recursive: true, force: true }); }
 });
 
@@ -1916,6 +1945,156 @@ test('/v1/quota：非月度包把 CycleEndTime 当作到期时间', { timeout: 9
       '2026-11-16 23:16:41',
       '2026-11-30 23:59:59',
     ]);
+  } finally {
+    await bridge.stop();
+    upstream.close();
+    rmSync(quotaDir, { recursive: true, force: true });
+  }
+});
+
+test('/v1/quota：资源点包(point)不计入积分余额（issue #37）', { timeout: 90_000 }, async () => {
+  /*
+   * 现场：国内体验版账号的 get-user-resource 返回 3 个包 ——
+   *   Buddy AI体验版资源点包  15000  CapacityUnit=point
+   *   Buddy AI个人体验版        500  CapacityUnit=credits
+   *   Buddy AI个人拉新权益包   1500  CapacityUnit=credits
+   * 旧实现把三者相加得到 17000，而客户端「套餐与积分」显示 1977.71。
+   * 现在只统计 credits：total = 500 + 1500 - 22.29（已用）= 1977.71，
+   * point 包进 nonCreditPackages 单独展示，不参与 total / packages。
+   */
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v2/billing/meter/get-user-resource') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        code: 0,
+        data: {
+          Response: {
+            Data: {
+              Accounts: [
+                {
+                  PackageName: 'Buddy AI体验版资源点包', PackageCode: 'TCACA_code_051',
+                  CapacityType: 4, CapacityUnit: 'point', OriginUnit: 'point',
+                  CycleCapacitySize: 15000, CycleCapacityRemain: 15000,
+                  CycleCapacitySizePrecise: '15000', CycleCapacityRemainPrecise: '15000',
+                  CycleEndTime: '2026-12-31 23:59:59',
+                },
+                {
+                  PackageName: 'Buddy AI个人体验版', PackageCode: 'TCACA_code_008',
+                  CapacityType: 4, CapacityUnit: 'credits',
+                  CycleCapacitySize: 500, CycleCapacityRemain: 477,
+                  CycleCapacitySizePrecise: '500', CycleCapacityRemainPrecise: '477.71000003',
+                  CycleEndTime: '2026-12-31 23:59:59',
+                },
+                {
+                  PackageName: 'Buddy AI个人拉新权益包', PackageCode: 'TCACA_code_030',
+                  CapacityType: 1, CapacityUnit: 'credits',
+                  CapacitySize: 1500, CapacityRemain: 1500,
+                  CapacitySizePrecise: '1500', CapacityRemainPrecise: '1500',
+                  CycleEndTime: '2027-01-15 21:00:23',
+                },
+              ],
+            },
+          },
+        },
+      }));
+    }
+    if (path === '/billing/meter/get-user-resource-summary') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        code: 0,
+        data: {
+          TotalCredits: '1977.71000003',
+          SubscriptionPackageName: '体验版',
+          Packages: [
+            { PackageCode: 'TCACA_code_008', CycleTotalCapacity: '500', CycleRemainCapacity: '477.71000003', CapacityUnit: 'credits' },
+            { PackageCode: 'TCACA_code_030', CycleTotalCapacity: '1500', CycleRemainCapacity: '1500', CapacityUnit: 'credits' },
+          ],
+        },
+      }));
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const quotaDir = mkdtempSync(join(tmpdir(), 'wb-quota-points-'));
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_BILLING_BASE: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_QUOTA_SNAPSHOT_MS: '0',
+      WORKBUDDY_QUOTA_HISTORY_FILE: join(quotaDir, 'quota-history.jsonl'),
+    },
+    { auth: authFileFor('quota-points') },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/quota', { headers: auth, signal: AbortSignal.timeout(15000) });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.total, 1977.71, 'total 必须与客户端 TotalCredits 一致，不能把 15000 资源点加进来');
+    assert.deepEqual(body.packages.map((p) => p.name).sort(), ['Buddy AI个人体验版', 'Buddy AI个人拉新权益包'].sort());
+    assert.ok(body.packages.every((p) => p.unit === 'credits'));
+    assert.equal(body.nonCreditPackages?.length, 1, '资源点包要如实带出但单独归类');
+    assert.equal(body.nonCreditPackages[0].name, 'Buddy AI体验版资源点包');
+    assert.equal(body.nonCreditPackages[0].unit, 'point');
+    assert.equal(body.nonCreditPackages[0].remain, 15000);
+    assert.equal(body.subscriptionPackageName, '体验版');
+    /* 历史快照也必须是修正后的数字，否则「账实核对」会拿错基数 */
+    const snap = JSON.parse(readFileSync(join(quotaDir, 'quota-history.jsonl'), 'utf8').trim().split('\n').at(-1));
+    assert.equal(snap.total, 1977.71);
+  } finally {
+    await bridge.stop();
+    upstream.close();
+    rmSync(quotaDir, { recursive: true, force: true });
+  }
+});
+
+test('/v1/quota：摘要接口不可用时只按 credits 包求和（绝不退回把 point 加进来）', { timeout: 90_000 }, async () => {
+  /*
+   * 旧网关 / 摘要接口 404 时：get-user-resource 的 credits 包仍能给出余额，
+   * 但必须按 CapacityUnit 过滤 —— 老实现正是无差别求和才导致虚高。
+   */
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v2/billing/meter/get-user-resource') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        code: 0,
+        data: {
+          Response: {
+            Data: {
+              Accounts: [
+                { PackageName: '资源点包', CapacityType: 1, CapacityUnit: 'point', CapacitySize: 15000, CapacityRemain: 15000 },
+                { PackageName: '积分包', CapacityType: 4, CapacityUnit: 'credits', CycleCapacitySize: 500, CycleCapacityRemain: 477 },
+                { PackageName: '裂变包', CapacityType: 1, CapacityUnit: 'credits', CapacitySize: 100, CapacityRemain: 100 },
+              ],
+            },
+          },
+        },
+      }));
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const quotaDir = mkdtempSync(join(tmpdir(), 'wb-quota-points-fallback-'));
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_BILLING_BASE: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_QUOTA_SNAPSHOT_MS: '0',
+      WORKBUDDY_QUOTA_HISTORY_FILE: join(quotaDir, 'quota-history.jsonl'),
+    },
+    { auth: authFileFor('quota-points-fallback') },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/quota', { headers: auth, signal: AbortSignal.timeout(15000) });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.total, 577, '477 + 100；15000 资源点不能算进来');
+    assert.deepEqual(body.packages.map((p) => p.name).sort(), ['裂变包', '积分包'].sort());
+    assert.equal(body.nonCreditPackages?.length, 1);
+    assert.equal(body.nonCreditPackages[0].remain, 15000);
   } finally {
     await bridge.stop();
     upstream.close();
@@ -7278,6 +7457,146 @@ test('桥：多账号签到 —— 按 uid 去重、逐个领取、无活动不�
     await bridge.stop();
     upstream.close();
     rmSync(authDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * WorkBuddy 5.13 把登录文件迁到 `~/.workbuddy/auth`（不再写旧版平台目录）。
+ * 桥若只认旧目录：当前登录的新号既不在 `/v1/checkin/accounts` 里，也不会被
+ * 归档 —— 用户看到的正是「我现在登录的账号怎么没有记上去」。
+ *
+ * 用临时 HOME 起一个真桥，不设 WORKBUDDY_AUTH_FILE / WORKBUDDY_AUTH_DIR：
+ *   新版共享目录：workbuddy-desktop.info        → uid-new（国内版当前号）
+ *   旧版平台目录：workbuddy-desktop.info        → uid-old（迁移前副本/旧号）
+ *                workbuddy-desktop-ai.info     → uid-intl（尚未升级的国际版，mtime 更新）
+ * 期望：桥当前用 uid-new；本地账号枚举包含全部三个 uid；归档里有 uid-new。
+ */
+test('桥：WorkBuddy 5.13 共享登录目录里的当前账号被枚举/归档，不被旧目录更新的 mtime 压住', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-shared-auth-home-'));
+  const newDir = join(home, '.workbuddy', 'auth');
+  const legacyDir = join(home, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  rmSync(home, { recursive: true, force: true });
+  mkdirSync(newDir, { recursive: true });
+  mkdirSync(legacyDir, { recursive: true });
+  const writeInfo = (dir, name, uid, domain, mtimeSec, nickname) => {
+    const file = join(dir, name);
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r', domain, expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '100' + uid, nickname },
+    }));
+    utimesSync(file, mtimeSec, mtimeSec);
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 新版：国内版当前登录账号（更旧）
+  writeInfo(newDir, 'workbuddy-desktop.info', 'uid-new', 'www.workbuddy.cn', nowSec - 7200, '当前号');
+  // 旧版目录：迁移前副本（旧号）+ 尚未升级的国际版（后台刷新令牌，mtime 最新）
+  writeInfo(legacyDir, 'workbuddy-desktop.info', 'uid-old', 'www.workbuddy.cn', nowSec - 86400, '迁移前旧号');
+  writeInfo(legacyDir, 'workbuddy-desktop-ai.info', 'uid-intl', 'www.workbuddy.ai', nowSec, '旧国际版');
+
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: '',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: authFileFor('uid-never-used') });
+  try {
+    const health = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth })).json();
+    assert.equal(health.auth?.userId, 'uid-new', '桥应读新版共享目录里的当前账号，而不是旧目录里 mtime 更新的国际版');
+    assert.match(String(health.authFile || ''), /\.workbuddy[\\/]auth[\\/]workbuddy-desktop\.info$/i,
+      `实际读的文件：${health.authFile}`);
+
+    const listed = await (await fetch(`${bridge.baseUrl}/v1/checkin/accounts`, {
+      headers: auth, signal: AbortSignal.timeout(60000),
+    })).json();
+    const uids = listed.accounts.map((a) => a.userId).sort();
+    assert.deepEqual(uids, ['uid-intl', 'uid-new', 'uid-old'],
+      `两个目录的账号都应枚举到，实得 ${JSON.stringify(uids)}`);
+    const cur = listed.accounts.find((a) => a.userId === 'uid-new');
+    assert.equal(cur.current, true, '新号必须标记为当前账号');
+    assert.equal(cur.nickname, '当前号');
+    assert.equal(cur.region, 'cn');
+    assert.equal(listed.accounts.find((a) => a.userId === 'uid-intl').region, 'intl');
+    assert.ok(!JSON.stringify(listed).includes('accessToken'), '响应里不能出现令牌字段');
+
+    // 存档可能异步落盘：轮询最多 5 秒
+    let archived = null;
+    for (let i = 0; i < 25; i += 1) {
+      const arch = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, { headers: auth })).json();
+      const rows = arch.accounts || [];
+      if (rows.some((r) => String(r.uid || '') === 'uid-new')) { archived = rows; break; }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(archived, '新号应被自动归档（否则下次被覆盖就永久丢失）');
+    assert.ok(archived.some((r) => String(r.uid || '') === 'uid-intl'), '旧目录里的国际版也应归档');
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* Windows 句柄释放稍慢 */ }
+  }
+});
+
+/**
+ * 钉在旧目录的 AI 快照上，而桌面端 5.13 已换到 `~/.workbuddy/auth` 的新账号：
+ * 桥的跟随逻辑会切到新文件（AUTH_PATH），但存档扫描（loginScanDirs）与
+ * 「读到即存」必须一起跟上 —— 否则新号存档的昵称是空的（线上实测：
+ * `meta.json` 里没有 nickname，而 `/v1/accounts/names` 解得出 `135****1275`）。
+ */
+test('桥：钉在旧目录、跟随到新目录的账号，存档也必须带上昵称', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-follow-nick-home-'));
+  const newDir = join(home, '.workbuddy', 'auth');
+  const legacyDir = join(home, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  rmSync(home, { recursive: true, force: true });
+  mkdirSync(newDir, { recursive: true });
+  mkdirSync(legacyDir, { recursive: true });
+  const writeInfo = (file, uid, nickname, domain) => {
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r', domain, expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '100' + uid.slice(0, 6), nickname },
+    }));
+  };
+  const pinned = join(legacyDir, 'workbuddy-desktop-ai.2026-10-10T13-45-34-561Z.snapshot.info');
+  writeInfo(pinned, 'uid-pinned-intl', '旧国际版', 'www.workbuddy.ai');
+  writeInfo(join(newDir, 'workbuddy-desktop.info'), 'uid-new-cn', '现在登录的号', 'www.workbuddy.cn');
+  // 旧目录里另一份旧国内号（钉住时记录的「桌面是谁」）；桌面现在已换成新号
+  writeInfo(join(legacyDir, 'workbuddy-desktop.info'), 'uid-old-cn', '迁移前旧号', 'www.workbuddy.cn');
+
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: pinned,
+    WORKBUDDY_AUTH_FILE_FOLLOW: 'auto',
+    WORKBUDDY_AUTH_FOLLOW_UID: 'uid-old-cn',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: authFileFor('uid-unused') });
+  try {
+    const health = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth })).json();
+    assert.equal(health.auth?.userId, 'uid-new-cn', '桥跟随到桌面新登录的账号');
+    assert.equal(health.authFile, join(newDir, 'workbuddy-desktop.info'));
+    assert.equal(health.authFilePinned, pinned);
+
+    let row = null;
+    for (let i = 0; i < 30; i += 1) {
+      const arch = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, { headers: auth })).json();
+      row = (arch.accounts || []).find((r) => String(r.uid || '') === 'uid-new-cn');
+      if (row?.nickname) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(row, '新号应已入档');
+    assert.equal(row.nickname, '现在登录的号', '跟随到新目录后存档必须带昵称，不能是空串');
+    // 再强制扫一遍也不能把昵称弄丢
+    await fetch(`${bridge.baseUrl}/v1/accounts/archive`, { method: 'POST', headers: auth, body: '{}' });
+    const after = await (await fetch(`${bridge.baseUrl}/v1/accounts/archive`, { headers: auth })).json();
+    assert.equal((after.accounts || []).find((r) => String(r.uid || '') === 'uid-new-cn')?.nickname, '现在登录的号');
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* Windows 句柄释放稍慢 */ }
   }
 });
 

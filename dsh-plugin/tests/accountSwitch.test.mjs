@@ -124,6 +124,18 @@ test('原本桥没跑：失败后保持停止（不顺手用旧账号起一个�
   assert.equal(h.state().authFile, '/auth/a.info');
 });
 
+test('目标账号登录已过期：直接拒绝（说清原因），不写 state、不动桥', async () => {
+  const h = makeHarness({
+    listAccountFiles: async () => ({
+      accounts: ACCOUNTS.map((a) => ({ ...a, expiresAt: Date.now() - 60_000, remainingMs: -60_000 })),
+      desktopUid: 'desktop-uid',
+    }),
+  });
+  await assert.rejects(() => switchDesktopAccount('b.info', h.deps), /已过期/);
+  assert.deepEqual(h.calls, [], '已知过期的目标不该先停旧桥');
+  assert.equal(h.state().authFile, '/auth/a.info');
+});
+
 test('并发两次切号必须串行（停/起不交错），最终状态与最后一次一致', async () => {
   const events = [];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

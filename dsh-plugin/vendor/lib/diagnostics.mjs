@@ -491,16 +491,44 @@ export async function probeModel(model, { timeoutMs = 30_000, inputTokens } = {}
  */
 export async function listAccountFiles() {
   const active = effectiveAuthFile();
-  const dir = join(active, '..');
-  const out = { dir, active, desktopAuth: config.workbuddy.authFile, desktopUid: '', accounts: [], keyError: null };
+  const out = { dir: join(active, '..'), active, desktopAuth: config.workbuddy.authFile, desktopUid: '', accounts: [], keyError: null };
 
-  let names = [];
-  try {
-    names = readdirSync(dir).filter((f) => f.endsWith('.info'));
-  } catch (err) {
-    out.error = `无法读取登录目录：${err.message}`;
+  /*
+   * 扫**所有**可能放着登录文件的目录：新版共享目录（~/.workbuddy/auth 等）
+   * + 旧版平台目录（%LOCALAPPDATA%\CodeBuddyExtension\...\auth）。WorkBuddy 5.13
+   * 把登录文件迁移到前者后，旧目录只剩迁移前副本 —— 只扫 active 所在目录会漏掉
+   * 另一边的账号（新版刚登录的号 / 尚未升级的国际版账号）。
+   *
+   * 同一文件可能因目录重复出现在列表里时按 path 去重；同名文件（两边都有
+   * workbuddy-desktop.info）用完整路径作 name 区分，否则切换/隐藏/改名会指错文件。
+   */
+  const scanDirs = Array.isArray(config.workbuddy.authDirs) ? config.workbuddy.authDirs : [out.dir];
+  /** @type {Array<{name: string, path: string, dir: string}>} */
+  const files = [];
+  const seenPaths = new Set();
+  for (const dir of scanDirs) {
+    let names = [];
+    try {
+      names = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const full = join(dir, name);
+      const key = normalizePath(full);
+      if (seenPaths.has(key)) continue;
+      seenPaths.add(key);
+      files.push({ name, path: full, dir });
+    }
+  }
+  if (files.length === 0) {
+    out.error = `无法读取登录目录：${scanDirs.join(' / ')}`;
     return out;
   }
+  /* 同名文件（两个目录都有 workbuddy-desktop.info）用完整路径区分。 */
+  const nameCount = new Map();
+  for (const f of files) nameCount.set(f.name, (nameCount.get(f.name) || 0) + 1);
+  const displayName = (f) => (nameCount.get(f.name) > 1 ? f.path : f.name);
 
   let key = null;
   try {
@@ -521,9 +549,9 @@ export async function listAccountFiles() {
     out.keyError = String(err.message || err);
   }
 
-  for (const name of names) {
-    const full = join(dir, name);
-    const entry = { name, path: full, active: full === active, usable: false };
+  for (const f of files) {
+    const full = f.path;
+    const entry = { name: displayName(f), path: full, dir: f.dir, active: normalizePath(full) === normalizePath(active), usable: false };
     try {
       const raw = JSON.parse(readFileSync(full, 'utf8'));
       const auth = raw.auth || {};
@@ -606,6 +634,19 @@ export async function listAccounts() {
  *
  * 只写 `.state.json`，**不动任何登录文件**。返回 `{changed, previousPin, reason}`。
  */
+/**
+ * 登录文件条目是否仍在有效期内（同账号"最新状态覆盖"的判据之一）。
+ *
+ * 优先用 `listAccountFiles()` 现算的 `remainingMs`（测据同源）；老调用方只带
+ * `expiresAt` 时退回与当前时间比较。两个字段都缺 → 不算有效。
+ */
+export function isFreshAuthEntry(entry) {
+  const remaining = Number(entry?.remainingMs);
+  if (Number.isFinite(remaining)) return remaining > 0;
+  const expiresAt = Number(entry?.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt > Date.now();
+}
+
 export async function reconcileAccountPin() {
   const state = readState();
   const pinned = typeof state.authFile === 'string' ? state.authFile.trim() : '';
@@ -624,18 +665,47 @@ export async function reconcileAccountPin() {
   if (!existsSync(pinned) || !pinnedEntry) return clear('pinned-file-missing');
   if (pinnedEntry.usable !== true) return clear('pinned-file-unusable');
   const recorded = typeof state.authFileDesktopUid === 'string' ? state.authFileDesktopUid.trim() : '';
+  let legacyAdopt = false;
   if (!recorded) {
     const pinnedUid = pinnedEntry.userId || pinnedEntry.account || '';
     if (pinnedUid && String(pinnedUid) !== String(desktopUid)) {
       return clear('legacy-pin-desktop-switched');
     }
+    legacyAdopt = true;
+  } else if (String(recorded) !== String(desktopUid)) {
+    return clear('desktop-switched');
+  }
+  /*
+   * 同账号也有"新老"：客户端刷新令牌写的是它自己的活动登录文件，钉住的快照
+   * 是静态的。快照过期、或桌面文件代表的令牌更新时，最新状态覆盖旧钉住 ——
+   * 继续读快照会把同一账号显示成已过期（本次线上故障就是同 uid 刷新被三处
+   * "账号没变"判据一起忽略）。桌面文件读不出/不可用/也过期时不抢。
+   *
+   * ⚠️ 只在**同一个账号**（钉住文件与桌面文件同 uid/uin）时成立。不同账号代表
+   * 用户显式把桥钉到了另一个号（手动切号 / 自动切号）或客户端换了号 —— 桌面
+   * 文件更新、更有效都不是推翻它的理由；漏了这个判断，切到任意别的账号后
+   * 下一次 /api/accounts 轮询就会把钉住清掉并重启回桌面账号（「换不了号了」）。
+   */
+  const pinnedUid = pinnedEntry.userId || pinnedEntry.account || '';
+  const sameAsDesktop = Boolean(pinnedUid) && String(pinnedUid) === String(desktopUid);
+  const desktopEntry = listed.accounts.find((a) => normalizePath(a.path) === normalizePath(desktop));
+  const desktopFresh = desktopEntry?.usable === true && isFreshAuthEntry(desktopEntry);
+  const pinnedFresh = isFreshAuthEntry(pinnedEntry);
+  const desktopIsNewer = Boolean(desktopEntry) && (
+    !pinnedFresh
+    || (Number(desktopEntry.modifiedAt) || 0) > (Number(pinnedEntry.modifiedAt) || 0)
+    || (Number(desktopEntry.expiresAt) || 0) > (Number(pinnedEntry.expiresAt) || 0)
+  );
+  if (sameAsDesktop && desktopFresh && desktopIsNewer) {
+    return clear(pinnedFresh ? 'same-account-desktop-newer' : 'pinned-expired-desktop-fresh');
+  }
+  if (legacyAdopt) {
     writeState({
       authFileDesktopUid: String(desktopUid),
       authFilePinnedAt: state.authFilePinnedAt || new Date().toISOString(),
     });
     return { changed: false, previousPin: pinned, reason: 'legacy-pin-adopted' };
   }
-  if (String(recorded) !== String(desktopUid)) return clear('desktop-switched');
   return { changed: false, previousPin: pinned, reason: '' };
 }
 
@@ -644,9 +714,18 @@ export async function reconcileAccountPin() {
  *
  * 纯函数（不读文件、不写状态），单测直接喂造好的条目。
  *
- * **代表行怎么挑**：生效中 > 可用 > 最近 > 文件名。同一个账号的几份文件凭据是
- * 同一个号，切换时哪份都行；但坏掉的那份（换客户端 build 后写的老快照，本机密钥
- * 解不开）摆在第一行会让人以为这个号废了 —— 所以"能用"要排在"更新"前面。
+ * **代表行怎么挑（最新状态覆盖）**：可用 > 未过期 > 最近修改 > 过期时间 > 生效中 > 文件名。
+ *
+ * 同一个账号的几份文件凭据是同一个号，但新老状态不同：客户端每次刷新令牌写的
+ * 是它自己的活动登录文件（最新），旧快照是静态的 —— 历史上「生效中（钉住） >
+ * 可用 > 最近」会让被钉住的过期快照永远当代表行，界面把同一账号显示成"已过期"
+ * 甚至"不可用"，而同一组的桌面前文件里其实躺着有效新令牌。
+ *
+ * 约束：
+ *   - 坏掉的那份（换客户端 build 后写的老快照，本机密钥解不开）仍排在可用文件
+ *     之后 —— 否则新笼统的"更新"会退化成"坏快照占第一行，用户以为这个号废了"；
+ *   - 两份都可用且未过期时取最近修改的（同账号"最新状态覆盖"）；时间完全相同时
+ *     用生效中、再按文件名兜底（结果可复现）。
  *
  * **排序**：自定义顺序（`.state.json` 的 `accountOrder`）优先；组的 rank 取该账号
  * **任意一份**文件的 rank —— 早先每份快照都是独立一行、用户能逐行排序，存下来的
@@ -665,9 +744,11 @@ export function foldAccountSnapshots(accounts, rank = new Map()) {
   }
   const ordered = [];
   for (const list of groups.values()) {
-    list.sort((x, y) => Number(y.active) - Number(x.active)
-      || Number(y.usable) - Number(x.usable)
+    list.sort((x, y) => Number(y.usable) - Number(x.usable)
+      || Number(isFreshAuthEntry(y)) - Number(isFreshAuthEntry(x))
       || (Number(y.modifiedAt) || 0) - (Number(x.modifiedAt) || 0)
+      || (Number(y.expiresAt) || 0) - (Number(x.expiresAt) || 0)
+      || Number(y.active) - Number(x.active)
       || String(x.name).localeCompare(String(y.name)));
     const rep = list[0];
     // 折叠后一行 = 一个账号：这个号只要有**任何一份**文件被隐藏，整行就算隐藏
@@ -983,32 +1064,47 @@ export function readBridgeLog(lines = 80, { currentOnly = false, file = config.p
 export async function credentialStatus() {
   const out = { files: [], active: null, error: null, authFile: effectiveAuthFile() };
 
-  const dir = join(effectiveAuthFile(), '..');
-  let names = [];
-  try {
-    names = readdirSync(dir).filter((f) => f.endsWith('.info'));
-  } catch (err) {
-    out.error = `无法读取登录目录：${err.message}`;
-    return out;
-  }
-
-  for (const name of names) {
-    const full = join(dir, name);
+  /* 与 listAccountFiles 同口径：新版共享目录 + 旧版平台目录都要扫。 */
+  const scanDirs = Array.isArray(config.workbuddy.authDirs)
+    ? config.workbuddy.authDirs
+    : [join(effectiveAuthFile(), '..')];
+  const seen = new Set();
+  let readable = false;
+  for (const dir of scanDirs) {
+    let names = [];
     try {
-      const raw = JSON.parse(readFileSync(full, 'utf8'));
-      const auth = raw.auth || {};
-      out.files.push({
-        name,
-        isActiveTarget: full === effectiveAuthFile(),
-        account: raw.account?.uin ? String(raw.account.uin) : '',
-        domain: auth.domain || '',
-        encrypted: isEncryptedFieldWrapper(auth.accessToken),
-        expiresAt: Number(auth.expiresAt || 0),
-        modifiedAt: statSync(full).mtimeMs,
-      });
+      names = readdirSync(dir).filter((f) => f.endsWith('.info'));
+      readable = true;
     } catch {
-      /* 跳过无法解析的文件 */
+      continue;
     }
+    for (const name of names) {
+      const full = join(dir, name);
+      const key = normalizePath(full);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const raw = JSON.parse(readFileSync(full, 'utf8'));
+        const auth = raw.auth || {};
+        out.files.push({
+          name,
+          path: full,
+          dir,
+          isActiveTarget: key === normalizePath(effectiveAuthFile()),
+          account: raw.account?.uin ? String(raw.account.uin) : '',
+          domain: auth.domain || '',
+          encrypted: isEncryptedFieldWrapper(auth.accessToken),
+          expiresAt: Number(auth.expiresAt || 0),
+          modifiedAt: statSync(full).mtimeMs,
+        });
+      } catch {
+        /* 跳过无法解析的文件 */
+      }
+    }
+  }
+  if (!readable) {
+    out.error = `无法读取登录目录：${scanDirs.join(' / ')}`;
+    return out;
   }
 
   try {
@@ -1119,11 +1215,17 @@ export async function diagnose() {
     pluginActive && noClient ? '未安装桌面端；当前使用插件登录' : clientInstall.detail,
     pluginActive && noClient ? '' : clientInstall.hint);
 
-  const dir = join(effectiveAuthFile(), '..');
-  let names = [];
-  try {
-    names = readdirSync(dir).filter((f) => f.endsWith('.info'));
-  } catch { /* 目录不存在 */ }
+  /* 与 listAccountFiles 同口径：新版共享目录 + 旧版平台目录都算。 */
+  const dirs = Array.isArray(config.workbuddy.authDirs)
+    ? config.workbuddy.authDirs
+    : [join(effectiveAuthFile(), '..')];
+  const names = [];
+  for (const d of dirs) {
+    try {
+      for (const f of readdirSync(d).filter((x) => x.endsWith('.info'))) names.push(f);
+    } catch { /* 目录不存在 */ }
+  }
+  const dir = dirs.join(' / ');
   push('authfiles', '登录文件',
     names.length === 0 ? (pluginActive ? 'ok' : 'fail') : names.length > 1 ? 'warn' : 'ok',
     names.length ? names.join('  ·  ') : (pluginActive ? '无桌面端登录文件（当前使用插件登录）' : `目录为空：${dir}`),

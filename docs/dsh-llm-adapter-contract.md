@@ -908,15 +908,20 @@ There is **no dollar-cost surface and no billing record** in the harness. What e
   > Trigger: **compacting context** reprices durable history, images included; ordinary text-only
   > turns never touch this path, so the failure looks isolated to compact.
   >
-  > The same applies to **`imageRequestTarget(provider, model, image)`** → `{ width, height, maxBytes }`.
-  > It is likewise declared without `?` and called unguarded; `LlmAdapter`'s base implementation is a
-  > pure pass-through (`{ width: image.width, height: image.height, maxBytes: image.bytes }`), so a
-  > plain-object adapter must re-declare that pass-through or image requests throw the same way.
+  > The same applies to **`imageRequestTarget(provider, model, image)`**. The shape changed in
+  > **0.3.0-rc.2**: it returns `{ width, height, maxImageBytes, imageTargetBytes }`
+  > (`ImageRequestTarget` declaration in `dsh-llm/lib/typert.host.js`); the 0.2.x key `maxBytes`
+  > is gone and consumers reading `maxImageBytes` / `imageTargetBytes` get `undefined` from the
+  > old shape. `LlmAdapter`'s base implementation is a pure pass-through of the image's own
+  > `width`/`height`/`bytes`, so a plain-object adapter must re-declare that pass-through or
+  > image requests throw the same way.
   >
-  > Fix shape (one line each, both synchronous):
+  > Fix shape (one line each, both synchronous; the 0.3.0-rc.2 minimum):
   > ```js
   > imageRequestPricing() { return undefined }
-  > imageRequestTarget(_p, _m, image) { return { width: image.width, height: image.height, maxBytes: image.bytes } }
+  > imageRequestTarget(_p, _m, image) {
+  >   return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes }
+  > }
   > ```
   > Guarded by `dsh-plugin/tests/adapter.test.mjs` → "compact 回归".
 

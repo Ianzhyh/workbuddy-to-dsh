@@ -250,6 +250,19 @@ config.dsh.settingsPath;                  // → X:\my-dsh\settings.yaml
 | macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth` |
 | Linux | `~/.local/share/CodeBuddyExtension/Data/Public/auth` |
 
+**WorkBuddy 5.13 起登录文件搬到了共享数据目录**（旧目录里只留一份不再更新的
+迁移前副本，旁边有 `workbuddy-desktop.info.migrated`）。查找顺序因此是：
+
+1. `WORKBUDDY_AUTH_FILE` 显式指定 → 只看它；
+2. **新版共享目录**：`~/.workbuddy/auth`（国内版）、`~/.workbuddy-ai/auth`（国际版迁移后）；
+   只要里面有活动登录文件就优先用它（**同一目录内**才按 mtime 取最近写入）；
+3. 旧版平台目录（上表）兜底。
+
+不能对所有目录取全局最新 mtime：旧版国际版客户端在后台刷新令牌时会把旧目录文件的
+mtime 刷得比新版登录文件还新，那样「刚在新版客户端里登录的账号」永远选不上。
+账号列表 / 存档 / 本地账号枚举会扫描**全部**目录（新旧并存时两边账号都能看到）；
+只有「当前生效的登录文件」按上面的优先级选。显式 `WORKBUDDY_AUTH_DIR` 仍是覆盖语义。
+
 > ⚠️ 该目录下可能同时存在多个账号快照。仅按目录顺序取第一个会**选错账号**，
 > 所以活动文件按 mtime 选、快照只在没有活动文件时兜底。
 > 面板里显式切换账号仍以 `.state.json` 的钉住快照优先，并在客户端换号时自动跟随。

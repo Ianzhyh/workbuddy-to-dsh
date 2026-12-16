@@ -984,8 +984,8 @@ test('compact 回归：imageRequestPricing / imageRequestTarget 必须存在且�
   const target = callLikeDsh('imageRequestTarget', 'workbuddy', 'glm-5.3', { width: 640, height: 480, bytes: 1234 });
   assert.deepEqual(
     target,
-    { width: 640, height: 480, maxBytes: 1234 },
-    '应当原样透传图片尺寸（不预缩放），与 LlmAdapter 基础类的默认实现一致',
+    { width: 640, height: 480, maxImageBytes: 1234, imageTargetBytes: 1234 },
+    '0.3.0 的 ImageRequestTarget 是 {width,height,maxImageBytes,imageTargetBytes}（旧 maxBytes 已不认）',
   );
 
   // 契约要求这两个方法同步、无 I/O

@@ -67,7 +67,7 @@ import {
   verifyWritten,
 } from '../lib/client-connect.mjs';
 import { effectiveAuthFile, readAccountAliases, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
-import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
+import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
@@ -1046,6 +1046,14 @@ export async function switchDesktopAccount(file, deps = {}) {
     const hit = listed.accounts.find((a) => a.name === file);
     if (!hit) throw new Error(`未知账号：${file}`);
     if (!hit.usable) throw new Error(`该账号当前不可用：${hit.error || '无法解开凭据'}`);
+    /*
+     * 解不开≠能用：能解密但令牌已过期的旧快照（客户端换号留下的）切过去，
+     * 桥一启动就拿过期令牌打上游（refreshToken 常为空，续不了），表现是
+     * "切了号却用不了/又跳回去"。这类目标必须在停旧桥之前就拒绝，并说清原因。
+     */
+    if (isAccountExpired(hit)) {
+      throw new Error(`该账号登录已过期（${hit.name}），请先在 WorkBuddy 客户端重新登录该账号后再切换`);
+    }
     const account = { name: hit.name, account: hit.account, domain: hit.domain };
     const wasRunning = (await api.bridgeHealth()).running;
 

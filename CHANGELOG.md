@@ -73,7 +73,99 @@
   `{model,lastAt,resetAt}`，不带 `count`，而旧实现一律要求 `count >= 1`），于是
   账号被风控时界面显示的是「触发了限流 → 稍等再试」—— 等多久都不会好。
 
+### Fixed
+
+- **`/v1/quota` 把资源点（point）当积分（credits）累加，余额虚高（issue #37）。**
+  现场：`get-user-resource` 返回「Buddy AI 体验版资源点包」15000 **point** + 积分包
+  477.71 + 1500，旧代码无条件全部求和显示 16977；而客户端实际口径是积分摘要
+  `TotalCredits ≈ 1977.71`（资源点不是钱）。
+  - 新增 `fetchQuotaSummary()`：调客户端同款 `/billing/meter/get-user-resource-summary`
+    （注意**不带 `/v2`**），用精确 `TotalCredits` 作为 `total`、`Packages[]` 作为积分包明细
+    （`remain`/`size` 取 `CycleRemainCapacity`/`CycleTotalCapacity` 并收敛两位小数），
+    同时带回 `subscriptionPackageName`（如「体验版」）。
+  - 摘要接口不可用（旧网关/超时/404）时回退：把 `Accounts[]` 按 `CapacityUnit` 过滤，
+    **只累加 credits 包**（空单位视作 credits 兼容旧网关），`CycleCapacityRemainPrecise` /
+    `CapacityRemainPrecise` 精确值优先于整数。
+  - 响应：`packages[]` 只含积分包（每项多 `packageCode`/`unit`）；资源点包单独进
+    `nonCreditPackages[]`（有才出现）；`total` 只含积分。新增的
+    `subscriptionPackageName` 让前端能显示套餐名。
+  回归：`bridge/bridge.test.mjs`（+2：正常摘要路径 total=1977.71；摘要 404 时只按 credits 求和）。
+  实测运行中的桥：`/v1/quota` → `total: 2077.71`（477.71 月包 + 1500 拉新 + 100 运营包），
+  `nonCreditPackages` 里是 15000 point 资源点包。
+
+- **修「我现在登录的账号怎么没有记上去」：WorkBuddy 5.13 把登录文件迁到 `~/.workbuddy/auth`。**
+  现场：国内版 5.13.1 登录的新账号（uid `22f76602…`，昵称 `135****1275`）写在
+  `C:\Users\<you>\.workbuddy\auth\workbuddy-desktop.info`，旧目录里只剩迁移前的旧号副本
+  （旁边有 `.migrated`）。旧代码只扫 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth`，
+  于是账号列表、签到账号、归档、诊断全都没有这个新号；`.state.json` 还钉着国际版旧文件。
+  - `config.mjs`：新增 `sharedAuthDirs()` / `authDirs()`，`resolveAuthFile()` 改为
+    **显式 `WORKBUDDY_AUTH_FILE` → 新版共享目录 `~/.workbuddy/auth` / `~/.workbuddy-ai/auth`
+    （有活动文件就用，同目录内才比 mtime）→ 旧版平台目录兜底**。不能全局比 mtime：
+    旧版国际版后台刷新令牌会把旧目录 mtime 刷得更新，仍会压住新版刚登录的账号。
+    `config.workbuddy.authDirs` 暴露目录列表；显式 `WORKBUDDY_AUTH_DIR` / `WORKBUDDY_AUTH_FILE`
+    保持覆盖语义（只看指定目录，不混入真实用户目录）。
+  - 桥 `workbuddy-bridge.mjs`：`AUTH_DIRS` 与 `pickActiveAuthFile()` 同一优先级；
+    因此 `/health` 当前账号、`/v1/checkin/accounts`、`/v1/accounts/names`、自动归档都包含新号。
+  - `lib/diagnostics.mjs`：`listAccountFiles()` / `listAccounts()` / `credentialStatus()` /
+    诊断「登录文件」扫描所有目录（新旧并存时两边账号都列出）；两个目录都有同名
+    `workbuddy-desktop.info` 时用完整路径区分（不按 basename 撞键），`entry.dir` 记录来源目录。
+  - `dsh-plugin/scripts/preflight.mjs`：自检同样先看新版共享目录并列出全部目录的 `.info`。
+  - 桥的存档两处补齐：`readStoredAuth()`「读到即存」时把 `account.nickname`（可能是
+    AtRest 信封）一起写入存档（新增 `loginNicknameOf()`），之前这里不带昵称，先落盘的
+    `meta.json` 就是空名字；`loginScanDirs()` 在桥被钉在旧快照、跟随逻辑已切到新目录
+    时，追加 `AUTH_PATH` 所在目录一起扫描，否则新号的存档永远补不上昵称
+    （线上实测 meta 里没有 `nickname` 字段）。只追加桥实际在用的目录，未跟随时显式
+    指定文件仍只扫自己的目录。
+  - 回归：`lib/config.test.mjs`（+2：共享目录优先且不被旧目录 mtime 压住 / 显式覆盖语义）、
+    `bridge/bridge.test.mjs`（+2：临时 HOME 起真桥，当前账号 = 新号、枚举含两目录三个 uid、归档含新号；
+    钉在旧目录跟随到新目录时存档昵称不丢）。
+  实测运行中的桥（重启加载新代码后）：`/health.auth.userId=22f76602…`，
+  `/v1/checkin/accounts` 当前项昵称 `135****1275`，`/v1/accounts/names` 含该 uid→昵称，
+  存档里 `22f76602…` 的 `nickname` 为 `135****1275`（`verified:true`）。
+
+- **同账号多份登录文件「最新状态覆盖」：钉住的过期快照不再压过客户端刷新出的新令牌。**
+  现场：同一账号（uid `1df8ca6b…` / uin `330101979236`）在登录目录里有三份 `.info` ——
+  被 `.state.json` 钉住的 10-12 旧快照（令牌 11-09 已过期）、另一份 10-12 旧快照、
+  以及客户端 12-11 刷新过的 `workbuddy-desktop.info`（有效期到 2027-01-08）。
+  三处"同 uid 就是没变"的判据一起把界面和桥锁在了旧快照上：
+  - `foldAccountSnapshots()` 按 `active > usable > modifiedAt` 选代表行，`active=true`
+    的钉住旧快照压过同组更新的文件 → 账号列表把这一行显示成「已过期」；
+    现改为 **可用 > 未过期 > 最近修改 > 过期时间 > 生效中**（同账号最新状态覆盖，
+    "生效中"只在同为未过期且时间相同时兜底；坏快照仍排在可用文件之后）。
+  - `reconcileAccountPin()` 只比较 uid：`authFileDesktopUid` 与桌面账号相同就返回
+    "无需变更"。现在同账号下若桌面登录文件有效且比钉住快照更新（或快照已过期），
+    解除钉住并跟随桌面（`pinned-expired-desktop-fresh` / `same-account-desktop-newer`）。
+  - 桥的 `syncAuthPathFollow()` 只在桌面 uid 变化时跟随，同 uid 的令牌刷新被忽略；
+    现在同账号下桌面文件带有效令牌且快照已过期/令牌更旧时跟随桌面文件。
+    **只在两边确实是同一账号时生效**：不同账号仍按原规则在 `followUid === AUTH_FOLLOW_UID`
+    时回到用户钉住的快照。
+  回归：`lib/diagnostics.fold.test.mjs`、`lib/account-pin.test.mjs`（+3）、
+  `bridge/bridge.test.mjs`（+1 同账号过期快照跟随用例）。
+
+- **修「换不了号」回归：同账号"最新状态覆盖"误伤不同账号的钉住；自动切号不再选过期快照。**
+  上一项的 `reconcileAccountPin()` 补丁只在「同账号」语义下成立，却漏了账号判等：
+  钉住的是另一个账号（或自动切号刚切过去的号）时，只要桌面文件有效且更新，就会把
+  钉住清掉并让桥重启回桌面账号 —— 用户点切换后几秒内又被弹回，表现为「换不了号了」，
+  并与自动切号形成「切走 → 弹回 → 再切走」循环（控制台日志连续刷「已自动切换账号」）。
+  现在只在钉住文件与桌面文件同 uid/uin 时才做最新状态覆盖，不同账号一律保留用户选择。
+  同时自动切号候选过滤掉已知过期的登录文件（`remainingMs <= 0` 或 `expiresAt` 已过；
+  `usable` 只表示解得开，不代表令牌有效），`switchDesktopAccount()` 对过期目标直接
+  拒绝并说明原因（不再停旧桥后才失败）。
+  回归：`lib/account-pin.test.mjs`（+2 不同账号不被清除）、`lib/failover.test.mjs` /
+  `lib/expiring.test.mjs`（过期账号不入候选、不参与临期排序）、
+  `dsh-plugin/tests/accountSwitch.test.mjs`（+1 过期目标拒绝且不动桥）。
+
 ### Changed
+
+- **适配 DSH Desktop 0.3.0-rc.2（llm 适配器图片契约）**：`ImageRequestTarget` 在 0.3.0 改为
+  `{ width, height, maxImageBytes, imageTargetBytes }`（旧键 `maxBytes` 移除）。
+  `WorkBuddyAdapter.imageRequestTarget()` 已改为透传新形状，否则带图请求/上下文压缩读到的
+  字节预算字段是 `undefined`。已在隔离的 0.3.0-rc.2 host 实测：`/api/models/catalog`
+  返回 `workbuddy` 组（4 个模型、无 failures）、插件路由 `/workbuddy/status|models|identity`
+  均 200，无头浏览器打开同一 host 的 Web 界面模型选择器显示模型而非「正在加载模型…」，
+  插件 client bundle 正常加载且无 React 19 报错；真实桥的 `/v1/requests` 同期有
+  `deepseek-v4.1-flash` 完成请求。`docs/dsh-llm-adapter-contract.md` §6 已同步新字段；
+  `dsh-plugin/tests/adapter.test.mjs` 的 compact 回归改为断言新形状。
 
 - **`tools/dev/parity.json` 从 9 项扩到 14 项**，并把"共用实现"写成显式字段
   （`shared`）：新增功能时如果两边都要有，清单里就能看出它是**同一份代码**还是两份。

@@ -86,16 +86,20 @@ const pick = (key, fallback) => process.env[key] || env[key] || fallback;
 
 /** 3. WorkBuddy 桌面端 + 登录文件 */
 const homeDir = homedir();
-const authDirs = [
-  process.env.WORKBUDDY_AUTH_DIR,
-  // 与 config.mjs 的 authDir() 同一套平台分支 —— 原实现只有 Windows 形态，
-  // 且在 LOCALAPPDATA 缺失时会拼出相对路径（`\CodeBuddyExtension\…`）。
-  process.platform === 'win32'
-    ? join(process.env.LOCALAPPDATA || join(homeDir, 'AppData', 'Local'), 'CodeBuddyExtension', 'Data', 'Public', 'auth')
-    : process.platform === 'darwin'
-      ? join(homeDir, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
-      : join(homeDir, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth'),
-].filter(Boolean);
+const legacyAuthDir = process.platform === 'win32'
+  ? join(process.env.LOCALAPPDATA || join(homeDir, 'AppData', 'Local'), 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+  : process.platform === 'darwin'
+    ? join(homeDir, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+    : join(homeDir, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+/*
+ * 与 config.mjs 的 authDirs() 同一口径：WorkBuddy 5.13+ 把登录文件迁到了
+ * `~/.workbuddy/auth`（国际版迁移后是 `~/.workbuddy-ai/auth`）。先看新版共享目录，
+ * 再回落旧版平台目录；显式 WORKBUDDY_AUTH_DIR 覆盖一切。
+ */
+const authDirs = (process.env.WORKBUDDY_AUTH_DIR
+  ? [process.env.WORKBUDDY_AUTH_DIR]
+  : [join(homeDir, '.workbuddy', 'auth'), join(homeDir, '.workbuddy-ai', 'auth'), legacyAuthDir]
+).filter(Boolean);
 /*
  * 第二条凭据来源：插件登录。自检要在"没装桌面端"的机器上也能给出正确结论，
  * 不能把缺失的 .info 一律判红 —— 那正是插件登录要消除的前置条件。
@@ -113,17 +117,47 @@ record(pluginLoginDetected ? 'ok' : 'warn', '插件登录凭据',
     : '未检测到（可选：不装桌面端时用插件里的「插件登录」）',
   pluginLoginDetected ? null : '如果不想安装 WorkBuddy 桌面端：在 dsh 插件的「账号」页点「开始登录」完成一次浏览器授权');
 
-const authDir = authDirs.find((d) => existsSync(d));
-if (!authDir) {
+const existingAuthDirs = authDirs.filter((d) => existsSync(d));
+if (existingAuthDirs.length === 0) {
   record(pluginLoginDetected ? 'ok' : 'bad', 'WorkBuddy 登录文件',
     pluginLoginDetected ? '未安装桌面端；当前使用插件登录凭据' : `找不到登录目录（找过：${authDirs.join(' / ')}）`,
     pluginLoginDetected ? null : '安装并登录 WorkBuddy 桌面端；或改用上面的「插件登录」，不需要桌面端');
 } else {
-  const infos = readdirSync(authDir).filter((f) => f.endsWith('.info'));
-  record(infos.length || pluginLoginDetected ? 'ok' : 'bad', 'WorkBuddy 登录文件',
-    `${authDir}（${infos.length} 个：${infos.join('、') || '空'}）${pluginLoginDetected ? ' · 检测到插件登录凭据（是否生效看端口检查）' : ''}`,
-    infos.length || pluginLoginDetected ? null : '在 WorkBuddy 桌面端登录一次账号；或改用「插件登录」');
-  const active = process.env.WORKBUDDY_AUTH_FILE || (existsSync(join(authDir, 'workbuddy-desktop.info')) ? join(authDir, 'workbuddy-desktop.info') : '');
+  /* 新版共享目录 + 旧版目录里所有 .info 都列出来，并注明来源目录。 */
+  const allInfos = [];
+  for (const d of existingAuthDirs) {
+    let names = [];
+    try { names = readdirSync(d).filter((f) => f.endsWith('.info')); } catch { /* 忽略 */ }
+    for (const name of names) allInfos.push({ dir: d, name });
+  }
+  const summary = existingAuthDirs
+    .map((d) => `${d}（${allInfos.filter((x) => x.dir === d).length} 个：${allInfos.filter((x) => x.dir === d).map((x) => x.name).join('、') || '空'}）`)
+    .join('；');
+  record(allInfos.length || pluginLoginDetected ? 'ok' : 'bad', 'WorkBuddy 登录文件',
+    `${summary}${pluginLoginDetected ? ' · 检测到插件登录凭据（是否生效看端口检查）' : ''}`,
+    allInfos.length || pluginLoginDetected ? null : '在 WorkBuddy 桌面端登录一次账号；或改用「插件登录」');
+  /*
+   * 当前生效的登录文件：与 config.mjs 的 resolveAuthFile 同口径 ——
+   * 共享目录里有活动文件就优先它（同一目录内取最近写入的），否则旧目录。
+   */
+  const pickActive = (d) => {
+    let best = '';
+    let bestAt = -1;
+    for (const name of ['workbuddy-desktop.info', 'workbuddy-desktop-ai.info']) {
+      try {
+        const st = statSync(join(d, name));
+        if (st.mtimeMs > bestAt) { best = join(d, name); bestAt = st.mtimeMs; }
+      } catch { /* 没有 */ }
+    }
+    return best;
+  };
+  let active = process.env.WORKBUDDY_AUTH_FILE || '';
+  if (!active) {
+    for (const d of existingAuthDirs) {
+      const hit = pickActive(d);
+      if (hit) { active = hit; break; }
+    }
+  }
   if (!active) {
     record(pluginLoginDetected ? 'ok' : 'warn', '当前使用的登录文件',
       pluginLoginDetected ? '使用插件登录，不需要桌面端登录文件' : '没找到默认的 workbuddy-desktop.info',

@@ -138,8 +138,8 @@ export function dshDesktopVersion(runtime = resolveDshRuntime()) {
   return '';
 }
 
-/** 桌面登录文件所在目录。 */
-export function authDir() {
+/** 旧版客户端的登录目录（%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth 等）。 */
+export function legacyAuthDir() {
   if (env.WORKBUDDY_AUTH_DIR) return env.WORKBUDDY_AUTH_DIR;
   const home = homedir();
   return process.platform === 'win32'
@@ -147,6 +147,45 @@ export function authDir() {
     : process.platform === 'darwin'
       ? join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
       : join(home, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+}
+
+/**
+ * 新版客户端（WorkBuddy 5.13+）的登录目录。
+ *
+ * 5.13 起客户端把登录文件从旧目录**迁移**到共享数据目录下的 `auth/`
+ * （`~/.workbuddy/auth/workbuddy-desktop.info`），旧位置只剩一份不再更新的
+ * 迁移前副本（旁边有 `.migrated` 标记）。只扫旧目录会把迁移后新登录的账号
+ * 整个漏掉 —— 面板 / 账号存档 / 积分都看不到它。
+ *
+ * 国际版的数据目录是 `~/.workbuddy-ai`，未来版本迁移后同样落在这里。
+ */
+export function sharedAuthDirs() {
+  /* 显式 WORKBUDDY_AUTH_DIR 是覆盖语义：只看那一个目录（测试/便携部署靠它隔离）。 */
+  if (env.WORKBUDDY_AUTH_DIR) return [];
+  const home = homedir();
+  return [
+    join(home, '.workbuddy', 'auth'),
+    join(home, '.workbuddy-ai', 'auth'),
+  ];
+}
+
+/**
+ * 所有可能放着登录文件的目录，**按优先级**：
+ *   1. `WORKBUDDY_AUTH_DIR` 显式指定时只看它（覆盖语义）；
+ *   2. 新版共享数据目录（存在活动登录文件时优先）；
+ *   3. 旧版平台目录（尚未升级的国际版仍写这里）。
+ */
+export function authDirs() {
+  if (env.WORKBUDDY_AUTH_DIR) return [env.WORKBUDDY_AUTH_DIR];
+  /* 显式指定了登录文件（测试 / 便携部署）→ 只认它所在的目录，不去碰真实用户目录。 */
+  if (env.WORKBUDDY_AUTH_FILE) return [dirname(env.WORKBUDDY_AUTH_FILE)];
+  return [...sharedAuthDirs(), legacyAuthDir()];
+}
+
+/** 桌面登录文件所在目录（兼容旧调用：返回优先级最高的存在目录）。 */
+export function authDir() {
+  const dirs = authDirs();
+  return dirs.find((d) => existsSync(d)) || dirs[0];
 }
 
 /**
@@ -183,10 +222,23 @@ function pickActiveAuthFile(dir) {
  * 该目录下可能同时存在多个账号快照（例如国际版的 `workbuddy-desktop-ai.info`），
  * 按目录顺序取第一个会选错账号，所以必须显式指定。活动文件优先；都读不到时
  * 才退回排序后的第一个 `.info`（与桥的 resolveAuthPath() 同一判据）。
+ *
+ * 多目录优先级（见 {@link authDirs}）：
+ *   1. `WORKBUDDY_AUTH_FILE` 显式指定 → 直接用；
+ *   2. **新版共享目录**（WorkBuddy 5.13+ 的 `~/.workbuddy/auth`，以及国际版迁移后的
+ *      `~/.workbuddy-ai/auth`）：只要有活动登录文件就用它。新一代客户端登录态
+ *      写在这里，而旧版客户端（如国际版 5.9）只会在旧目录里**刷新令牌**、
+ *      把 mtime 刷得更新 —— 单看 mtime 会让「刚在新版客户端里登录的账号」
+ *      永远被后台刷新令牌的旧客户端压住；
+ *   3. 旧版平台目录（`%LOCALAPPDATA%\CodeBuddyExtension\...\auth` 等）。
  */
 export function resolveAuthFile() {
   if (env.WORKBUDDY_AUTH_FILE) return env.WORKBUDDY_AUTH_FILE;
-  const dir = authDir();
+  for (const dir of sharedAuthDirs()) {
+    const active = pickActiveAuthFile(dir);
+    if (active) return active;
+  }
+  const dir = legacyAuthDir();
   const active = pickActiveAuthFile(dir);
   if (active) return active;
   const preferred = join(dir, 'workbuddy-desktop.info');
@@ -569,6 +621,8 @@ export const config = {
      */
     get exe() { return resolveWorkBuddyExe(); },
     get authFile() { return resolveAuthFile(); },
+    /** 所有可能放着登录文件的目录（新版共享目录优先，旧版平台目录兜底）。 */
+    get authDirs() { return authDirs(); },
     /*
      * 第二条凭据来源（插件登录）。凭据由桥自己保管：
      *   - source：auto（桌面端优先，本地不可用时回退插件）/ desktop / plugin / api-key
