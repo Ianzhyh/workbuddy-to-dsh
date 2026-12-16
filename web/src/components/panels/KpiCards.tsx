@@ -118,13 +118,14 @@ export const KpiCards: React.FC = () => {
       ? `${mList.slice(0, 2).map((m) => m.id).join(' · ')}${mList.length > 2 ? ` +${mList.length - 2}` : ''}`
       : t('目录为空', 'Catalog empty');
 
-  // 5. Account
+  // 5. Account（显示名：自定义别名 > 官方昵称；都没有才退回编号/uid，不再只显示一串数字）
   const bridgeUid = b?.auth?.userId || '';
+  const acctName = a?.alias || a?.nickname || a?.account || (bridgeUid ? `uid ${bridgeUid.slice(0, 8)}…` : '—');
   const acctVal = bridgeUid
     ? bridgeUid === a?.userId
-      ? a?.alias || a?.account || `uid ${bridgeUid.slice(0, 8)}…`
+      ? acctName
       : `uid ${bridgeUid.slice(0, 8)}…`
-    : a?.alias || a?.account || '—';
+    : acctName;
   const mismatch = Boolean(bridgeUid && a?.userId && bridgeUid !== a.userId);
   const acctNote = mismatch
     ? t(`桌面文件 ${a?.userId?.slice(0, 8)}… 未生效`, `Desktop ${a?.userId?.slice(0, 8)}… inactive`)

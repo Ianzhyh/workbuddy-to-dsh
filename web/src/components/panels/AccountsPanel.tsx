@@ -113,6 +113,12 @@ export const AccountsPanel: React.FC = () => {
   const visibleDesktop = showHidden ? desktopRows : desktopRows.filter((a) => !a.hidden);
   const archivedRows = accounts?.archivedAccounts || [];
   const activeSource = pluginLogin?.effective?.source || overview?.bridge?.auth?.source || 'desktop';
+  /*
+   * 账号列表中「人看的名字」：自定义别名 > 官方昵称（服务端已从登录文件的
+   * `account.nickname` 解开 AtRest 信封）> 仍没有才退回文件显示名。
+   * 登录编号（uin）/ 文件名 / 域名字段是元信息，不拿来当标题。
+   */
+  const titleOf = (a: AccountEntry) => a.alias || a.nickname || a.displayName || a.fileName || a.name;
 
   // Auto-switch handler (fixes legacy missing handler & missing panel header!)
   const handleAutoSwitch = async (after: number) => {
@@ -207,7 +213,7 @@ export const AccountsPanel: React.FC = () => {
       t('切换会自动重启桥，并清空上一个账号的体检结论（结论只对被测时的账号成立）。', 'Switching restarts the bridge and clears previous probe results.'),
       ...(probeRunning ? [t('体检进行中，停止桥会中断本轮体检。', 'A model probe is running and will be interrupted.')] : []),
     ];
-    const ok = await confirmDangerous(t(`确定切换到账号 ${a.alias || a.account || a.name}？`, `Switch bridge to account ${a.alias || a.account || a.name}?`), extra);
+    const ok = await confirmDangerous(t(`确定切换到账号 ${titleOf(a)}？`, `Switch bridge to account ${titleOf(a)}?`), extra);
     if (!ok) return;
     setAcctBusy(true);
     setMsg(t('正在切换账号，桥会重启，请稍候…', 'Switching account — the bridge will restart, please wait…'));
@@ -220,7 +226,7 @@ export const AccountsPanel: React.FC = () => {
       });
       if (r.switched) {
         resetProbeState();
-        setMsg(t(`已切换到 ${a.alias || a.account || a.name}`, `Switched to ${a.alias || a.account || a.name}`), 'good');
+        setMsg(t(`已切换到 ${titleOf(a)}`, `Switched to ${titleOf(a)}`), 'good');
       } else {
         setMsg(t('切换失败：', 'Switch failed: ') + (r.error || t('未知错误', 'unknown error')), 'err');
       }
@@ -547,7 +553,7 @@ export const AccountsPanel: React.FC = () => {
               {visibleDesktop.map((a, idx) => {
                 const pluginFor = a.userId ? pluginByUid.get(String(a.userId)) : undefined;
                 const isEffective = (pluginFor?.active && activeSource === 'plugin') || (a.active && activeSource !== 'plugin');
-                const title = a.alias || a.account || a.name;
+                const title = titleOf(a);
                 return (
                   <div
                     key={a.name}
@@ -619,8 +625,11 @@ export const AccountsPanel: React.FC = () => {
                           </div>
                           <div className="mt-1 text-[11.5px] mono truncate" style={{ color: 'var(--muted)' }}>
                             {[
-                              a.alias && a.account ? a.account : '',
-                              a.name,
+                              /*
+                               * 标题已用昵称/别名时，这里第二行才放身份编号（uin）与文件名，
+                               * 方便对照；没有昵称时标题退回文件显示名，不再重复整条路径。
+                               */
+                              (a.alias || a.nickname) && (a.account || a.name) ? (a.account || a.name) : '',
                               a.domain || '',
                               a.remainingMs != null ? `${t('剩余', 'TTL')} ${fmtDuration(a.remainingMs, en)}` : '',
                             ]

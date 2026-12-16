@@ -75,6 +75,23 @@
 
 ### Fixed
 
+- **账号列表显示官方昵称，不再拿登录编号 / 文件名 / 长路径当标题。**
+  现场：账号页无别名的行显示「330101979236」「330151702645」这类看不懂的编号；
+  上一项修复多目录重名后，`name` 是完整路径，标题又变成了 `C:\Users\...`。
+  - `lib/diagnostics.mjs` 新增 `readOfficialNickname()`：从登录文件
+    `account.nickname` 取官方昵称（5.6+ 是 `{$wbEncrypted}` AtRest 信封，用已取到的
+    字段密钥解开；明文直接用），`listAccountFiles()` / `listAccounts()` /
+    `credentialStatus()` 都带出 `nickname`；代表行没昵称时取同账号其它快照的；
+    解不开/密钥不对只留空，不影响账号可用性。
+  - 标题优先级统一为 **自定义别名 > 官方昵称 > 文件显示名**（重名文件的
+    `displayName` 是「文件名（目录）」，不再是整条路径）：控制台账号页（含切换确认/提示）、
+    概览「当前账号」卡片、插件账号页与右栏账号列表同步；身份编号 / 域名 / 文件名
+    退到副行作对照，不再当标题。官方名如 `135****1275`、`参樟`、`ianzhyh`、邮箱。
+  - 回归：`lib/diagnostics.fold.test.mjs`（+2：昵称随合并结果传递 / AtRest 与明文昵称解密、
+    错密钥与缺失只留空）；`dsh-plugin/tests/i18n-data.test.mjs` 同步数据展示正则。
+  - 实测控制台 `/api/accounts` 与 `/api/overview` 已返回官方昵称；`web/` 重新构建进
+    `dashboard/public/index.html` 并同步 `vendor/`。
+
 - **`/v1/quota` 把资源点（point）当积分（credits）累加，余额虚高（issue #37）。**
   现场：`get-user-resource` 返回「Buddy AI 体验版资源点包」15000 **point** + 积分包
   477.71 + 1500，旧代码无条件全部求和显示 16977；而客户端实际口径是积分摘要

@@ -79,6 +79,8 @@ export interface CredentialActive {
   account?: string;
   userId?: string;
   alias?: string;
+  /** 官方昵称（登录文件 account.nickname 解出的明文，如 `135****1275`）。 */
+  nickname?: string;
   domain?: string;
   tokenLen?: number;
   expiresAt?: number;
@@ -223,6 +225,10 @@ export interface TpsResponse {
 
 export interface AccountEntry {
   name: string;
+  /** 展示用文件名（重名登录文件时带「（目录）」，不含整条路径）。 */
+  displayName?: string;
+  /** 登录文件的原始文件名（不含目录）。 */
+  fileName?: string;
   path?: string;
   active?: boolean;
   usable?: boolean;
@@ -233,6 +239,8 @@ export interface AccountEntry {
   remainingMs?: number;
   modifiedAt?: number;
   userId?: string;
+  /** 官方昵称（登录文件 account.nickname 解出的明文，如 `135****1275`）。 */
+  nickname?: string;
   aliasKey?: string;
   alias?: string;
   hidden?: boolean;

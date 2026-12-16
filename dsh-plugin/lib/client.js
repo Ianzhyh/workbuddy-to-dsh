@@ -7250,7 +7250,7 @@ body.dark .wb-root,
                   'aria-label': '拖动排序',
                 }, '⋮⋮'),
                 h('div', { className: 'wb-account-title' },
-                  h('b', { title: a.path || a.name, 'data-wb-raw': '' }, h(Raw, { text: a.alias || a.displayName || a.name })),
+                  h('b', { title: a.path || a.name, 'data-wb-raw': '' }, h(Raw, { text: a.alias || a.nickname || a.displayName || a.name })),
                   (pluginEffective || desktopEffective)
                     ? h(Pill, { tone: 'ok', text: '使用中' })
                     : a.active
@@ -7295,7 +7295,8 @@ body.dark .wb-root,
                     : null)),
               // ── sub：身份 + 凭据 ──
               h('div', { className: 'wb-account-sub' },
-                (a.alias && a.account ? a.account : (a.account || a.userId || '(未识别账号)'))
+                /* 标题已是昵称/别名；这一行只作元信息：账号编号（uin）与域名，方便核对，不作标题。 */
+                (a.account || a.userId || '(未识别账号)')
                   + (a.domain ? ' · ' + a.domain : '')),
               h('div', { className: 'wb-account-sub' },
                 '剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
@@ -12361,7 +12362,12 @@ const probeOne = async (id) => {
         }
         return [...byKey.values()];
       })();
-      const desktopLabel = (a) => String(a.alias || a.account || a.name || '');
+      /*
+       * 账号「人看的名字」：自定义别名 > 官方昵称 > 文件显示名。
+       * 登录编号（uin）只作兜底/元信息，不再拿来当标题 —— 之前这里显示成
+       * 一串账号编号，用户根本不认识是哪个号。
+       */
+      const desktopLabel = (a) => String(a.alias || a.nickname || a.displayName || a.name || '');
       const routingName = (id) => {
         const found = models.find((m) => m.id === id);
         return found ? (found.name || found.id) : id;
