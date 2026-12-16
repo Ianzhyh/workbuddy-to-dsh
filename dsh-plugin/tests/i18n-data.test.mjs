@@ -43,7 +43,8 @@ test('插件：数据展示位必须绕过 h() 的自动翻译', () => {
   assert.match(CLIENT, /h\(Raw, \{ text: t\('思考：'\) \+ m\.reasoning \}\)/);
   // 模型名 / 账号名
   assert.match(CLIENT, /h\('td', null, m\.name \? h\(Raw, \{ text: String\(m\.name\) \}\) : ''/);
-  assert.match(CLIENT, /h\('b', \{ title: a\.path \|\| a\.name, 'data-wb-raw': '' \}, h\(Raw, \{ text: a\.alias \|\| a\.name \}\)\)/);
+  // 标题优先用 displayName（重名登录文件时是「文件名（目录）」而不是整条路径），仍未翻译
+  assert.match(CLIENT, /h\('b', \{ title: a\.path \|\| a\.name, 'data-wb-raw': '' \}, h\(Raw, \{ text: a\.alias \|\| a\.displayName \|\| a\.name \}\)\)/);
   // 模型筛选下拉：选项文本也必须原样渲染（含隐藏 select 的 option）
   assert.match(CLIENT, /\.\.\.models\.map\(\(m\) => \(\{ value: m, label: m, raw: true \}\)\)/);
   assert.match(CLIENT, /opt\.raw[\s\S]{0,200}\? h0\('option', \{ key: String\(opt\.value\), value: String\(opt\.value\), 'data-wb-raw': '' \}, label\)/);

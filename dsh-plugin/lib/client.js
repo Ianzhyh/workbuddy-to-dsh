@@ -7250,7 +7250,7 @@ body.dark .wb-root,
                   'aria-label': '拖动排序',
                 }, '⋮⋮'),
                 h('div', { className: 'wb-account-title' },
-                  h('b', { title: a.path || a.name, 'data-wb-raw': '' }, h(Raw, { text: a.alias || a.name })),
+                  h('b', { title: a.path || a.name, 'data-wb-raw': '' }, h(Raw, { text: a.alias || a.displayName || a.name })),
                   (pluginEffective || desktopEffective)
                     ? h(Pill, { tone: 'ok', text: '使用中' })
                     : a.active
