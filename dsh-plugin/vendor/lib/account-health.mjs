@@ -40,7 +40,30 @@ export function normalizeHealthEntry(entry) {
     ...(entry.source ? { source: String(entry.source) } : {}),
     ...(entry.region ? { region: String(entry.region) } : {}),
     ...(entry.accountName ? { accountName: String(entry.accountName).slice(0, 80) } : {}),
+    // 做出这次结论时所用凭据的签发时刻（毫秒）。之后若读到**更晚签发**的凭据，
+    // 说明用户重新登录过 / 客户端续期过，旧的「登录已失效」结论必须作废。
+    ...(Number(entry.issuedAt) > 0 ? { issuedAt: Number(entry.issuedAt) } : {}),
   };
+}
+
+/**
+ * 凭据是否比做出结论时用的那份更新（更晚签发）。
+ * 只用于结论性 `credential-rejected`：重新登录/续期后的新令牌不该继续背着旧红标。
+ * 同一账号的多份旧快照签发时间都早于失败时刻 → 不会被误清。
+ */
+export function shouldClearHealthForNewCredential(entry, credIssuedAt) {
+  const e = normalizeHealthEntry(entry);
+  if (!e || e.outcome !== 'credential-rejected') return false;
+  const issued = Number(credIssuedAt) || 0;
+  if (!(issued > 0)) return false;
+  const baseline = Number(e.issuedAt) > 0 ? Number(e.issuedAt) : Number(e.atMs) || 0;
+  return issued > baseline;
+}
+
+/** 账号所属区域：按登录域名判定（与桥 regionOfDomain 同口径）。 */
+export function accountRegionOf(account) {
+  const d = String(account?.domain || '').toLowerCase();
+  return /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/.test(d) ? 'global' : 'cn';
 }
 
 export function normalizeHealthStore(raw) {
@@ -177,15 +200,21 @@ export function healthOutcomeLabel(outcome, en = false) {
  * @param {Record<string, any>} accountsHealth health store 的 accounts 字段
  * @param {number} now
  */
-export function annotateAccountsHealth(accounts, accountsHealth, now = Date.now()) {
+export function annotateAccountsHealth(accounts, accountsHealth, now = Date.now(), opts = {}) {
   if (!Array.isArray(accounts)) return accounts;
   const store = accountsHealth && typeof accountsHealth === 'object' ? accountsHealth : {};
+  /** 本轮上游实测**成功读到余额**的 uid：这是「这份凭据上游还认」的直接证据，旧的吊销结论立即作废。 */
+  const authed = opts && opts.authedUids instanceof Set ? opts.authedUids : null;
+  /** 本轮上游实测读到**正余额**的 uid：旧的「积分耗尽」结论作废。 */
+  const positive = opts && opts.positiveUids instanceof Set ? opts.positiveUids : null;
   for (const a of accounts) {
     if (!a || typeof a !== 'object') continue;
     const region = /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(a.domain || '')) ? 'global' : 'cn';
     const uid = String(a.userId || '').trim();
     const entry = uid ? normalizeHealthEntry(store[accountHealthKey(region, uid)]) : null;
     if (!entry) continue;
+    if (entry.outcome === 'credential-rejected' && authed && authed.has(uid)) continue;
+    if (entry.outcome === 'out-of-credit' && positive && positive.has(uid)) continue;
     const excludedBy = exclusionOf(entry, now);
     a.health = { ...entry, excludedBy: excludedBy || null, label: healthOutcomeLabel(entry.outcome, false) };
     if (excludedBy) {

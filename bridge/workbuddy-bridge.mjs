@@ -50,7 +50,7 @@ import { submitVideo, queryVideo, MioraVideoError, MAX_VIDEO_WAIT_MS } from './m
 import { submitImage, queryImage } from './miora-image.mjs';
 import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
 import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
-import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf } from '../lib/account-health.mjs';
+import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf, shouldClearHealthForNewCredential } from '../lib/account-health.mjs';
 
 /**
  * 本桥源码的构建指纹。
@@ -2663,6 +2663,8 @@ async function readStoredAuth() {
     tenantId: claims.tenant_id || claims.tenant || '',
     endpoint,
     domain,
+    // 凭据签发时刻：重新登录/续期后 issuedAt 变新，用来作废旧的「登录已失效」结论。
+    issuedAt: Number(auth.lastRefreshTime || 0) || Number(claims.iat || 0) * 1000 || 0,
   };
   /*
    * 读到即存：这份文件刚被读出来（说明此刻还在盘上），立刻把原始字节归档。
@@ -2699,7 +2701,52 @@ async function readStoredAuth() {
       `${previousAuth.userId || '?'} -> ${result.userId || '?'}`);
     scheduleLoginArchiveSweep('identity-change');
   }
-  authFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, auth: result };
+  /*
+   * 保险箱优先：同一 uid 的保险箱副本若是**更晚签发**（后台续期成功写入），或桌面文件
+   * 里的 access 已过期而保险箱副本仍有效，就用保险箱的令牌顶上。桌面文件只读不改；
+   * 这样「桌面端很久没开、令牌过期但保险箱有新的」不会把可用账号判死。
+   */
+  let effective = result;
+  try {
+    const vRegion = upstreamRegion(result) === 'intl' ? 'global' : 'cn';
+    const vFile = vaultCredentialFile(vRegion, result.userId || '');
+    if (result.userId && existsSync(vFile)) {
+      const rec = await openCredential(readFileSync(vFile, 'utf8'));
+      if (rec && String(rec.uid) === String(result.userId) && rec.access) {
+        const vIssued = Number(rec.issuedAt) || 0;
+        const fExp = Number(result.expiresAt) || 0;
+        const vExp = Number(rec.expiresAt) || 0;
+        const fileExpired = fExp > 0 && fExp <= Date.now();
+        const vaultValid = !(vExp > 0 && vExp <= Date.now());
+        if (vIssued > (Number(result.issuedAt) || 0) || (fileExpired && vaultValid)) {
+          effective = {
+            ...result,
+            access: rec.access,
+            refresh: rec.refresh || result.refresh,
+            expiresAt: vExp || fExp,
+            refreshExpiresAt: Number(rec.refreshExpiresAt) || Number(result.refreshExpiresAt) || 0,
+            issuedAt: vIssued || Number(result.issuedAt) || 0,
+            vaulted: true,
+          };
+        }
+      }
+    }
+  } catch { /* 保险箱读不到/损坏：沿用桌面文件 */ }
+  authFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, auth: effective };
+  /*
+   * 「重新登录后红标不消」修复：读到一份**比失败结论更新签发**的桌面凭据
+   * （用户重新登录 / 客户端续期），旧的 credential-rejected 结论立即作废。
+   * 只认更晚签发的凭据；同账号旧快照（签发时间早于失败时刻）不会误清新结论。
+   */
+  try {
+    const hRegion = upstreamRegion(result) === 'intl' ? 'global' : 'cn';
+    const hKey = accountHealthKey(hRegion, effective.userId || '');
+    if (shouldClearHealthForNewCredential(healthStore.accounts[hKey], effective.issuedAt)) {
+      delete healthStore.accounts[hKey];
+      saveAccountHealthSoon();
+      log('account health cleared: newer credential', hRegion, String(effective.userId || '').slice(0, 8), effective.vaulted ? 'vault' : 'desktop');
+    }
+  } catch { /* 健康清理失败不影响鉴权 */ }
   /*
    * 桌面文件里的令牌可能**已经过期**（桌面端几小时没开、没自己续期），
    * 而桥在某次续期时拿到过一份有效的新令牌 —— 只是它当初只留在内存里。
@@ -2707,7 +2754,7 @@ async function readStoredAuth() {
    *
    * 只在**文件里的确实过期**时才用缓存：桌面端自己续期过说明它才是权威。
    */
-  return preferFreshDesktopAuth(result);
+  return preferFreshDesktopAuth(effective);
 }
 
 function decodeJwt(token) {
@@ -5245,9 +5292,16 @@ async function doRefreshAuth(auth) {
         ? `${body.code ?? ''} ${body.msg || body.message || ''}`.trim()
         : '';
       log('refresh failed', res.status, shortError(reason || '(no protocol message)'));
+      // 旧令牌的失败不能记到新登录头上：刷新期间登录文件指纹已变（用户重登/客户端换号）时丢弃本次失败，不写健康结论。
+      {
+        let nowPrint = '';
+        try { const st = statSync(AUTH_PATH); nowPrint = `${st.mtimeMs}:${st.size}`; } catch { /* 文件不可读按未变 */ }
+        const changed = AUTH_PATH !== refreshAuthPath || (refreshFilePrint && nowPrint && refreshFilePrint !== nowPrint);
+        if (changed) { log('refresh failure ignored: login file changed during refresh'); return null; }
+      }
       // 结论性吊销：刷新跳 401/403，或业务 12153 / invalid_grant / session revoked / Offline user session。其它失败（超时/5xx/开关抖动）不判死。
       if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
-        recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', message: (reason || ('HTTP ' + res.status)).slice(0, 160) });
+        recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', message: (reason || ('HTTP ' + res.status)).slice(0, 160), issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0 });
         // 刷新跳已确认吊销：记入本次进程的吊销身份，随后网关 HTML 401 也按结论性 session_dead 处理（session_dead 分支写 credentialInvalid）。
         { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
 
@@ -5288,6 +5342,7 @@ async function doRefreshAuth(auth) {
       // 绑定当时登录文件的指纹：文件一换（换号/桌面端刷新）就丢弃内存令牌。
       authFileMtimeMs,
       authFileSize,
+      issuedAt: now,
     };
     // 放在赋值**之后**：它只是「我们没回写登录文件」的一条说明性日志。
     // 名字原先叫 persistRefreshed —— 承诺「持久化」，行为却是明确不持久化，
@@ -5309,6 +5364,8 @@ async function doRefreshAuth(auth) {
   } catch (e) {
     log('desktop refresh cache write failed', shortError(e?.message || e, 160));
   }
+    // 续期成功 = 拿到更新的凭据：清掉该账号旧的结论性健康标记。
+    try { clearAccountHealthOnNewCredential(upstreamRegion(memoryAuth) === 'intl' ? 'global' : 'cn', memoryAuth.userId); } catch { /* ignore */ }
     log('refreshed access token (in memory; file untouched)');
     return memoryAuth;
   } catch (e) {
@@ -5370,6 +5427,7 @@ async function doRefreshPluginAuth(auth) {
       endpoint: auth.endpoint,
     });
     log('refreshed plugin credential (persisted)');
+    try { clearAccountHealthOnNewCredential(region, auth.uid); } catch { /* ignore */ }
   } catch (e) {
     // 持久化失败不影响本次调用（内存里已有新令牌）；下次重启会退回旧令牌并再试刷新。
     log('plugin credential persist failed', shortError(e?.message || e, 200));
@@ -5399,6 +5457,7 @@ async function persistDesktopRefresh(auth) {
     domain: String(auth.domain || ""),
     endpoint: String(auth.endpoint || ""),
     enterpriseId: String(auth.enterpriseId || ""),
+    issuedAt: Number(auth.issuedAt) || Date.now(),
     savedAt: Date.now(),
   };
   if (!record.uid) return;
@@ -5431,7 +5490,7 @@ async function readDesktopRefreshCache() {
  * @param {{
  *   source?: string, userId?: string, uid?: string,
  *   access?: string, refresh?: string, expiresAt?: number,
- *   domain?: string, endpoint?: string, enterpriseId?: string,
+ *   domain?: string, endpoint?: string, enterpriseId?: string, issuedAt?: number,
  * }} fileAuth 从桌面登录文件读到的凭据
  * @returns {Promise<object>} 仍然优先返回 fileAuth，只在它已过期而缓存有效时改用缓存
  */
@@ -5450,6 +5509,7 @@ async function preferFreshDesktopAuth(fileAuth) {
     access: cached.access,
     refresh: cached.refresh || fileAuth.refresh,
     expiresAt: cached.expiresAt,
+    issuedAt: Number(cached.savedAt) || Number(fileAuth.issuedAt) || 0,
   };
 }
 // ── Upstream payload normalization ───────────────────────────────────────
@@ -7544,9 +7604,21 @@ function recordAccountHealth(region, uid, update, authOrOpts = {}) {
   const opts = /** @type {any} */ (authOrOpts && typeof authOrOpts === 'object' ? authOrOpts : {});
   // 结论性失败才长期出池；普通成功的 live 请求不能清除已结论性失败（需手动测试/凭据更换/正余额）。
   const updateEntry = { ...update, atMs: update.atMs || Date.now(), region: region === 'global' ? 'global' : 'cn' };
-  if (opts.successOnly === true || update.outcome === 'ok') {
-    const existing = healthStore.accounts[key];
+  const existing = healthStore.accounts[key];
+  if (update.outcome === 'credential-rejected' && !(Number(updateEntry.issuedAt) > 0)) {
+    // 记下「做出吊销结论时所用的那份凭据签发于何时」：之后读到更晚签发的新凭据（重新登录/续期）即作废旧结论。
+    const used = opts.auth || opts.usedAuth || null;
+    const issued = Number(used?.issuedAt) || 0;
+    if (issued > 0) updateEntry.issuedAt = issued;
+  }
+  // 手动测试（manual:true）成功可以清除任何旧结论；普通 live 成功 / successOnly 不能清除结论性失败（需手动测试/凭据更换/正余额）。
+  if (update.outcome === 'ok' && opts.manual !== true) {
     if (existing && ['credential-rejected', 'account-restricted', 'out-of-credit'].includes(existing.outcome)) return;
+  }
+  if (existing && update.outcome !== 'ok' && update.outcome !== 'credential-rejected'
+    && shouldClearHealthForNewCredential(existing, Number(opts.credentialIssuedAt) || 0)) {
+    // 调用方拿到了比失败结论更新的凭据（例如桌面登录文件重新签发）：旧结论作废，本次是新凭据下的真实测量。
+    delete healthStore.accounts[key];
   }
   const merged = mergeProbe(healthStore.accounts[key], updateEntry);
   if (!merged) return;
@@ -7563,10 +7635,15 @@ function clearAccountHealthOnNewCredential(region, uid) {
     delete healthStore.accounts[key];
     saveAccountHealthSoon();
   }
-  if (String(memoryAuth?.userId || '') === String(uid)) {
-    // 刷新成功/重新签发：旧的「登录失效」标记作废。
-    for (const key2 of [...credentialInvalidStats.keys()]) if (key2.startsWith(String(rateLimitKey(memoryAuth, '')).split('\0')[0])) credentialInvalidStats.delete(key2);
-    saveRateStateSoon();
+  // 刷新成功/重新签发：旧的「登录失效」标记作废。按账号身份清，不要求它此刻是 memoryAuth（换号后仍要清得到）。
+  const id = String(uid || '');
+  if (id) {
+    let changed = false;
+    for (const key2 of [...credentialInvalidStats.keys()]) {
+      if (String(key2).split('\0')[0].endsWith(':' + id)) { credentialInvalidStats.delete(key2); changed = true; }
+    }
+    if (changed) saveRateStateSoon();
+    for (const ident of [...credentialRevokedIdentities]) if (String(ident).endsWith(':' + id)) credentialRevokedIdentities.delete(ident);
   }
 }
 
@@ -7728,7 +7805,7 @@ async function refreshPoolCredential(cred, region) {
         // 结论性刷新失败（401/403 或 12153/invalid_grant/session revoked）→ 记凭据被拒。
         const msg = String(body?.msg || body?.message || '').slice(0, 160) + ' (HTTP ' + res.status + ')';
         if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg)) {
-          recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', message: msg, source: 'refresh' });
+          recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 });
           refreshFailedAt.set(key, Date.now());
         }
         return null;
@@ -7750,7 +7827,7 @@ async function refreshPoolCredential(cred, region) {
       } catch (e) { log('vault write failed', String(e?.message || e)); }
       // 当前主账号就是它时，同步内存，供后续请求继续使用新令牌。
       if (String(memoryAuth?.userId || '') === String(next.uid)) {
-        Object.assign(memoryAuth, { access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt });
+        Object.assign(memoryAuth, { access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt, issuedAt: next.issuedAt });
       }
       clearAccountHealthOnNewCredential(next.region, next.uid);
       return next;
@@ -7839,7 +7916,7 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
     if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
     else if (kind === 'auth') kind = 'gateway_auth';
     const mapped = outcomeFromKind(kind, { verdict, model: targetModel });
-    if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160) }, { manual: true });
+    if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160), issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { manual: true, auth: cred });
     return { ok: false, uid, region, modelId: targetModel, status, kind, outcome: mapped?.outcome || 'failed', message: redactSecrets(text).slice(0, 200), ms: Date.now() - started };
   } catch (e) {
     return { ok: false, uid, region, modelId: targetModel, error: 'probe-failed', message: String(e?.message || e).slice(0, 200), ms: Date.now() - started };
@@ -16534,6 +16611,18 @@ const QUOTA_ALL_TTL_MS = numEnv('WORKBUDDY_QUOTA_ALL_TTL_MS', 60_000, { min: 0 }
 if (url.pathname === '/v1/quota/all') {
   const wantRefresh = url.searchParams.get('refresh') === '1';
   if (!wantRefresh && quotaAllCache.at && Date.now() - quotaAllCache.at < QUOTA_ALL_TTL_MS) {
+    // 缓存命中：同样把「成功读到余额」当反证清旧结论（只清，不写新结论）。
+    try {
+      for (const row of (quotaAllCache.body?.accounts || [])) {
+        if (!row || row.error) continue;
+        const hk = accountHealthKey(row.region === 'global' ? 'global' : 'cn', row.uid);
+        const cur = healthStore.accounts[hk];
+        if (cur && (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0))) {
+          delete healthStore.accounts[hk];
+          saveAccountHealthSoon();
+        }
+      }
+    } catch { /* ignore */ }
     return json(res, 200, { ok: true, cached: true, ...quotaAllCache.body });
   }
   try {
@@ -16547,12 +16636,26 @@ if (url.pathname === '/v1/quota/all') {
           uid,
           nickname: account.nickname || '',
           source: account.source || '',
+          region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn',
           total: typeof quota.total === 'number' ? quota.total : null,
           packages: Array.isArray(quota.packages) ? quota.packages.length : 0,
         });
       } catch (e) {
         /* 单账号失败：只标它自己，不影响其它账号 */
-        rows.push({ uid, nickname: account.nickname || '', source: account.source || '', error: shortError(e?.message || e, 160) });
+        rows.push({ uid, nickname: account.nickname || '', source: account.source || '', region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn', error: shortError(e?.message || e, 160) });
+      }
+    }
+    // 正余额 / 成功读取余额 = 凭据仍被上游认可的反证：清掉旧的结论性标记（吊销/耗尽）。
+    for (const row of rows) {
+      if (!row || row.error) continue;
+      const r = String(row.region || '') === 'global' ? 'global' : 'cn';
+      const hk = accountHealthKey(r, row.uid);
+      const cur = healthStore.accounts[hk];
+      if (!cur) continue;
+      if (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0)) {
+        delete healthStore.accounts[hk];
+        saveAccountHealthSoon();
+        log('account health cleared: quota/all evidence', r, String(row.uid).slice(0, 8), 'was', cur.outcome);
       }
     }
     const body = { at: new Date().toISOString(), accounts: rows };
@@ -16574,6 +16677,20 @@ if (url.pathname === '/v1/quota') {
          */
         const auth = await resolveAuth();
         const quota = await fetchQuota(auth);
+        // 成功读到余额 = 凭据仍被上游认可：清掉旧的结论性标记（吊销；正余额另清耗尽）。
+        try {
+          const qRegion = upstreamRegion(auth) === 'intl' ? 'global' : 'cn';
+          const qUid = String(auth?.userId || auth?.uid || '');
+          const qKey = accountHealthKey(qRegion, qUid);
+          const qCur = healthStore.accounts[qKey];
+          if (qCur && qCur.outcome !== 'ok') {
+            const positive = typeof quota.total === 'number' && quota.total > 0;
+            if (qCur.outcome === 'credential-rejected' || (qCur.outcome === 'out-of-credit' && positive)) {
+              clearAccountHealthOnNewCredential(qRegion, qUid);
+              log('account health cleared: quota evidence', qRegion, qUid.slice(0, 8), 'was', qCur.outcome);
+            }
+          }
+        } catch { /* 清理失败不影响余额响应 */ }
         return json(res, 200, {
           ok: true,
           ...quota,
@@ -16725,6 +16842,22 @@ if (url.pathname === '/v1/quota') {
           }
           if (changed) { healthSaveTimer && clearTimeout(healthSaveTimer); healthSaveTimer = null; try { mkdirSync(RUNTIME_DATA_DIR, { recursive: true }); writeFileAtomic(healthStoreFile(), JSON.stringify({ v: 1, updatedAt: Date.now(), accounts: healthStore.accounts }), 0o600); } catch { /* ignore */ } }
           return json(res, 200, { ok: true, changed, accounts: healthStore.accounts });
+        }
+        if (action === 'verify') {
+          // 刷新探针：用该账号当前凭据打一次 refresh。有效 → 轮换并写入保险箱、清旧结论；
+          // 结论性拒绝（401/403/12153/invalid_grant）→ refreshPoolCredential 记 credential-rejected。不消耗积分。
+          const uid = String(body.uid || '');
+          const creds = await readPoolCredentials();
+          const cred = creds.get(uid);
+          if (!cred) return json(res, 404, { ok: false, error: 'unknown-account', uid });
+          const region = cred.region === 'global' ? 'global' : 'cn';
+          if (!cred.refresh) return json(res, 200, { ok: false, refreshed: false, uid, region, error: 'no-refresh-token', health: healthStore.accounts[accountHealthKey(region, uid)] || null });
+          const next = await refreshPoolCredential(cred, region);
+          const entry = healthStore.accounts[accountHealthKey(region, uid)] || null;
+          if (next) {
+            return json(res, 200, { ok: true, refreshed: true, uid, region, expiresAt: next.expiresAt ? new Date(next.expiresAt).toISOString() : '', issuedAt: next.issuedAt ? new Date(next.issuedAt).toISOString() : '', health: null });
+          }
+          return json(res, 200, { ok: false, refreshed: false, uid, region, health: entry ? { ...normalizeHealthEntry(entry), excludedBy: exclusionOf(entry, Date.now()) || null, label: healthOutcomeLabel(entry.outcome, false) } : null });
         }
         if (action === 'maintain') {
           await maintainPoolCredentialsOnce();

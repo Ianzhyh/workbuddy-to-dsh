@@ -43,8 +43,14 @@ async function freePort() {
 }
 
 /** 打桩上游：按 Authorization 里的 token 标识账号；account 行为由 handlers 映射决定。 */
-async function startUpstream(accountForToken, { refreshMode = 'revoked' } = {}) {
+async function startUpstream(accountForToken, { refreshMode = 'revoked', validRefreshTokens = new Set(), quotaByWho = null } = {}) {
   const chatSeen = [];
+  // refresh 成功时按「原 refreshToken 属于哪个 uid」发同 sub 新 access：r-<uid> / r2-<uid> 都归该 uid。
+  const jwtFor = (presented, iatSec) => {
+    const uid = String(presented || '').replace(/^r2?-/, '');
+    const b64 = (o) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url');
+    return `${b64({ alg: 'none' })}.${b64({ sub: uid, jti: randomUUIDshort(), iat: iatSec, exp: iatSec + 3600 })}`;
+  };
   const srv = createServer((req, res) => {
     const path = new URL(req.url, 'http://127.0.0.1').pathname;
     if (path === '/v2/chat/completions') {
@@ -68,8 +74,44 @@ async function startUpstream(accountForToken, { refreshMode = 'revoked' } = {}) 
       return;
     }
     if (path === '/v2/plugin/auth/token/refresh') {
-      if (refreshMode === 'error500') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"code":500,"msg":"temporary refresh outage"}'); }
-      res.writeHead(401, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 12153, msg: '12153: refresh token failed: session revoked' }));
+      // refreshMode: 'revoked'（默认，全部吊销）| 'error500' | 'valid'（只接受 validRefreshTokens 里列出的 refreshToken）| 'mixed'
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const presented = String(req.headers['x-refresh-token'] || '');
+        const okToken = refreshMode === 'valid' || (refreshMode === 'mixed' && validRefreshTokens.has(presented));
+        if (okToken) {
+          // 发一个全新的、更晚 iat 的 access token（同一 sub）；refreshToken 轮换为新值。
+          const who = String(req.headers['x-user-id'] || '').replace(/^uid-/, '');
+          const nowSec = Math.floor(Date.now() / 1000) + 2;
+          const access = jwtFor(presented, nowSec);
+          const rotated = 'r2-' + presented;
+          validRefreshTokens.add(rotated);
+          validRefreshTokens.delete(presented);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ code: 0, data: { accessToken: access, refreshToken: rotated, expiresIn: 3600, refreshExpiresIn: 86400 * 20 } }));
+        }
+        if (refreshMode === 'error500') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"code":500,"msg":"temporary refresh outage"}'); }
+        res.writeHead(401, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 12153, msg: '12153: refresh token failed: session revoked' }));
+      });
+      return;
+    }
+    if (path === '/billing/meter/get-user-resource-summary' || path === '/v2/billing/meter/get-user-resource' || path === '/v2/billing/meter/get-user-resource') {
+      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const info = accountForToken(token);
+      const q = info && quotaByWho ? quotaByWho[info.who] : null;
+      req.resume();
+      req.on('end', () => {
+        if (!q) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 0, data: { Response: { Data: { Accounts: [] } } } })); }
+        if (q === '401') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 12153, msg: '401 unauthorized' })); }
+        if (path.endsWith('get-user-resource-summary')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ code: 0, data: { TotalCredits: q.total, Packages: [{ PackageCode: 'pk', CapacityUnit: 'credits', CycleRemainCapacity: q.total, CycleTotalCapacity: 1000 }] } }));
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ code: 0, data: { Response: { Data: { Accounts: [{ PackageCode: 'pk', CapacityUnit: 'credits', CapacityRemain: q.total, CapacityTotal: 1000, CapacityType: 1, ExpiredTime: '2027-12-31 00:00:00', Status: 0 }] } } } }));
+      });
+      return;
     }
     res.writeHead(404, { 'content-type': 'application/json' }).end('{}');
   });
@@ -84,6 +126,7 @@ function isolatedEnv(home, upstreamBase, extra = {}) {
     'WORKBUDDY_CREDENTIAL_DIR', 'WORKBUDDY_CREDENTIAL_KEY', 'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_CREDENTIAL_SOURCE',
     'WORKBUDDY_RATE_LIMIT_WINDOW_MS', 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 'WORKBUDDY_AUTO_CHECKIN', 'WORKBUDDY_ACCOUNT_ARCHIVE',
     'WORKBUDDY_ACCOUNT_VAULT_REFRESH', 'WORKBUDDY_FAILOVER_GAP_MS', 'WORKBUDDY_SKIP_MODEL_PREFLIGHT', 'WORKBUDDY_FORCE_COLOR',
+    'WORKBUDDY_BILLING_BASE',
   ]) delete inherited[k];
   return {
     ...inherited,
@@ -219,6 +262,143 @@ test('业务 JSON 12153：记结论性 credential-rejected → 后续自动换�
     assert.equal(a1.excludedBy, 'credential-rejected');
     // 持久化文件存在
     assert.ok(existsSync(join(home, 'data', 'account-health.json')), 'account-health.json 应落盘');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+
+// ── 2026-12-17 17:00 事故回归：重新登录后旧红标不消 / 135 类「本地未过期但上游已吊销」的验证探针 ─────────────
+
+/** 重写 a1 的桌面文件（模拟用户重新登录：uid 不变、令牌新签发）。 */
+function reloginDesktop(file, uid, { iatSec = Math.floor(Date.now() / 1000) + 5, token } = {}) {
+  const now = Date.now();
+  const b64 = (o) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url');
+  const access = token || `${b64({ alg: 'none' })}.${b64({ sub: uid, jti: randomUUIDshort(), iat: iatSec, exp: iatSec + 30 * 86400 })}.sig`;
+  writeFileSync(file, JSON.stringify({ auth: { accessToken: access, refreshToken: 'r-relogin-' + uid, domain: 'www.workbuddy.cn', expiresAt: now + 30 * 86400_000, refreshExpiresAt: now + 40 * 86400_000, lastRefreshTime: now } }));
+  return access;
+}
+
+test('重新登录后旧红标作废：12153 记 credential-rejected → 更晚签发的新桌面文件 → 下一请求成功且健康记录清掉', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-relogin-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  // a1 的旧令牌：chat 返回业务 12153 → 记 credential-rejected（结论性）。a2 可用。
+  const behaviors = { a1: '401-json-12153', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    const r1 = await chat(bridge.baseUrl);
+    assert.equal(r1.status, 200, '首请求应换到 a2 成功');
+    await r1.text();
+    const key = accountHealthKey('cn', accounts.a1.uid);
+    let hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === key)?.outcome, 'credential-rejected', '旧令牌应记吊销');
+    // 用户重新登录：桌面文件重写为同一 uid 的新令牌（更晚 iat / lastRefreshTime）。新令牌 chat 正常。
+    const fresh = reloginDesktop(accounts.a1.file, accounts.a1.uid);
+    byToken.set(fresh, 'a1'); behaviors.a1 = 'ok';
+    // 主账号仍是 a1（WORKBUDDY_AUTH_FILE 指向它）。下一次读取应识别新凭据并清掉旧结论。
+    const r2 = await chat(bridge.baseUrl);
+    assert.equal(r2.status, 200, '新令牌应直接可用');
+    await r2.text();
+    hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === key), undefined, '重新登录后的新凭据必须清掉旧的 credential-rejected 红标');
+    // 健康文件落盘也应已清（防重启后红标复活）
+    const disk = JSON.parse(readFileSync(join(home, 'data', 'account-health.json'), 'utf8'));
+    assert.equal(disk.accounts?.[key], undefined, '磁盘健康存储应同步清除');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('旧快照不误清：同账号旧签发时间的快照重写文件，不会清掉新凭据下的吊销结论', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-oldsnap-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '401-json-12153', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    const r1 = await chat(bridge.baseUrl); await r1.text();
+    const key = accountHealthKey('cn', accounts.a1.uid);
+    let hs = await healthStoreOf(bridge.baseUrl);
+    const rec = hs.accounts.find((x) => x.key === key);
+    assert.equal(rec?.outcome, 'credential-rejected');
+    assert.ok(rec.issuedAt > 0, '吊销结论应记下所用凭据的签发时刻作为基线');
+    // 同账号旧快照（iat 更早）被写回：不能把它当成「重新登录」。
+    const oldIat = Math.floor((rec.issuedAt || Date.now()) / 1000) - 3600;
+    const oldTok = reloginDesktop(accounts.a1.file, accounts.a1.uid, { iatSec: oldIat });
+    byToken.set(oldTok, 'a1'); // 即便上游认这个旧快照，也不是新签发
+    await chat(bridge.baseUrl).then((r) => r.text());
+    hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === key)?.outcome, 'credential-rejected', '签发早于基线的旧快照不能清掉吊销结论');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('verify 探针：失效 refresh → 记 credential-rejected；有效 refresh → 轮换写保险箱并清旧结论；无此账号 404', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-verify-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const validRefreshTokens = new Set(['r-' + accounts.a2.uid]);
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: 'ok' } : null; }, { refreshMode: 'mixed', validRefreshTokens });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  const verify = (uid) => fetch(bridge.baseUrl + '/v1/accounts/health', { method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'verify', uid }), signal: AbortSignal.timeout(20_000) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  try {
+    // a1 的 refresh 已被上游吊销（12153）→ verify 记 credential-rejected，可据此判红
+    const v1 = await verify(accounts.a1.uid);
+    assert.equal(v1.status, 200);
+    assert.equal(v1.body.ok, false);
+    assert.equal(v1.body.refreshed, false);
+    assert.equal(v1.body.health?.outcome, 'credential-rejected');
+    const a1Key = accountHealthKey('cn', accounts.a1.uid);
+    let hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === a1Key)?.outcome, 'credential-rejected');
+    // 未知账号 → 404
+    const vx = await verify('uid-does-not-exist');
+    assert.equal(vx.status, 404);
+    // a2 的 refresh 有效 → 轮换成功、写保险箱、健康记录清空；新 access 被上游认可
+    // 先给 a2 造一个旧的吊销记录（模拟「先被误判红、实际 refresh 有效」）
+    const r = await chat(bridge.baseUrl); await r.text(); // 触发读凭据/健康存储
+    const v2 = await verify(accounts.a2.uid);
+    assert.equal(v2.status, 200, JSON.stringify(v2.body) + '\n' + bridge.out().slice(-900));
+    assert.equal(v2.body.ok, true, JSON.stringify(v2.body));
+    assert.equal(v2.body.refreshed, true);
+    assert.ok(v2.body.expiresAt, '应返回新到期时间');
+    const vaultFile = join(home, 'data', 'account-vault', 'cn', createHash('sha256').update(accounts.a2.uid).digest('hex').slice(0, 32) + '.cred');
+    assert.ok(existsSync(vaultFile), '续期结果应写入保险箱');
+    const vaultText = readFileSync(vaultFile, 'utf8');
+    for (const secret of [accounts.a2.token, 'r-' + accounts.a2.uid, 'r2-' + accounts.a2.uid]) assert.ok(!vaultText.includes(secret), '保险箱文件不得含明文令牌');
+    hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a2.uid)), undefined, '有效 refresh 成功后应清旧结论');
+    const vr = await fetch(bridge.baseUrl + '/v1/accounts/vault', { headers: authHdr, signal: AbortSignal.timeout(8000) }).then((x) => x.text());
+    for (const secret of [accounts.a2.token, 'r-' + accounts.a2.uid, 'r2-' + accounts.a2.uid]) assert.ok(!vr.includes(secret), 'vault 接口不得泄露令牌');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('/v1/quota/all：成功读到正余额 → 清掉旧的 out-of-credit / credential-rejected 结论；读余额 401 的账号不误清', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-quota-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  // a1 读到正余额；a2 余额端点 401（不证实吊销，不得据此清或判死）
+  const quotaByWho = { a1: { total: 43.12 }, a2: '401', gl: { total: 0 } };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: 'ok' } : null; }, { quotaByWho });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0', WORKBUDDY_BILLING_BASE: upstream.base });
+  // 预置旧结论：a1 挂着 out-of-credit（旧）与 a2 挂着 credential-rejected
+  const dataDir = join(home, 'data'); mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'account-health.json'), JSON.stringify({ v: 1, updatedAt: Date.now() - 60_000, accounts: {
+    [accountHealthKey('cn', accounts.a1.uid)]: { outcome: 'out-of-credit', atMs: Date.now() - 60_000, region: 'cn', message: 'old quota wall' },
+    [accountHealthKey('cn', accounts.a2.uid)]: { outcome: 'credential-rejected', atMs: Date.now() - 60_000, region: 'cn', message: 'old revoked' },
+  } }));
+  const bridge = await startBridge(home, env);
+  try {
+    const qr = await fetch(bridge.baseUrl + '/v1/quota/all?refresh=1', { headers: authHdr, signal: AbortSignal.timeout(25_000) });
+    const qb = await qr.json();
+    assert.equal(qr.status, 200, JSON.stringify(qb).slice(0, 300) + '\n' + bridge.out().slice(-900));
+    assert.equal(qb.ok, true);
+    const row1 = qb.accounts.find((r) => r.uid === accounts.a1.uid);
+    assert.equal(row1?.total, 43.12, 'a1 应读到正余额：' + JSON.stringify(qb.accounts));
+    const hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a1.uid)), undefined, '正余额反证旧耗尽结论，应清除');
+    assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a2.uid))?.outcome, 'credential-rejected', '余额 401 无成功证据，不能清吊销结论');
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });
 

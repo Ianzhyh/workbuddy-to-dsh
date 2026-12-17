@@ -1164,6 +1164,25 @@ const ACCOUNT_FAILOVER_AFTER = config.dashboard.accountFailoverAfter;
 let accountFailoverBusy = false;
 let lastAccountFailoverAt = 0;
 
+/**
+ * 从 /v1/quota/all 的行里抽出两类「上游实测反证」：
+ *   authedUids  —— 没有报错且读到了数字余额（凭据仍被上游认可）
+ *   positiveUids —— 读到正余额（积分未耗尽）
+ * 只用于压过旧的结论性红标，不用于写新结论。
+ */
+function quotaEvidence(rows) {
+  const authedUids = new Set();
+  const positiveUids = new Set();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || r.error) continue;
+    const uid = String(r.uid || '').trim();
+    if (!uid || typeof r.total !== 'number' || !Number.isFinite(r.total)) continue;
+    authedUids.add(uid);
+    if (r.total > 0) positiveUids.add(uid);
+  }
+  return { authedUids, positiveUids };
+}
+
 async function maybeAutoSwitchAccount() {
   if (!(Number(config.dashboard.accountFailoverAfter) > 0) || accountFailoverBusy || Date.now() - lastAccountFailoverAt < 60_000) return;
   accountFailoverBusy = true;
@@ -1181,7 +1200,11 @@ async function maybeAutoSwitchAccount() {
         signal: AbortSignal.timeout(12000),
       }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       if (quotaAll && Array.isArray(quotaAll.accounts)) annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
-      if (health.body?.accountHealth) annotateAccountsHealth(listed.accounts, health.body.accountHealth);
+      if (health.body?.accountHealth) {
+        // 上游实测反证：成功读到余额 → 旧吊销结论作废；读到正余额 → 旧耗尽结论作废。看门狗不能拿过期红标乱切号。
+        const { authedUids, positiveUids } = quotaEvidence(quotaAll && quotaAll.accounts);
+        annotateAccountsHealth(listed.accounts, health.body.accountHealth, Date.now(), { authedUids, positiveUids });
+      }
     } catch { /* 读不到实测就沿用本地判定 */ }
     const target = pickFailoverTarget(listed.accounts, health.body?.auth?.userId || '');
     const why = signal.reason === 'quota'
@@ -2466,7 +2489,10 @@ const server = createServer(async (req, res) => {
        * 之前界面只看 usable，把被上游撤销会话的号显示成「可用 / 使用中」，误导了用户。
        */
       annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
-      if (alive?.body?.accountHealth) annotateAccountsHealth(listed.accounts, alive.body.accountHealth);
+      if (alive?.body?.accountHealth) {
+        const { authedUids, positiveUids } = quotaEvidence(quotaAll.accounts);
+        annotateAccountsHealth(listed.accounts, alive.body.accountHealth, Date.now(), { authedUids, positiveUids });
+      }
     }
     /*
      * 「账号有用了就不要隐藏」：拿到上游实测后对一次隐藏表。
@@ -2493,7 +2519,10 @@ const server = createServer(async (req, res) => {
             if (row.error) a.balanceError = String(row.error).slice(0, 160);
           }
           annotateAccountUpstreamHealth(listed.accounts, quotaAccounts);
-          if (alive?.body?.accountHealth) annotateAccountsHealth(listed.accounts, alive.body.accountHealth);
+          if (alive?.body?.accountHealth) {
+            const { authedUids, positiveUids } = quotaEvidence(quotaAccounts);
+            annotateAccountsHealth(listed.accounts, alive.body.accountHealth, Date.now(), { authedUids, positiveUids });
+          }
         }
       }
     } catch (error) {

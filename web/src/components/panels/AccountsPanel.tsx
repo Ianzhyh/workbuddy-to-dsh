@@ -624,7 +624,7 @@ export const AccountsPanel: React.FC = () => {
                                 className="wb-tag wb-tag-fail"
                                 title={a.error || ''}
                               >
-                                {t('登录已失效（上游 401）', 'Session rejected upstream (401)')}
+                                {t('登录已失效（需重新登录）', 'Session rejected — sign in again')}
                               </span>
                             )}
                             {pluginFor && <span className="wb-tag wb-tag-info">{t('双凭据', 'Dual credentials')}</span>}
@@ -649,7 +649,7 @@ export const AccountsPanel: React.FC = () => {
                               a.domain || '',
                               a.remainingMs != null
                                 ? (a.authInvalid
-                                  ? `${t('本地凭据剩余', 'Local TTL')} ${fmtDuration(a.remainingMs, en)} · ${t('上游已拒绝登录，需重新登录该账号', 'Upstream rejected this login — sign in again for this account')}`
+                                  ? `${t('本地凭据剩余', 'Local TTL')} ${fmtDuration(a.remainingMs, en)} · ${a.error || t('上游已拒绝登录，需重新登录该账号', 'Upstream rejected this login — sign in again for this account')}`
                                   : `${t('剩余', 'TTL')} ${fmtDuration(a.remainingMs, en)}`)
                                 : '',
                             ]

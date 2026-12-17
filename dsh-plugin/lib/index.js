@@ -38,6 +38,7 @@ import { BridgeClient, BridgeSupervisor, BRIDGE_SCRIPT_REL } from './bridge.mjs'
 import { ConsoleSupervisor } from './console.mjs';
 import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
+import { annotateAccountsHealth } from '../vendor/lib/account-health.mjs';
 import { updateProjectEnv } from '../vendor/lib/env-file.mjs';
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
@@ -3018,7 +3019,22 @@ async function maybeAutoSwitchAccount() {
      * 上游实测为 401 的账号不是可用候选：控制台的 /api/accounts 已按实测把
      * usable 标为 false；这里再按同一份 quota-all 复核一遍（防止拿旧缓存列表乱选）。
      */
-    try { annotateAccountUpstreamHealth(withQuota, (await client.quotaAll({ signal: AbortSignal.timeout(15_000) }))?.accounts); } catch { /* 读不到就沿用列表判定 */ }
+    try {
+      const qRows = (await client.quotaAll({ signal: AbortSignal.timeout(15_000) }))?.accounts;
+      annotateAccountUpstreamHealth(withQuota, qRows);
+      // 与控制台同一套证据：成功读到余额 → 旧吊销红标作废；正余额 → 旧耗尽结论作废。插件看门狗不能拿过期红标乱切号。
+      if (health?.accountHealth) {
+        const authedUids = new Set(); const positiveUids = new Set();
+        for (const r of Array.isArray(qRows) ? qRows : []) {
+          if (!r || r.error) continue;
+          const uid = String(r.uid || '').trim();
+          if (!uid || typeof r.total !== 'number' || !Number.isFinite(r.total)) continue;
+          authedUids.add(uid);
+          if (r.total > 0) positiveUids.add(uid);
+        }
+        annotateAccountsHealth(withQuota, health.accountHealth, Date.now(), { authedUids, positiveUids });
+      }
+    } catch { /* 读不到就沿用列表判定 */ }
     const target = pickFailoverTarget(withQuota, health?.auth?.userId || '');
       const why = signal.reason === 'quota'
         ? `账号用量已达上限（${signal.model || '?'}${signal.resetAt ? `，上游提示 ${signal.resetAt} 重置` : ''}）`
