@@ -167,6 +167,9 @@ async function startBridge(env = {}, opts = {}) {
         // 而测试自己是"通过"的（最坏的一类污染：改的是用户数据、症状隔一轮才现形）。
         WORKBUDDY_MODELS_DEFAULT_FILE: join(dir, 'models-default.json'),
         WORKBUDDY_AUTO_CHECKIN: '0', // 别在测试里触发签到
+        // 账号健康存储必须隔离：否则健康写入会落到使用者真实的 ~/.workbuddy-bridge/account-health.json。
+        WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dir, 'account-health.json'),
+        WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0',
         WORKBUDDY_LOG: '0',
         ...env,
       },

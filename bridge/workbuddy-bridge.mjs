@@ -7521,7 +7521,7 @@ const credentialRevokedIdentities = new Set();
  * 出池与回池只按结论性证据；每个账号的续期凭据加密落盘（轮换后的 refreshToken 也保存），
  * 桌面登录文件仍只读不改，而「账号消失」由存档/保险箱双重兜底。
  */
-const healthStoreFile = () => join(RUNTIME_DATA_DIR, 'account-health.json');
+const healthStoreFile = () => process.env.WORKBUDDY_ACCOUNT_HEALTH_FILE || join(RUNTIME_DATA_DIR, 'account-health.json');
 let healthStore = { v: 1, accounts: {} };
 let healthSaveTimer = null;
 function loadAccountHealth() {

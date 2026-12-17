@@ -224,3 +224,55 @@ test('业务 JSON 12153：记结论性 credential-rejected → 后续自动换�
 
 // 文件级收尾：即使某个用例在 try 之前抛错，也不留下监听 socket / 子进程导致 node --test 挂住。
 test.after(async () => { await new Promise((r) => setTimeout(r, 50)); });
+
+test('逐账号探测：用账号自己的凭据、默认只选倍率明确为 0 的免费模型、指定收费需确认；不改当前账号', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-probe-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: 'ok', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    // 让桥先取一次目录（打桩上游返回 404 目录 → 走内置 FEATURED，deepseek-v4.1-flash 明确 0.11 收费；没有 0 元模型）
+    await fetch(bridge.baseUrl + '/v1/models?all=1', { headers: authHdr, signal: AbortSignal.timeout(8000) }).catch(() => null);
+    await sleep(150);
+    const before = await healthOf(bridge.baseUrl);
+    // a. 没有免费模型 → 拒绝回退收费（409 no-free-model），不消耗请求
+    const seenBefore = upstream.chatSeen.length;
+    const r1 = await fetch(bridge.baseUrl + '/v1/accounts/health', { method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'probe', uid: accounts.a2.uid }), signal: AbortSignal.timeout(20000) });
+    const b1 = await r1.json();
+    assert.equal(b1.ok, false);
+    assert.equal(b1.error, 'no-free-model', '没有倍率明确的免费模型时不得回退收费模型：' + JSON.stringify(b1));
+    assert.equal(upstream.chatSeen.length, seenBefore, '被拒绝的探测不发任何上游请求');
+    // b. 显式指定收费模型但未确认 → 拒绝
+    const r2 = await fetch(bridge.baseUrl + '/v1/accounts/health', { method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'probe', uid: accounts.a2.uid, model: 'deepseek-v4.1-flash' }), signal: AbortSignal.timeout(20000) });
+    const b2 = await r2.json();
+    assert.equal(b2.ok, false);
+    assert.equal(b2.error, 'charged-model-needs-confirm');
+    // c. 显式确认收费 → 用 a2 自己的凭据发一次（不是当前 a1），并写入 manual-test 健康记录
+    const r3 = await fetch(bridge.baseUrl + '/v1/accounts/health', { method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'probe', uid: accounts.a2.uid, model: 'deepseek-v4.1-flash', confirmCharged: true, inputTokens: 1000 }), signal: AbortSignal.timeout(60000) });
+    const b3 = await r3.json();
+    assert.equal(b3.ok, true, JSON.stringify(b3) + '\n' + bridge.out().slice(-800));
+    assert.equal(b3.uid, accounts.a2.uid);
+    assert.equal(upstream.chatSeen.at(-1).who, 'a2', '探测必须使用被探测账号自己的令牌');
+    const hs = await healthStoreOf(bridge.baseUrl);
+    const a2h = hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a2.uid));
+    assert.ok(a2h, '探测结果应写入健康存储');
+    assert.equal(a2h.outcome, 'ok');
+    assert.equal(a2h.source, 'manual-test');
+    // 当前账号没变
+    const after = await healthOf(bridge.baseUrl);
+    assert.equal(after.auth.userId, accounts.a1.uid, '逐账号探测不切换当前账号');
+    // d. vault 清单只列身份/元数据不含令牌
+    const vr = await fetch(bridge.baseUrl + '/v1/accounts/vault', { headers: authHdr, signal: AbortSignal.timeout(8000) });
+    const vt = await vr.text();
+    assert.ok(vt.includes(accounts.a2.uid), 'vault 应列出各账号');
+    for (const secret of [accounts.a1.token, accounts.a2.token, 'r-' + accounts.a1.uid, 'r-' + accounts.a2.uid]) assert.ok(!vt.includes(secret), 'vault 响应不得含令牌或 refreshToken');
+    // e. 重置健康记录
+    const rr = await fetch(bridge.baseUrl + '/v1/accounts/health', { method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'reset', uid: accounts.a2.uid }), signal: AbortSignal.timeout(8000) });
+    const rb = await rr.json();
+    assert.equal(rb.ok, true);
+    assert.equal(rb.changed, true);
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
