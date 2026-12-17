@@ -252,6 +252,10 @@ const child = spawn(process.execPath, [BRIDGE], {
     WORKBUDDY_CREDENTIAL_DIR: join(dir, 'credentials'),
     CODEBUDDY_ENDPOINT: `http://127.0.0.1:${UPSTREAM_PORT}`,
     WORKBUDDY_USAGE_FILE: usageFile,
+    // 运行时数据（account-health.json / rate-state.json / 账本…）必须进临时目录：
+    // 否则这个测试会把假 uid 的健康结论写进使用者真实的 ~/.workbuddy-bridge/account-health.json。
+    WORKBUDDY_DATA_DIR: join(dir, 'data'),
+    WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dir, 'data', 'account-health.json'),
     WORKBUDDY_AUTO_CHECKIN: '0',
     WORKBUDDY_LOG: '0',
     WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',

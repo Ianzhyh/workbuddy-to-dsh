@@ -187,8 +187,11 @@ export function rankAccounts(accounts, { now = Date.now(), excludeUid = '' } = {
     if (excludeUid && String(a.userId ?? a.account ?? '') === String(excludeUid)) return false;
     return true;
   });
-  if (excludeUid) {
-    const cur = (Array.isArray(accounts) ? accounts : []).find((a) => a && String(a.userId ?? a.account ?? '') === String(excludeUid));
+  {
+    // 同区约束：优先按 excludeUid 找当前号；没给时按 active 标记找。找不到（或未知区域）则不拦。
+    const all = Array.isArray(accounts) ? accounts : [];
+    const cur = (excludeUid ? all.find((a) => a && String(a.userId ?? a.account ?? '') === String(excludeUid)) : null)
+      || all.find((a) => a && a.active === true) || null;
     const curRegion = cur ? accountRegionOf(cur) : '';
     if (curRegion) list = list.filter((a) => { const r = accountRegionOf(a); return !r || r === curRegion; });
   }
@@ -261,9 +264,15 @@ export function pickFailoverTarget(accounts, currentUid = '', { now = Date.now()
    * 而绝大多数账号的积分都在 3 天窗口之外 —— 那样每条路径都会进排序分支，
    * 等于放弃了"和改动前逐字等价"这个保证。
    */
+  // 同区约束同样适用于「临期积分优先」分支：否则国际版一个临期包就会让 hasExpiring=true，
+  // 把国内当前号的切换引到国际版（2026-12-17 17:57 实际事故）。
+  const ref = (uid ? list.find((a) => a && String(a.userId ?? a.account ?? '') === uid) : null)
+    || list.find((a) => a && a.active === true) || null;
+  const curRegion = ref ? accountRegionOf(ref) : '';
   const hasExpiring = list.some((a) => {
     if (!a || a.usable !== true || a.available === false || a.authInvalid === true || a.health?.excludedBy || a.hidden === true) return false;
     if (isAccountExpired(a, now)) return false;
+    if (curRegion) { const r = accountRegionOf(a); if (r && r !== curRegion) return false; }
     if (!a.quota || !Array.isArray(a.quota.packages)) return false;
     return expiringCredits(a.quota.packages, now).expiring > 0;
   });

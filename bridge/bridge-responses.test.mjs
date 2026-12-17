@@ -390,6 +390,9 @@ const child = spawn(process.execPath, [BRIDGE], {
      * 58 条 `resolved-fast`、14 条 `stub-model`，占总量一半以上）。
      */
     WORKBUDDY_USAGE_FILE: join(dir, 'usage.jsonl'),
+    // 运行时数据（account-health.json / rate-state.json）必须进临时目录，不能落到使用者真实的 ~/.workbuddy-bridge。
+    WORKBUDDY_DATA_DIR: join(dir, 'data'),
+    WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dir, 'data', 'account-health.json'),
     /*
      * 日志**开着**：有一条用例要断言请求日志里的 `dropped=` 字段
      * （"被丢掉的工具必须可见"）。关掉的话那条用例没法验，
