@@ -4335,7 +4335,16 @@ let autoRestoreResult = { at: 0, restored: 0, skipped: 0, reason: '', items: [] 
 async function collectPresentLoginEntries() {
   const out = [];
   const seen = new Set();
-  for (const dir of loginScanDirs()) {
+  /*
+   * 判断「这个账号还在不在」要看**所有会被账号列表扫描的登录目录**（新旧两处：
+   * `~/.workbuddy/auth` 与旧版 `%LOCALAPPDATA%\...\auth`）—— 否则同一个号只在旧目录
+   * 有可用文件时会被误判为「消失」，每次启动都往新目录多复制一份同号快照（实测踩到：
+   * 旧目录里的 131****6730 被无谓地自动恢复了一份）。
+   * 测试 / 便携部署显式设置了 WORKBUDDY_AUTH_DIR 时仍只扫那一个隔离目录。
+   */
+  const explicitDir = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
+  const scanDirs = explicitDir && isAbsolute(explicitDir) ? loginScanDirs() : AUTH_DIRS;
+  for (const dir of scanDirs) {
     let names = [];
     try { names = readdirSync(dir).filter((n) => n.endsWith('.info')); } catch { continue; }
     for (const name of names) {

@@ -56,6 +56,10 @@
     - 边界：过期存档、降级存档（`verified:false`）、`WORKBUDDY_ACCOUNT_ARCHIVE_AUTO=0` /
       `ARCHIVE_DISABLED_REASON`（临时目录夹具）不自动恢复；恢复别的账号只让它重新出现在
       账号列表，不改变当前正在服务的钱包（`chooseAuthPathAfterAutoRestore`）。
+    - 「这个号还在不在」按**所有登录目录**判断（新版 `~/.workbuddy/auth` + 旧版平台目录）：
+      只在旧目录里活着的号不会被误判消失、更不会被每次启动复制一份到新目录（12:13 真机重启
+      实测踩到并回收了那份多余快照；显式 `WORKBUDDY_AUTH_DIR` 的隔离部署仍只扫那一个目录）。
+      回归：`bridge/account-auto-restore-crossdir.test.mjs`（假 HOME，真桥）。
     - `/v1/accounts/archive` GET/POST 增加 `restored` 与 `autoRestore{at,restored,skipped,reason,items}`；
       `listArchivedAccounts().latest` 只返回存档目录里真实存在的文件（meta.latest 过期时退回最新文件）。
   - 回归：`lib/account-visibility.test.mjs` 9 条纯函数用例；`bridge/account-auto-restore.test.mjs`
