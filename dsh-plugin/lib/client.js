@@ -7256,6 +7256,8 @@ body.dark .wb-root,
                     : a.active
                       ? h(Pill, { tone: '', text: '已选（未生效）' })
                       : (a.usable ? h(Pill, { tone: '', text: '可用' }) : h(Pill, { tone: 'bad', text: a.error ? '不可用' : '未验证' })),
+                  // 上游已拒绝这个登录（401）：即使本地文件看起来还没到期，也要明确标红，不能只显示「使用中 / 可用」。
+                  a.authInvalid ? h(Pill, { tone: 'bad', text: '登录已失效（上游 401）', title: a.error || '' }) : null,
                   (pluginEffective || desktopEffective)
                     ? (restricted
                       ? h(Pill, { tone: 'bad', text: en ? 'Account restricted' : '账号风控', title: en ? 'Re-login will not help; switch account.' : '重新登录无效，建议切换账号' })
@@ -7299,8 +7301,11 @@ body.dark .wb-root,
                 (a.account || a.userId || '(未识别账号)')
                   + (a.domain ? ' · ' + a.domain : '')),
               h('div', { className: 'wb-account-sub' },
-                '剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
-                  + ' · 凭据 ' + (a.encrypted ? 'AtRest 信封' : '明文')),
+                a.authInvalid
+                  ? '本地凭据剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
+                    + '，但上游已拒绝登录（' + (a.upstreamError || 'HTTP 401') + '）—— 需要重新登录该账号'
+                  : '剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
+                    + ' · 凭据 ' + (a.encrypted ? 'AtRest 信封' : '明文')),
               /*
                * 额度上限与恢复时间**写在这一行上**，不只在顶部横幅里。
                *
@@ -13477,7 +13482,9 @@ const probeOne = async (id) => {
                         narrow
                           ? null
                           : h('span', { className: 'wb-rail-item-sub' },
-                            (a.domain || '') + (a.expired ? ' · ' + t('已过期') : ''))),
+                            a.authInvalid
+                              ? (a.domain || '') + ' · ' + t('登录已失效（上游 401）')
+                              : (a.domain || '') + (a.expired ? ' · ' + t('已过期') : ''))),
                       h('span', { className: 'wb-rail-item-side' },
                         /*
                          * 余额胶囊：**始终渲染**，靠内容区分三态。

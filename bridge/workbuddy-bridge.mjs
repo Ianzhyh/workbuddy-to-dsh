@@ -5214,9 +5214,24 @@ async function doRefreshAuth(auth) {
     refreshFilePrint = `${st.mtimeMs}:${st.size}`;
   } catch { /* 文件读不到就不做指纹比对，交给下一次 readStoredAuth */ }
   try {
-    const res = await fetch(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
+    /*
+   * 桌面凭据续期走和插件不同的协议：上游刷新端点不读 Authorization 里的 refresh token
+   * （那样会回 10001:refreshToken is empty），而是读 `X-Refresh-Token` 头；
+   * 国内版还必须带 `X-Auth-Refresh-Source: workbuddy`（与国际版 plugin 区分）。
+   * 实测（2026-12-17）：旧写法对真实网关永远 10001，导致桌面令牌到期只能重登。
+   * 保留 Authorization: Bearer refresh 兼容旧网关 / 测试桩。
+   */
+  const refreshRegion = regionOfDomain(auth.domain || '');
+  const res = await fetch(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${auth.refresh}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${auth.refresh}`,
+        'X-Refresh-Token': auth.refresh,
+        'X-Auth-Refresh-Source': refreshRegion === 'cn' ? 'workbuddy' : 'plugin',
+        ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
+      },
       signal: AbortSignal.timeout(8000),
     });
     const body = await res.json().catch(() => null);
@@ -7484,6 +7499,12 @@ const rateLimitStats = new Map();
 const quotaResetStats = new Map();
 /** 上一次统计所属的账号身份；变化时清空（切回旧账号不应被旧计数立刻踢走）。 */
 let rateLimitIdentity = '';
+/**
+ * 最终以 401 收场的请求：`${source}:${uid}\0${model}` -> `{ lastAt, model }`。
+ * 与 429 的滚动窗口分开记；按账号身份隔离（切到别的号不会带着旧号的记录），
+ * 同一账号一旦有请求成功也立即清掉 —— 那说明上游已经认它了（例如重新登录）。
+ */
+const credentialInvalidStats = new Map();
 
 const rateLimitKey = (auth, model) => `${auth?.source || ''}:${auth?.uid || auth?.userId || ''}\0${model || ''}`;
 
@@ -7544,6 +7565,9 @@ function loadRateState() {
   restore(accountRestrictedStats, parsed?.accountRestricted, (v, nowMs) => (
     v && typeof v === 'object' && Number(v.lastAt) > 0 && nowMs - Number(v.lastAt) < 24 * 3_600_000
   ));
+  restore(credentialInvalidStats, parsed?.credentialInvalid, (v, nowMs) => (
+    v && typeof v === 'object' && Number(v.lastAt) > 0 && nowMs - Number(v.lastAt) < 24 * 3_600_000
+  ));
   if (typeof parsed?.identity === 'string') rateLimitIdentity = parsed.identity;
   log('restored rate state: '
     + `429=${rateLimitStats.size} quota=${quotaResetStats.size} restricted=${accountRestrictedStats.size}`);
@@ -7565,6 +7589,7 @@ function saveRateStateSoon() {
         rateLimit: [...rateLimitStats],
         quotaReset: [...quotaResetStats],
         accountRestricted: [...accountRestrictedStats],
+        credentialInvalid: [...credentialInvalidStats],
       }), 'utf8');
     } catch (error) {
       // 写不了盘不影响服务：这些状态本来就是"尽力记住"
@@ -7746,6 +7771,17 @@ function noteFailureStats(auth, model, attempt) {
       if (verdict.noResetTime) noteCreditsEmpty(auth, model);
       else noteQuotaReset(auth, model, text);
       break;
+    case 'auth':
+      /* 鉴权失败已经过刷新 / 同账号接管重试仍 401：记事实，供 /health 展示与 opt-in 自动切号。 */
+      credentialInvalidStats.set(rateLimitKey(auth, model), { lastAt: Date.now(), model });
+      if (credentialInvalidStats.size > 300) {
+        const nowMs = Date.now();
+        for (const [k, info] of credentialInvalidStats) {
+          if (!info || nowMs - Number(info.lastAt) > 24 * 3_600_000) credentialInvalidStats.delete(k);
+        }
+      }
+      saveRateStateSoon();
+      break;
     case 'account_restricted':
       noteTimedFailure(accountRestrictedStats, auth, model, text);
       break;
@@ -7799,6 +7835,7 @@ function rateLimitSummary(auth) {
     accountRestrictedStats.clear();
     modelBusyStats.clear();
     queueStats.clear();
+    credentialInvalidStats.clear();
   }
   if (uid) rateLimitIdentity = identity;
   const models = [];
@@ -7894,6 +7931,16 @@ function rateLimitSummary(auth) {
   };
   const accountRestricted = latestTimed(accountRestrictedStats);
   const modelBusy = latestTimed(modelBusyStats);
+  /** 最终 401 的最近一条（upstream 拒绝当前登录）：给 /health → failoverSignal 一次即切、面板提示用。 */
+  let credentialInvalid = null;
+  for (const [key, info] of credentialInvalidStats) {
+    if (!key.startsWith(prefix)) continue;
+    if (!info || Number(info.lastAt) <= 0 || now - Number(info.lastAt) > 24 * 3_600_000) { credentialInvalidStats.delete(key); continue; }
+    if (!credentialInvalid || Number(info.lastAt) > credentialInvalid.lastAtMs) {
+      credentialInvalid = { model: key.slice(prefix.length), lastAt: new Date(info.lastAt).toISOString(), lastAtMs: Number(info.lastAt) };
+    }
+  }
+  if (credentialInvalid) delete credentialInvalid.lastAtMs;
   let queue = null;
   for (const [key, info] of queueStats) {
     if (!key.startsWith(prefix)) continue;
@@ -7929,6 +7976,7 @@ function rateLimitSummary(auth) {
       ? { creditsEmpty: quotaModels.filter((q) => q.kind === 'credits').length }
       : {}),
     ...(accountRestricted ? { accountRestricted } : {}),
+    ...(credentialInvalid ? { credentialInvalid } : {}),
     ...(modelBusy ? { modelBusy } : {}),
     ...(queue ? { queue } : {}),
   };
@@ -8578,6 +8626,15 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
       const auth = await resolveAuth().catch(() => null);
       attempt.auth = auth;
       noteFailureStats(auth, model, attempt);
+    } else {
+      /* 成功一次就说明上游已认可当前登录 → 之前记的「登录失效」立刻作废（否则切回来/重登后还挂着）。 */
+      try {
+        const a = await resolveAuth();
+        if (credentialInvalidStats.size) {
+          const k = rateLimitKey(a, model);
+          if (credentialInvalidStats.delete(k)) saveRateStateSoon();
+        }
+      } catch { /* 清账失败不影响响应 */ }
     }
     return attempt;
   };
@@ -8623,7 +8680,7 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
       ),
     );
     attempt.fallback = candidate.strategy;
-    if (attempt.res.ok) return attempt;
+    if (attempt.res.ok) return finalize(attempt);
     if (!is11128Response(attempt.res, attempt.parsed)) return finalize(attempt);
   }
   log('channel fallback exhausted', attempt.res.status, String(attempt.bodyText || '').slice(0, 300));

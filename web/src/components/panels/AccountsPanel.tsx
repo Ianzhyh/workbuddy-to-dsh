@@ -611,6 +611,14 @@ export const AccountsPanel: React.FC = () => {
                             >
                               {a.usable ? t('可用', 'Available') : t('不可用', 'Unavailable')}
                             </span>
+                            {a.authInvalid && (
+                              <span
+                                className="wb-tag wb-tag-fail"
+                                title={a.error || ''}
+                              >
+                                {t('登录已失效（上游 401）', 'Session rejected upstream (401)')}
+                              </span>
+                            )}
                             {pluginFor && <span className="wb-tag wb-tag-info">{t('双凭据', 'Dual credentials')}</span>}
                             {a.hidden && <span className="wb-tag">{t('已隐藏', 'Hidden')}</span>}
                             {a.balance !== undefined && (
@@ -631,7 +639,11 @@ export const AccountsPanel: React.FC = () => {
                                */
                               (a.alias || a.nickname) && (a.account || a.name) ? (a.account || a.name) : '',
                               a.domain || '',
-                              a.remainingMs != null ? `${t('剩余', 'TTL')} ${fmtDuration(a.remainingMs, en)}` : '',
+                              a.remainingMs != null
+                                ? (a.authInvalid
+                                  ? `${t('本地凭据剩余', 'Local TTL')} ${fmtDuration(a.remainingMs, en)} · ${t('上游已拒绝登录，需重新登录该账号', 'Upstream rejected this login — sign in again for this account')}`
+                                  : `${t('剩余', 'TTL')} ${fmtDuration(a.remainingMs, en)}`)
+                                : '',
                             ]
                               .filter(Boolean)
                               .join(' · ')}

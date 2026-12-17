@@ -37,6 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { BridgeClient, BridgeSupervisor, BRIDGE_SCRIPT_REL } from './bridge.mjs';
 import { ConsoleSupervisor } from './console.mjs';
 import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
+import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
 import { updateProjectEnv } from '../vendor/lib/env-file.mjs';
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
@@ -3008,12 +3009,19 @@ async function maybeAutoSwitchAccount() {
      * 取余额失败时照旧切号：用户当下正被限流，切号比排序精确更重要。
      */
     const withQuota = await attachQuotas(listed?.accounts).catch(() => listed?.accounts);
+    /*
+     * 上游实测为 401 的账号不是可用候选：控制台的 /api/accounts 已按实测把
+     * usable 标为 false；这里再按同一份 quota-all 复核一遍（防止拿旧缓存列表乱选）。
+     */
+    try { annotateAccountUpstreamHealth(withQuota, (await client.quotaAll({ signal: AbortSignal.timeout(15_000) }))?.accounts); } catch { /* 读不到就沿用列表判定 */ }
     const target = pickFailoverTarget(withQuota, health?.auth?.userId || '');
       const why = signal.reason === 'quota'
         ? `账号用量已达上限（${signal.model || '?'}${signal.resetAt ? `，上游提示 ${signal.resetAt} 重置` : ''}）`
-        : signal.reason === 'account_restricted'
-          ? `账号被上游限制（异常行为，${signal.model || '?'}）`
-          : `上游限流 ${signal.count} 次（${signal.model || '?'}）`;
+        : signal.reason === 'credential_invalid'
+          ? `账号登录已失效（上游 401，需要重新登录该账号）`
+          : signal.reason === 'account_restricted'
+            ? `账号被上游限制（异常行为，${signal.model || '?'}）`
+            : `上游限流 ${signal.count} 次（${signal.model || '?'}）`;
       if (!target) {
         log(`自动切号跳过：没有其它可用账号（${why}）`);
         return;

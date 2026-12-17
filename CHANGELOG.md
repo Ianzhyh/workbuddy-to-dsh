@@ -21,6 +21,43 @@
 
 ### Added
 
+- **「明明显示还没过期怎么没用」：本地剩余天数 ≠ 上游认这份登录；失效账号不再显示可用、不再被自动换号切过去**
+
+  线上事故（2026-12-17 13:19）：`135****1275` 登录快照本地看「剩余约 27 天 · 凭据 AtRest 信封」、
+  界面给「使用中」，但上游计费与目录接口全部回 HTML 401，刷新回
+  `12153 invalid_grant: session revoked`。根因四层：
+
+  1. **把 JWT 的 exp 当成了可用性**：`listAccountFiles().usable` 只表示「解得开 + exp 未到」；
+     `dashboard /api/accounts` 拿到 `/v1/quota/all` 的 `HTTP 401` 后只写进 `balanceError`（藏在余额
+     角标的 title 里），`usable` 仍是 `true`，徽标照样绿色「可用 / 使用中」。
+     修复：`lib/account-visibility.mjs` 新增 `annotateAccountUpstreamHealth()`：quota/all 明确
+     鉴权失败（401 / token expired / unauthorized）→ `usable=false`、`authInvalid=true`、
+     人话 `error`；超时 / 5xx 不算死（只记 `upstreamWarning`）；无上游实测不臆测。
+     控制台与 dsh 插件面板都显示红色「登录已失效（上游 401）」并把这句话写在副行（本地剩余后面），
+     不再只有绿色「使用中」。
+  2. **自动换号把死号当候选**：`lib/failover.mjs` 的 `pickAccountFailoverTarget / rankAccounts /
+     hasExpiring` 只看 `usable`；现在同时跳过 `authInvalid`。控制台与插件看门狗选目标前都用同一份
+     quota-all 再标注一遍（插件侧用 `attachQuotas` 的 total 不够，还要 error）。
+  3. **401 没有任何自动换号信号**：`failoverSignal` 只认 429 计数 / 6004 quota / 11140 风控；
+     现在 `/health.rateLimit.credentialInvalid`（桥在最终 401 后记，按账号隔离、落盘进
+     rate-state.json；同一账号一旦有请求成功立即清除，走 channelfallback 成功的也清）→
+     `failoverSignal` 返回 `{reason:'credential_invalid'}` 一次即切（仅 desktop 来源且用户
+     显式开启自动换号 after>0 时生效）。两处看门狗的日志文案补上该原因。
+  4. **桌面续期协议写错**：`doRefreshAuth` 一直把 refresh token 放在 `Authorization: Bearer` 里调
+     `/v2/plugin/auth/token/refresh`，真实网关只认 `X-Refresh-Token` 头（国内版还需
+     `X-Auth-Refresh-Source: workbuddy`），否则永远回 `400 10001 refreshToken is empty` ——
+     所以桌面令牌到期只能重登，也从未走到 12153。现在两个头都带上（保留 Bearer 兼容旧桩），
+     并用被撤销的旧 token 实测：带 X-Refresh-Token 才得到真实响应
+     `401 12153 session revoked`，不带则 `10001 refreshToken is empty`。
+
+  实测（真机、重启新构建后）：`/api/accounts` 里 `135****1275` 与 `131****6730`
+  `usable:false, authInvalid:true`，原因写明「登录会话已失效，需要重新登录该账号」；
+  参樟 等可用账号不变。`135 / 131 / 176` 的 refresh token 已被服务端撤销或过期，只能重新登录，
+  代码不能也不该伪造可用性。
+  回归：`lib/credential-health.test.mjs` 8 条纯函数用例；`bridge/credential-invalid.test.mjs`
+  2 条真桥打桩上游用例（401→刷新成功→新令牌重试成功；刷新仍失败→health.credentialInvalid→
+  同账号成功一次后立即清除）。
+
 - **账号有用了就不再隐藏 + 凭证消失自动恢复**（用户要求：「账号有用了就不要隐藏啊，还有凭证消失自动恢复」）。
 
   **A. 隐藏判定修复与自动取消隐藏**

@@ -69,6 +69,7 @@ import {
 } from '../lib/client-connect.mjs';
 import { effectiveAuthFile, readAccountAliases, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
+import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
@@ -1169,12 +1170,22 @@ async function maybeAutoSwitchAccount() {
     if (!signal) return;
     lastAccountFailoverAt = Date.now();
     const listed = await listAccounts();
+    // 用同一份上游实测标注可用性：上游 401 的号不是可用候选（不能切到已死会话上）。
+    try {
+      const quotaAll = await fetch(`${config.bridge.url}/v1/quota/all`, {
+        headers: { Authorization: `Bearer ${config.bridge.token}` },
+        signal: AbortSignal.timeout(12000),
+      }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      if (quotaAll && Array.isArray(quotaAll.accounts)) annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
+    } catch { /* 读不到实测就沿用本地判定 */ }
     const target = pickFailoverTarget(listed.accounts, health.body?.auth?.userId || '');
     const why = signal.reason === 'quota'
       ? `账号用量已达上限（${signal.model || '?'}${signal.resetAt ? `，上游提示 ${signal.resetAt} 重置` : ''}）`
-      : signal.reason === 'account_restricted'
-        ? `账号被上游限制（异常行为，${signal.model || '?'}）`
-        : `上游限流 ${signal.count} 次（${signal.model || '?'}）`;
+      : signal.reason === 'credential_invalid'
+        ? `账号登录已失效（上游 401，需要重新登录该账号）`
+        : signal.reason === 'account_restricted'
+          ? `账号被上游限制（异常行为，${signal.model || '?'}）`
+          : `上游限流 ${signal.count} 次（${signal.model || '?'}）`;
     if (!target) {
       console.warn(`账号自动切换跳过：没有其它可用账号（${why}）`);
       return;
@@ -2444,6 +2455,12 @@ const server = createServer(async (req, res) => {
         }
         if (row.error) a.balanceError = String(row.error).slice(0, 160);
       }
+      /*
+       * 上游实测裁决：本地「解得开 + 剩余约 27 天」只是 JWT 的 exp，不代表上游还认。
+       * /v1/quota/all 明确返回 401 的号必须显示成不可用（且不可作为切号候选）——
+       * 之前界面只看 usable，把被上游撤销会话的号显示成「可用 / 使用中」，误导了用户。
+       */
+      annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
     }
     /*
      * 「账号有用了就不要隐藏」：拿到上游实测后对一次隐藏表。
@@ -2469,6 +2486,7 @@ const server = createServer(async (req, res) => {
             }
             if (row.error) a.balanceError = String(row.error).slice(0, 160);
           }
+          annotateAccountUpstreamHealth(listed.accounts, quotaAccounts);
         }
       }
     } catch (error) {

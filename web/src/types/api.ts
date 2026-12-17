@@ -247,6 +247,9 @@ export interface AccountEntry {
   sameAccount?: number;
   balance?: number | null;
   balanceError?: string;
+  /** 上游实测已拒绝这个登录（401 / 会话被撤销）。本地 remainingMs 仍可能为正。 */
+  authInvalid?: boolean;
+  upstreamError?: string;
   error?: string;
 }
 

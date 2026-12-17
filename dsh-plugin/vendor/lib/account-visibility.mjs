@@ -76,6 +76,64 @@ export function upstreamAuthError(row) {
 }
 
 /**
+ * 把上游实测结果落到账号列表上（在 `listAccounts()` 之后调用）。
+ *
+ * ## 为什么需要这一层
+ *
+ * `listAccountFiles()` 的 `usable` 只表示「本机解得开信封 + JWT 的 exp 还没到」。
+ * 但 JWT 的 exp 只是签发时写的寿命，**不代表上游还认它**：账号在别处被登出、
+ * 会话被服务端撤销（实测 `/billing/...` 与 `/v3/config` 均回 401，refresh 回
+ * `12153 invalid_grant: session revoked`）时，本地文件看起来仍然「剩余约 27 天」。
+ *
+ * 之前界面只凭 `usable` 给绿标「可用 / 使用中」，于是把一个上游已拒绝的号
+ * 显示得好好的，自动换号还会把它当候选切过去，随后请求全部 401。
+ *
+ * 这里用 `/v1/quota/all` 的逐账号实测行做裁决：
+ *   - 行里是明确的鉴权失败（401 / token 过期 / unauthorized）→ 该账号不可用：
+ *     `usable=false`、`authInvalid=true`、`error` 写明原因（上游 401，需要重新登录该账号）；
+ *   - 其它错误（超时 / 网关 5xx / 余额接口偶发）→ 不算账号失效，只挂 `upstreamWarning`；
+ *   - 该行成功（有数值余额或无 error）→ `authInvalid=false`，不改本地 usable。
+ *
+ * 直接原地修改数组里的账号对象并返回该数组（调用方随后发响应 / 交给自己选号函数）。
+ *
+ * @param {any[]} accounts `listAccounts().accounts` 或 `listAccountFiles().accounts`
+ * @param {Array<{uid?:string, total?:number|null, error?:string}>|null} rows `/v1/quota/all` 的 accounts
+ * @returns {any[]}
+ */
+export function annotateAccountUpstreamHealth(accounts, rows) {
+  if (!Array.isArray(accounts)) return accounts;
+  if (!Array.isArray(rows)) return accounts;
+  const byUid = new Map();
+  for (const r of rows) {
+    if (!r || typeof r !== 'object') continue;
+    const uid = String(r.uid ?? '').trim();
+    if (uid && !byUid.has(uid)) byUid.set(uid, r);
+  }
+  for (const a of accounts) {
+    if (!a || typeof a !== 'object') continue;
+    const id = String(a.userId || a.account || '').trim();
+    const row = id ? byUid.get(id) : null;
+    if (!row) continue; // 没有任何上游实测（例如本地已过期被 quota/all 过滤）→ 不臆测
+    if (upstreamAuthError(row)) {
+      a.authInvalid = true;
+      a.upstreamError = String(row.error || '').slice(0, 160);
+      a.origUsable = a.usable === true;
+      a.usable = false;
+      a.error = `上游已拒绝此登录（${a.upstreamError}）：登录会话已失效，需要重新登录该账号`;
+    } else if (row.error) {
+      a.authInvalid = false;
+      a.upstreamError = '';
+      a.upstreamWarning = String(row.error).slice(0, 160);
+    } else {
+      a.authInvalid = false;
+      a.upstreamError = '';
+      delete a.upstreamWarning;
+    }
+  }
+  return accounts;
+}
+
+/**
  * 计算一次「隐藏清单对该重新可见」的计划。
  *
  * @param {object} input
