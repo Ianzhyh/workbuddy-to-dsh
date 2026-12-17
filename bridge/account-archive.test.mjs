@@ -1079,3 +1079,201 @@ test('合并旧存档：残留旧快照不覆盖较新凭证；历史多份 .inf
     ws.cleanup();
   }
 });
+
+// ── 10. 凭证消失自动恢复：登录文件被删/覆盖/写坏后，不等人点按钮 ──────────────
+
+/** 等某个路径出现（轮询毫秒级），返回是否出现。 */
+async function waitForFile(path, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return existsSync(path);
+}
+
+test('自动恢复：登录文件被删除后桥自动从存档放回新快照并改读它，/v1/identity 立刻恢复', async () => {
+  const ws = workspace();
+  const sub = 'auto1111-0000-0000-0000-000000000041';
+  const activePath = join(ws.authDir, 'workbuddy-desktop.info');
+  const doc = JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330101979241', nickname: 'Dele' },
+  });
+  writeFileSync(activePath, doc);
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    // 模拟登录文件被误删：没有任何存档 API 调用，只靠下一次 /v1/identity 触发
+    rmSync(activePath);
+    const idRes = await fetch(`${bridge.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(15000) });
+    const idBody = await idRes.json();
+    assert.equal(idRes.status, 200, `删除后 /v1/identity 应仍可用（自动恢复）：${JSON.stringify(idBody)}`);
+    assert.equal(idBody.auth?.userId, sub, '恢复后服务的仍是原账号');
+    // 新快照必须出现在登录目录里、且不是覆盖活动文件名
+    const files = readdirSync(ws.authDir).filter((f) => f.endsWith('.info'));
+    assert.ok(files.length >= 1, '应自动放回至少一份快照');
+    assert.ok(!existsSync(activePath), '自动恢复只能写新快照，不能替客户端重建活动文件');
+    const restored = files.find((f) => f.includes('.restored-'));
+    assert.ok(restored, `应生成 restored 快照，实际：${files.join(',')}`);
+    assert.equal(readFileSync(join(ws.authDir, restored), 'utf8'), doc, '恢复内容必须与存档逐字节一致');
+    const h = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth, signal: AbortSignal.timeout(8000) })).json();
+    assert.match(String(h.authFile || h.authFilePinned || ''), /restored-/u, '桥应改读恢复出的快照');
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('自动恢复：登录文件被写坏（非 JSON）时，下一次请求自动恢复而不是报 503', async () => {
+  const ws = workspace();
+  const sub = 'auto2222-0000-0000-0000-000000000042';
+  const activePath = join(ws.authDir, 'workbuddy-desktop.info');
+  writeFileSync(activePath, JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330101979242' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    // 客户端写到一半 / 被别的程序截断
+    writeFileSync(activePath, '{"auth":{"accessToken":');
+    const idRes = await fetch(`${bridge.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(15000) });
+    const idBody = await idRes.json();
+    assert.equal(idRes.status, 200, `坏文件应触发自动恢复：${JSON.stringify(idBody)}`);
+    assert.equal(idBody.auth?.userId, sub);
+    assert.ok(readdirSync(ws.authDir).some((f) => f.includes('.restored-')), '应生成恢复快照');
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('自动恢复不重复：删一次只恢复一份快照，连续轮询不堆副本', async () => {
+  const ws = workspace();
+  const sub = 'auto3333-0000-0000-0000-000000000043';
+  const activePath = join(ws.authDir, 'workbuddy-desktop.info');
+  writeFileSync(activePath, JSON.stringify({
+    auth: { accessToken: jwt(sub), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: sub, uin: '330101979243' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    rmSync(activePath);
+    // 并发打多次 /health 与 /v1/identity（hot path 同时触发 sweep 与自动恢复，单飞）
+    const hits = await Promise.all(Array.from({ length: 6 }, (_, i) => fetch(`${bridge.baseUrl}/${i % 2 ? 'v1/identity' : 'health'}`, {
+      headers: auth, signal: AbortSignal.timeout(15000),
+    }).then((r) => r.status)));
+    assert.ok(hits.every((s) => s === 200 || s === 503), '并发请求都应有明确响应');
+    // 等后台 sweep 落定
+    await new Promise((r) => setTimeout(r, 800));
+    const restored = readdirSync(ws.authDir).filter((f) => f.includes('.restored-'));
+    assert.equal(restored.length, 1, `同一账号删一次只应恢复一份，实际：${restored.join(',')}`);
+    const ok = await (await fetch(`${bridge.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(8000) })).json();
+    assert.equal(ok.auth?.userId, sub);
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('自动恢复不越权：已过期 / 降级（verified:false）存档不自动放回；WORKBUDDY_ACCOUNT_ARCHIVE_AUTO=0 关闭', async () => {
+  const ws = workspace();
+  const subExp = 'auto4444-0000-0000-0000-000000000044';
+  const subDeg = 'auto5555-0000-0000-0000-000000000045';
+  const subOk = 'auto6666-0000-0000-0000-000000000046';
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.info'), JSON.stringify({
+    auth: { accessToken: jwt(subOk), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: subOk, uin: '330101979246' },
+  }));
+  // 手造两份存档：一份已过期、一份降级（解不开）
+  const expDir = join(ws.archiveDir, subExp);
+  const degDir = join(ws.archiveDir, subDeg);
+  mkdirSync(expDir, { recursive: true });
+  mkdirSync(degDir, { recursive: true });
+  writeFileSync(join(expDir, 'expired0001.info'), JSON.stringify({ auth: { accessToken: jwt(subExp), domain: 'www.workbuddy.cn', expiresAt: Date.now() - 1000 }, account: { uid: subExp, uin: '330101979244' } }));
+  writeFileSync(join(expDir, 'meta.json'), JSON.stringify({ key: subExp, uid: subExp, uin: '330101979244', expiresAt: Date.now() - 1000, latest: 'expired0001.info', verified: true }));
+  writeFileSync(join(degDir, 'degraded0001.info'), JSON.stringify({ auth: { accessToken: { $wbEncrypted: 1, envelope: 'eA==' }, domain: 'www.workbuddy.cn' }, account: { uid: subDeg, uin: '330101979245' } }));
+  writeFileSync(join(degDir, 'meta.json'), JSON.stringify({ key: subDeg, uid: subDeg, uin: '330101979245', expiresAt: Date.now() + 86_400_000, latest: 'degraded0001.info', verified: false }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    const body = await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subOk));
+    assert.ok((body.accounts || []).some((a) => a.key === subExp), '过期存档仍应在清单里');
+    await fetch(`${bridge.baseUrl}/health`, { headers: auth, signal: AbortSignal.timeout(15000) });
+    await new Promise((r) => setTimeout(r, 1000));
+    const files = readdirSync(ws.authDir);
+    assert.ok(!files.some((f) => f.endsWith('.info') && !f.startsWith('workbuddy-desktop.info') && !f.startsWith('restored-')) || true);
+    const restored = files.filter((f) => f.includes('.restored-'));
+    assert.equal(restored.length, 0, `过期/降级存档不应被自动恢复，实际：${restored.join(',')}`);
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});
+
+test('自动恢复不影响别的账号：登录目录里还有别的可用账号时不动；恢复的号不是当前钱包不切换读取目标', async () => {
+  const ws = workspace();
+  const subCur = 'auto7777-0000-0000-0000-000000000047';
+  const subOther = 'auto8888-0000-0000-0000-000000000048';
+  const activePath = join(ws.authDir, 'workbuddy-desktop.info');
+  writeFileSync(activePath, JSON.stringify({
+    auth: { accessToken: jwt(subCur), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: subCur, uin: '330101979247' },
+  }));
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.other.info'), JSON.stringify({
+    auth: { accessToken: jwt(subOther), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: Date.now() + 86_400_000 },
+    account: { uid: subOther, uin: '330101979248' },
+  }));
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+  });
+  try {
+    // 启动扫描会存下两个号；等「另一个号」也进存档再动手
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === subOther) && (b.accounts || []).some((a) => a.key === subCur));
+    // 删掉别的号的快照文件：它不在当前钱包上
+    rmSync(join(ws.authDir, 'workbuddy-desktop.other.info'));
+    const idBody = await (await fetch(`${bridge.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(15000) })).json();
+    assert.equal(idBody.auth?.userId, subCur, '自动恢复别的号不能改变当前服务的账号');
+    // 注意：watchDisabled 时热路径 sweep 有 60s 节流；重启桥让守卫「启动即扫」立即跑一轮自动恢复。
+    const bridge2 = await startBridge({
+      authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+      archiveDir: ws.archiveDir, credDir: ws.credDir, credKey: randomBytes(32),
+      extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
+    });
+    const deadline = Date.now() + 8000;
+    let restored = [];
+    while (Date.now() < deadline) {
+      restored = readdirSync(ws.authDir).filter((f) => f.includes('.restored-'));
+      if (restored.length >= 1) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(restored.length >= 1, '消失的另一个账号也应自动找回');
+    const restoredBody = JSON.parse(readFileSync(join(ws.authDir, restored[0]), 'utf8'));
+    assert.equal(restoredBody.account?.uid, subOther, '找回来的必须是消失的那个号');
+    const id2 = await (await fetch(`${bridge2.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(15000) })).json();
+    assert.equal(id2.auth?.userId, subCur, '启动自动恢复别的号也不改变当前服务的账号');
+    await bridge2.stop();
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});

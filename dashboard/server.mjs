@@ -45,6 +45,7 @@ import {
   probeModel,
   readBridgeLog,
   reconcileAccountPin,
+  reconcileAccountVisibility,
 } from '../lib/diagnostics.mjs';
 import { readDshStatus, writeRegistration } from '../lib/dsh.mjs';
 import {
@@ -2358,7 +2359,7 @@ const server = createServer(async (req, res) => {
        */
       const pin = await reconcileAccountPin();
       const correction = await applyAccountPinCorrection(pin);
-      const listed = await listAccounts();
+      let listed = await listAccounts();
       /*
        * 给账号条目附上**积分包**，供切号排序判断"有没有临期积分"。
        *
@@ -2374,6 +2375,8 @@ const server = createServer(async (req, res) => {
        *    "没有到期信息"与"零积分"，编一个空数组会把后者说成前者。
        */
       let archivedAccounts = [];
+      /** `/v1/quota/all` 的上游行：既用于给账号附余额，也用于判「这个隐藏号现在还能不能用」。 */
+      let quotaAccounts = null;
       /** @type {{ok: boolean, dir: string, lastSweepAt: string, count: number, error: string}} */
       let archiveMeta = { ok: false, dir: '', lastSweepAt: '', count: 0, error: '' };
       try {
@@ -2423,6 +2426,7 @@ const server = createServer(async (req, res) => {
      * 与"零积分"，编一个 0 会把后者说成前者。
      */
     if (quotaAll && Array.isArray(quotaAll.accounts) && Array.isArray(listed?.accounts)) {
+      quotaAccounts = quotaAll.accounts;
       const byUid = new Map(quotaAll.accounts
         .filter((r) => r && r.uid)
         .map((r) => [String(r.uid), r]));
@@ -2440,6 +2444,35 @@ const server = createServer(async (req, res) => {
         }
         if (row.error) a.balanceError = String(row.error).slice(0, 160);
       }
+    }
+    /*
+     * 「账号有用了就不要隐藏」：拿到上游实测后对一次隐藏表。
+     * 生效中 / 曾经不可用而现在上游校验成功的号自动放回；手动隐藏且仍可用的号保持隐藏。
+     * 放在附余额之后、发送响应之前，这样这一次响应里它就已经可见。
+     */
+    try {
+      const visibility = await reconcileAccountVisibility({ upstream: quotaAccounts });
+      if (visibility.changed) {
+        listed = await listAccounts();
+        // 放回的账号若之前被当作归档-only 算过，重新按 live 列表合并（避免同一号两处显示）。
+        archivedAccounts = mergeArchivedAccounts(listed.accounts, archivedAccounts, readAccountAliases());
+        if (quotaAccounts && Array.isArray(listed.accounts)) {
+          const byUid = new Map(quotaAccounts.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
+          for (const a of listed.accounts) {
+            const row = a ? byUid.get(String(a.userId || a.account || '')) : null;
+            if (!row) continue;
+            if (typeof row.total === 'number') {
+              a.balance = row.total;
+              a.quota = { packages: [{ remain: row.total, size: row.total, monthly: false }] };
+            } else {
+              a.balance = null;
+            }
+            if (row.error) a.balanceError = String(row.error).slice(0, 160);
+          }
+        }
+      }
+    } catch (error) {
+      console.warn(`隐藏账号可见性对账失败（不影响账号列表）：${error?.message || error}`);
     }
         }
       } catch (error) {
@@ -2662,14 +2695,23 @@ const server = createServer(async (req, res) => {
         if (hidden && hit.active) throw new Error('当前生效中的账号不能隐藏，请先切换到别的账号');
         /*
          * 列表是"一个账号一行"（同一号的几份登录文件由 lib/diagnostics.mjs 合并），
-         * 但 `.state.json` 里的隐藏清单仍按**登录文件名**记。所以这里把这个账号名下的
-         * **全部文件**一起写：否则隐藏后另一份快照仍算"可见"，整行就藏不住。
+         * 但 `.state.json` 里的隐藏清单应按**原始登录文件名**记（不能写展示名：
+         * `workbuddy-desktop.info（.workbuddy\auth）` 这种带目录后缀的字符串不是任何
+         * 账号标识，换一个目录/版本就对不上了）。所以这里取 `fileName`。
          */
-        const group = listed.accounts
-          .filter((a) => (a.aliasKey || a.name) === (hit.aliasKey || hit.name))
-          .map((a) => a.name);
-        let list = writeAccountHidden(file, hidden);
-        for (const name of group) if (name !== file) list = writeAccountHidden(name, hidden);
+        const groups = listed.accounts
+          .filter((a) => (a.aliasKey || a.name) === (hit.aliasKey || hit.name));
+        const group = [...new Set(groups.map((a) => a.fileName || a.name))];
+        /*
+         * 隐藏时记下「当时它是否可用」：
+         *   - 手动隐藏一个正在可用的号 → 下次轮询不能立刻把它放回来；
+         *   - 隐藏时本来就不可用（或旧版本遗留无记录）→ 一旦恢复可用自动取消隐藏。
+         */
+        const now = Date.now();
+        const wasUsable = groups.some((a) => a.usable === true
+          && (Number(a.remainingMs) > 0 || Number(a.expiresAt) > now));
+        let list = writeAccountHidden(group[0] || file, hidden, { usable: wasUsable });
+        for (const name of group.slice(1)) list = writeAccountHidden(name, hidden, { usable: wasUsable });
         sendJson(res, 200, { ok: true, hidden: list, files: group });
       } catch (err) {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);

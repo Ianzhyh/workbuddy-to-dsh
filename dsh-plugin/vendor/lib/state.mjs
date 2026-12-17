@@ -13,6 +13,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import config from '../config.mjs';
+import { normalizeHiddenKey } from './account-visibility.mjs';
 
 /**
  * 状态文件路径。
@@ -313,16 +314,64 @@ export function readHiddenAccounts() {
   return list.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim());
 }
 
-/** 隐藏 / 恢复一个账号文件。返回写入后的整表。 */
-export function writeAccountHidden(file, hidden) {
+/**
+ * 隐藏时记下的状态：`{ [规范化标识]: { usable: boolean, at: number } }`。
+ *
+ * `usable:true` = 用户隐藏它时它本来就能用（手动隐藏；只要还能用就保持隐藏）；
+ * `usable:false` = 隐藏时它不可用（旧版本遗留 / 失效后才隐藏）→ 重新可用时自动放回。
+ */
+export function readHiddenAccountMeta() {
+  const raw = load().hiddenAccountMeta;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object') continue;
+    out[normalizeHiddenKey(k)] = { usable: v.usable === true, at: Number(v.at) || 0 };
+  }
+  return out;
+}
+
+/**
+ * 隐藏 / 恢复一个账号文件。返回写入后的整表。
+ *
+ * `opts.usable`：隐藏当下这个账号是否可用（默认 true = 视为用户手动隐藏一个可用账号）。
+ * 只有 `opts.usable === false` 才记成「不可用状态下隐藏」，下次恢复可用时会自动放回。
+ */
+export function writeAccountHidden(file, hidden, opts = {}) {
   const name = typeof file === 'string' ? file.trim() : '';
   if (!name) return readHiddenAccounts();
+  const key = normalizeHiddenKey(name);
   const set = new Set(readHiddenAccounts());
   if (hidden) set.add(name);
   else set.delete(name);
   const list = [...set];
-  writeState({ hiddenAccounts: list.length ? list : null });
+  const meta = readHiddenAccountMeta();
+  if (hidden) {
+    // 同一账号（规范化后相同 → 同一把键）只保留最新一次的状态
+    meta[key] = { usable: opts.usable !== false, at: Date.now() };
+  } else {
+    delete meta[key];
+  }
+  writeState({
+    hiddenAccounts: list.length ? list : null,
+    hiddenAccountMeta: list.length && Object.keys(meta).length ? meta : null,
+  });
   return readHiddenAccounts();
+}
+
+/**
+ * 应用一次「隐藏清单对账」的结果（见 lib/account-visibility.mjs 的 planAccountVisibility）。
+ * 只写隐藏表与它的状态旁注；没有变化就不写盘，避免轮询放大写操作。
+ *
+ * @returns {boolean} 是否真的改了盘
+ */
+export function applyAccountVisibilityPlan(plan) {
+  if (!plan || plan.changed !== true) return false;
+  writeState({
+    hiddenAccounts: plan.hidden.length ? plan.hidden : null,
+    hiddenAccountMeta: plan.hidden.length && plan.meta && Object.keys(plan.meta).length ? plan.meta : null,
+  });
+  return true;
 }
 
 /**
@@ -377,4 +426,3 @@ export function writeAccountAlias(key, alias) {
   writeState({ accountAliases: Object.keys(next).length ? next : null });
   return readAccountAliases();
 }
-

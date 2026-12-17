@@ -21,6 +21,49 @@
 
 ### Added
 
+- **账号有用了就不再隐藏 + 凭证消失自动恢复**（用户要求：「账号有用了就不要隐藏啊，还有凭证消失自动恢复」）。
+
+  **A. 隐藏判定修复与自动取消隐藏**
+  - 根因一：`hiddenAccounts` 是历史字符串表（旧版按完整路径、后来按裸文件名，某版还写进了
+    带目录后缀的展示名 `workbuddy-desktop.info（.workbuddy\auth）`），而 `listAccountFiles()`
+    直接 `hidden.has(entry.name)` —— 旧记录对不上新条目。同账号的旧快照被按文件名隐藏后，
+    代表行（当前生效的新文件）不命中却同组折叠，于是「恢复可用且正在生效」的账号整行仍显示
+    「已隐藏」。新增 `lib/account-visibility.mjs`：按 `path / fileName / name` 三种口径分别精确
+    匹配（大小写、斜杠不敏感），`/api/account/hidden` 改写原始登录文件名而不是展示名。
+  - 根因二：隐藏只有「手动记一笔」，没有「可用性恢复就撤销」。新增 `planAccountVisibility()`：
+    生效中的账号不再隐藏；曾隐藏时不可用（无 meta 的旧遗留或隐藏时本就不可用）的账号
+    上游校验成功（`/v1/quota/all` 无 error 且有数值余额/不限量）→ 自动放回；**手动隐藏一个
+    可用账号仍保持隐藏**（隐藏时在 `hiddenAccountMeta` 记 `usable:true`），只有它被证明失效
+    （上游 401 / token 失效，或桥没跑时本地解不开/已过期）才转入 `usable:false`，之后再恢复可用
+    就自动放回。桥没跑时没有上游证据，本地能解开且未过期的隐藏号也放回；401 或过期的绝不放回。
+  - `/api/accounts` 每次刷新在附余额之后对一次隐藏表（`reconcileAccountVisibility`），这次响应
+    里放回的账号就已可见，并重新合并 `archivedAccounts`、补余额，不会同一号两处显示。
+  - 真实事故中的 3 条旧记录（旧路径 + 两条裸文件名）实测在 dry-run 中被 `active` 规则解除；
+    只剩真正 401 的 `restored-41252`（8a0836fc）仍隐藏。
+
+  **B. 登录凭证消失自动恢复（桥）**
+  - 之前只有「自动存档」+「手动点恢复」：登录文件被误删、被写坏（写到一半/清空）、或换号
+    覆盖后，账号从列表消失，要等人点「恢复」。现在 `bridge/account-auto-restore.mjs` 决策 +
+    桥内 `autoRestoreMissingCredentials()` 编排：
+    - 触发①：存档守卫每轮扫描（启动 / 目录变化 / 轮询）存完还活着的文件后，立刻找
+      「存档里有未过期且 `verified:true` 的最新快照、登录目录里已没有同 uid/uin 可用文件」的
+      账号，自动 `restorePick(..., {auto:true})` 成新快照写回登录目录（**绝不覆盖活动文件**）。
+    - 触发②：`readStoredAuth()` 发现当前生效登录文件缺失 / 空 / 坏 JSON / 缺 accessToken 时
+      同步自动恢复并改读新快照（`AUTH_AUTO_RESTORED_PATH`），`/v1/identity`、`/health` 下一次
+      请求就恢复 200；原钉住文件之后重新出现且可读时自动释放覆盖回到正常逻辑。
+    - 防抖：单飞（并发 hot-path 只跑一轮）+ 每号 10 分钟冷却 + 本进程刚自动恢复的快照复用，
+      删一次只产生一份 `restored-<pid>` 快照，不会和外部删除/换号打架。
+    - 边界：过期存档、降级存档（`verified:false`）、`WORKBUDDY_ACCOUNT_ARCHIVE_AUTO=0` /
+      `ARCHIVE_DISABLED_REASON`（临时目录夹具）不自动恢复；恢复别的账号只让它重新出现在
+      账号列表，不改变当前正在服务的钱包（`chooseAuthPathAfterAutoRestore`）。
+    - `/v1/accounts/archive` GET/POST 增加 `restored` 与 `autoRestore{at,restored,skipped,reason,items}`；
+      `listArchivedAccounts().latest` 只返回存档目录里真实存在的文件（meta.latest 过期时退回最新文件）。
+  - 回归：`lib/account-visibility.test.mjs` 9 条纯函数用例；`bridge/account-auto-restore.test.mjs`
+    9 条决策用例；`bridge/account-archive.test.mjs` 新增 5 条起真桥的端到端用例（删除→下一次
+    `/v1/identity` 即恢复且字节一致、坏 JSON→自动恢复、并发轮询只恢复一份、过期/降级不恢复、
+    别的账号恢复不抢当前钱包）。`lib/state.mjs` 新增 `readHiddenAccountMeta / applyAccountVisibilityPlan`，
+    `writeAccountHidden(file, hidden, {usable})` 向后兼容默认手动隐藏。
+
 - **控制台补齐四块面板，与 dsh 面板对齐**（用户要求：「控制台功能对齐插件里面功能」）。
 
   对不齐的根源不是"少写几个控件"，而是**同一件事被实现了两遍**：控制台网页与

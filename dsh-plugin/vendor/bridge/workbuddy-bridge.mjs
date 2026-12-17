@@ -49,6 +49,7 @@ import {
 import { submitVideo, queryVideo, MioraVideoError, MAX_VIDEO_WAIT_MS } from './miora-video.mjs';
 import { submitImage, queryImage } from './miora-image.mjs';
 import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
+import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
 
 /**
  * 本桥源码的构建指纹。
@@ -1301,6 +1302,12 @@ const AUTH_FOLLOW_UID = String(process.env.WORKBUDDY_AUTH_FOLLOW_UID || '').trim
  */
 const AUTH_PINNED_PATH = resolveAuthPath();
 let AUTH_PATH = AUTH_PINNED_PATH;
+/**
+ * 自动恢复出来的登录快照（代替丢失的原钉住文件被读取）。
+ * 原文件重新出现且可读后会在 syncAuthPathFollow 里释放这个覆盖。
+ */
+let AUTH_AUTO_RESTORED_PATH = '';
+const authPinnedTarget = () => AUTH_AUTO_RESTORED_PATH || AUTH_PINNED_PATH;
 const authFollowProbe = { path: '', mtimeMs: -1, size: -1, uid: '', expiresAt: 0, error: '' };
 const authPinnedProbe = { mtimeMs: -1, size: -1, uid: '', expiresAt: 0 };
 
@@ -2317,6 +2324,36 @@ async function fileAccountUid(path) {
  * 解密失败（另一个 build 写的信封 / 文件正在替换）时**不切换**，保持原位。
  */
 async function syncAuthPathFollow() {
+  /*
+   * 自动恢复覆盖：原钉住文件丢失后桥临时改读自动恢复出的快照（AUTH_AUTO_RESTORED_PATH）。
+   * 如果原文件又出现了且重新可读，就释放覆盖回到正常选择逻辑；否则保持读恢复快照。
+   */
+  if (AUTH_AUTO_RESTORED_PATH) {
+    let originalBack = false;
+    try {
+      const st = statSync(AUTH_PINNED_PATH);
+      if (st.size > 0) {
+        const probeState = await fileAccountState(AUTH_PINNED_PATH);
+        originalBack = Boolean(probeState.uid);
+      }
+    } catch { /* 原文件仍缺失 */ }
+    if (AUTH_AUTO_RESTORED_PATH && !existsSync(AUTH_AUTO_RESTORED_PATH)) {
+      // 恢复出的快照也被删了：交给读取失败路径再处理（冷却期内不会重复恢复）
+      AUTH_PATH = AUTH_PINNED_PATH;
+      AUTH_AUTO_RESTORED_PATH = '';
+      memoryAuth = null;
+      authFileCache = null;
+      invalidateCatalogCache();
+      log('auto-restored auth snapshot disappeared; falling back to pinned path');
+    } else if (originalBack) {
+      AUTH_AUTO_RESTORED_PATH = '';
+      if (AUTH_PATH !== (AUTH_FILE_FOLLOW || AUTH_PINNED_PATH)) AUTH_PATH = AUTH_PINNED_PATH;
+      memoryAuth = null;
+      authFileCache = null;
+      invalidateCatalogCache();
+      log('pinned auth file is readable again; released auto-restored override');
+    }
+  }
   const followPath = AUTH_FILE_FOLLOW;
   if (!followPath || followPath === AUTH_PINNED_PATH) return;
   let stat;
@@ -2329,8 +2366,8 @@ async function syncAuthPathFollow() {
      * 不存在的路径读令牌。回到用户钉住的快照；若快照也没了，下一次读取会
      * 如实报“登录文件不存在”，而不是把旧 AUTH_PATH 留在内存里。
      */
-    if (AUTH_PATH !== AUTH_PINNED_PATH) {
-      AUTH_PATH = AUTH_PINNED_PATH;
+    if (AUTH_PATH !== authPinnedTarget()) {
+      AUTH_PATH = authPinnedTarget();
       memoryAuth = null;
       authFileCache = null;
       invalidateCatalogCache();
@@ -2390,7 +2427,7 @@ async function syncAuthPathFollow() {
       shouldFollow = true;
     }
   }
-  if (shouldFollow && AUTH_PATH !== followPath) {
+  if (shouldFollow && !AUTH_AUTO_RESTORED_PATH && AUTH_PATH !== followPath) {
     AUTH_PATH = followPath;
     memoryAuth = null;
     authFileCache = null;
@@ -2399,7 +2436,7 @@ async function syncAuthPathFollow() {
     log(followUid === AUTH_FOLLOW_UID && pinnedUid === followUid
       ? 'pinned snapshot is stale; following newer desktop login'
       : 'desktop switched account; following', followPath);
-  } else if (!shouldFollow && AUTH_PATH !== AUTH_PINNED_PATH) {
+  } else if (!shouldFollow && !AUTH_AUTO_RESTORED_PATH && AUTH_PATH !== AUTH_PINNED_PATH) {
     AUTH_PATH = AUTH_PINNED_PATH;
     memoryAuth = null;
     authFileCache = null;
@@ -2540,6 +2577,24 @@ async function readStoredAuth() {
   // 先确认"桌面端是否换号"：换号后必须立刻改读桌面登录文件，
   // 否则下面 memoryAuth/authFileCache 会继续供旧账号（issue #6）。
   await syncAuthPathFollow();
+  /*
+   * 凭证消失自动恢复：当前生效登录文件被删 / 读不出 / 解析坏了（客户端换号写到一半、
+   * 文件被误删），而上游存档里还有这个号的原始快照 —— 不用等人点「恢复」，这里直接
+   * 自动放回一份新快照并改读它。只有文件确实缺失/不可读时才动作；正常可读路径零开销。
+   */
+  let readPath = AUTH_PATH;
+  if (!existsSync(readPath)) {
+    const recovered = await autoRestoreMissingCredentials('auth-missing');
+    if (recovered) readPath = AUTH_PATH;
+  } else {
+    try {
+      const probeSt = statSync(readPath);
+      if (probeSt.size === 0) {
+        const recovered = await autoRestoreMissingCredentials('auth-empty');
+        if (recovered) readPath = AUTH_PATH;
+      }
+    } catch { /* stat 失败留给下方正常读取路径报错 */ }
+  }
   /** 重读前的身份：同一个文件内容被换号时，也要让账号相关的目录缓存失效。 */
   const previousAuth = memoryAuth || authFileCache?.auth || null;
   /*
@@ -2550,7 +2605,7 @@ async function readStoredAuth() {
   if (memoryAuth) {
     let fileChanged = false;
     try {
-      const st = statSync(AUTH_PATH);
+      const st = statSync(readPath);
       fileChanged = memoryAuth.authFileMtimeMs !== st.mtimeMs || memoryAuth.authFileSize !== st.size;
     } catch {
       fileChanged = true;
@@ -2562,13 +2617,29 @@ async function readStoredAuth() {
       return memoryAuth;
     }
   }
-  const stat = statSync(AUTH_PATH);
+  const stat = statSync(readPath);
   if (authFileCache && authFileCache.mtimeMs === stat.mtimeMs && authFileCache.size === stat.size) {
     return authFileCache.auth;
   }
-  const raw = JSON.parse(readFileSync(AUTH_PATH, 'utf8'));
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(readPath, 'utf8'));
+  } catch (e) {
+    // 文件内容坏了（写到一半 / 被截断 / 被别的程序覆盖成非 JSON）→ 尝试自动恢复再重读。
+    const recovered = await autoRestoreMissingCredentials('auth-unreadable', { forceSwitch: true });
+    if (recovered.length && AUTH_PATH !== readPath) return readStoredAuth();
+    throw e;
+  }
   const auth = raw.auth || {};
-  if (!auth.accessToken) throw new Error('login file has no accessToken; sign in to the WorkBuddy desktop app first');
+  if (!auth.accessToken) {
+    // 文件在但内容不完整（写到一半 / 被别的程序清空）→ 同样走一次自动恢复，再重读。
+    const recovered = await autoRestoreMissingCredentials('auth-incomplete', { forceSwitch: true });
+    if (recovered && AUTH_PATH !== readPath) {
+      readPath = AUTH_PATH;
+      return readStoredAuth();
+    }
+    throw new Error('login file has no accessToken; sign in to the WorkBuddy desktop app first');
+  }
   // 密钥选择以本文件为基准：机器上多客户端并存时，优先用"写这份登录文件的
   // build"。文件被另一个 build 重写过 → 已缓存的密钥失效，重新挑。
   wantedKeyId = fieldKeyIdOf(auth.accessToken) || fieldKeyIdOf(auth.refreshToken) || '';
@@ -3757,7 +3828,19 @@ async function sweepLoginArchive(force = false) {
     }
     let merged = 0;
     try { merged = consolidateArchiveDirs(); } catch { /* 存量合并失败不影响扫描 */ }
-    archiveSweepResult = { at: Date.now(), stored, scanned, degraded, merged };
+    /*
+     * 「凭证消失自动恢复」：这一轮扫描把仍然存在的登录文件存好后，紧接着检查
+     * 有没有账号在登录目录里已没有可用文件、但存档里还有未过期的原始快照 ——
+     * 有就自动放回新快照（绝不覆盖活动文件）。放在存档之后：先保全还活着的，再救丢了的。
+     */
+    let restored = 0;
+    let restoreSkipped = 0;
+    try {
+      const r = await autoRestoreMissingCredentials(`sweep:${force ? 'force' : 'throttled'}`);
+      restored = r.length;
+      restoreSkipped = (autoRestoreResult.skipped || 0);
+    } catch { /* 自动恢复失败不影响存档结果 */ }
+    archiveSweepResult = { at: Date.now(), stored, scanned, degraded, merged, restored, restoreSkipped };
     // 窗口在**完成时**推进：失败/提前返回都不会把 60 秒白白占掉
     archiveSweepAt = Date.now();
     return archiveSweepResult;
@@ -3908,7 +3991,7 @@ function listArchivedAccounts() {
       domain: String(meta.domain || ''),
       nickname: String(meta.nickname || ''),
       lastSeenAt: String(meta.lastSeenAt || ''),
-      latest: String(meta.latest || files.sort().at(-1) || ''),
+      latest: files.includes(String(meta.latest || '')) ? String(meta.latest) : (files.sort().at(-1) || ''),
       count: files.length,
       restoredAt: String(meta.restoredAt || ''),
       rebuiltAt: String(meta.rebuiltAt || ''),
@@ -4176,10 +4259,12 @@ function restoreArchivedLoginFile(key, file) {
  * 时也要走这条路 —— 那条分支拿到的文件名来自 `readdirSync`（可信），
  * 不该被"用户输入校验"重复拦一遍。
  */
-function restorePick(id, dir, pick) {
+function restorePick(id, dir, pick, opts = {}) {
   const source = join(dir, pick);
   if (!existsSync(source)) return { ok: false, error: `存档里没有这份文件：${pick}` };
-  const authDir = loginWriteDir();
+  // 自动恢复必须写回「刚刚发现缺失的那个登录目录」；手动恢复沿用原有优先级。
+  const explicitDir = String(opts.dir || '').trim();
+  const authDir = explicitDir && isAbsolute(explicitDir) && existsSync(explicitDir) ? explicitDir : loginWriteDir();
   if (!authDir) return { ok: false, error: '找不到登录目录' };
   const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '');
   const prefix = /workbuddy-desktop-ai/u.test(pick) ? 'workbuddy-desktop-ai' : 'workbuddy-desktop';
@@ -4187,14 +4272,196 @@ function restorePick(id, dir, pick) {
   if (ACTIVE_AUTH_NAMES.includes(name)) {
     return { ok: false, error: '拒绝覆盖客户端正在使用的活动登录文件' };
   }
+  /*
+   * 自动恢复可能因目录监听抖动在短时间内被触发多次（Windows ReadDirectoryChanges
+   * 对一个新文件会连发多条事件）。绝不能因此堆出一串同秒同名的 restored 副本：
+   * 同名就重试几次等下一毫秒，仍撞名则直接沿用已恢复的那一份。
+   */
+  const auto = opts.auto === true;
+  const target = join(authDir, name);
+  if (auto) {
+    const existing = newestAutoRestoredInDir(authDir, prefix);
+    if (existing) return { ok: true, path: existing, name: basename(existing), reused: true, auto: true };
+  }
+  if (existsSync(target)) {
+    if (auto) return { ok: true, path: target, name, reused: true, auto: true };
+  }
+  let finalName = name;
+  let finalTarget = target;
+  if (existsSync(target) && !auto) {
+    // 手动恢复同毫秒冲突：换一个带随机后缀的名字，不覆盖任何已有文件。
+    finalName = name.replace(/\.info$/u, `.${randomBytes(3).toString('hex')}.info`);
+    finalTarget = join(authDir, finalName);
+  }
   try {
-    copyFileSync(source, join(authDir, name));
+    copyFileSync(source, finalTarget);
   } catch (e) {
     return { ok: false, error: `恢复失败：${shortError(e?.message || e, 200)}` };
   }
+  if (auto) {
+    autoRestoreLastPath = finalTarget;
+    autoRestoreLastWriteAt = Date.now();
+  }
   writeArchiveMeta(id, { restoredAt: new Date().toISOString() });
-  log('archived login file restored', `${id} ${pick} -> ${name}`);
-  return { ok: true, path: join(authDir, name), name };
+  log('archived login file restored', `${id} ${pick} -> ${finalName}${auto ? ' (auto)' : ''}`);
+  return { ok: true, path: finalTarget, name: finalName, ...(auto ? { auto: true } : {}) };
+}
+
+/** 本进程刚为自动恢复写下的、仍然存在的快照（用于防抖去重，绝不碰用户/手动恢复的文件）。 */
+function newestAutoRestoredInDir(dir, prefix) {
+  const age = Date.now() - (autoRestoreLastWriteAt || 0);
+  const path = autoRestoreLastPath || '';
+  if (!path || age < 0 || age > 5_000) return '';
+  if (dirname(path).toLowerCase() !== String(dir || '').toLowerCase()) return '';
+  if (!basename(path).startsWith(`${prefix}.`) || !existsSync(path)) return '';
+  return path;
+}
+/** 本进程最近一次自动恢复写下的快照路径与时刻（防抖用）。 */
+let autoRestoreLastPath = '';
+let autoRestoreLastWriteAt = 0;
+
+/* ── 凭证消失自动恢复：登录目录里的账号没了 → 从存档自动放回新快照 ───────── */
+
+/** 最近一次自动恢复的时刻（按存档 key）：冷却期内同一个号不重复恢复，避免和外部删除/换号打架。 */
+const autoRestoreRecent = new Map();
+let autoRestorePending = null;
+/** 最近一轮自动恢复的摘要（诊断/测试用；不含令牌）。 */
+let autoRestoreResult = { at: 0, restored: 0, skipped: 0, reason: '', items: [] };
+
+/**
+ * 扫描登录目录，返回「现在就能解开、未过期」的登录文件条目。
+ * 只读，不写盘；解不开的文件（另一个 build 写的 / 写坏了）不算「这个号还在」。
+ */
+async function collectPresentLoginEntries() {
+  const out = [];
+  const seen = new Set();
+  for (const dir of loginScanDirs()) {
+    let names = [];
+    try { names = readdirSync(dir).filter((n) => n.endsWith('.info')); } catch { continue; }
+    for (const name of names) {
+      const path = join(dir, name);
+      let raw;
+      try { raw = JSON.parse(readFileSync(path, 'utf8')); } catch { continue; }
+      const field = raw?.auth?.accessToken;
+      if (!field) continue;
+      let access = '';
+      try { access = await openAuthField(field, 'accessToken'); } catch { continue; }
+      const claims = decodeJwt(access);
+      const userId = String(claims.sub || raw?.account?.uid || '');
+      const uin = String(raw?.account?.uin || '');
+      if (!userId && !uin) continue;
+      const expiresAt = Number(raw?.auth?.expiresAt || claims.exp * 1000 || 0);
+      // 已过期的快照不代表这个号当前可用（恢复它也救不回来），不算 present
+      if (expiresAt > 0 && expiresAt <= Date.now()) continue;
+      const key = `${userId}\0${uin}\0${path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ path, userId, account: uin, uin, usable: true });
+    }
+  }
+  return out;
+}
+
+/**
+ * 「凭证消失自动恢复」的 IO 编排（决策纯函数在 account-auto-restore.mjs）。
+ *
+ * 触发时机：
+ *   1. 自动存档守卫每轮扫描之后（启动 / 目录监听 / 轮询）；
+ *   2. readStoredAuth 发现当前生效登录文件缺失或内容不完整时。
+ *
+ * 只放回**存档里有、登录目录里已经没有可用文件**的账号；写回的是新文件名快照，
+ * 绝不覆盖活动登录文件。返回本次新恢复出的 `[{key, uid, path, name}]`。
+ */
+async function autoRestoreMissingCredentials(reason = 'sweep', opts = {}) {
+  if (!loginArchiveAutoEnabled()) return [];
+  if (autoRestorePending) return autoRestorePending;
+  const run = (async () => {
+    await new Promise((r) => setImmediate(r));
+    const archived = listArchivedAccounts();
+    if (!archived.length) return [];
+    let present = [];
+    try { present = await collectPresentLoginEntries(); } catch { present = []; }
+    // 当前读取目标（AUTH_PATH）若已确定不可用（缺失 / 空 / 坏 JSON），它即使有同 uid 的旧可用快照
+    // 也不算「这个号还在」—— 否则 forceSwitch 永远不会触发恢复。
+    if (opts.forceSwitch === true) present = present.filter((p) => String(p.path || '').toLowerCase() !== String(AUTH_PATH || '').toLowerCase());
+    const recent = Object.fromEntries(autoRestoreRecent.entries());
+    const now = Date.now();
+    const wantUid = String(memoryAuth?.userId || authFileCache?.auth?.userId || '');
+    const force = opts.forceSwitch === true && Boolean(wantUid);
+    // 强制切换场景：当前读取目标所属的账号不可用（文件坏了）。它若不在 present 里，就优先恢复它。
+    const forceRow = force && !present.some((p) => String(p.userId || '') === wantUid)
+      ? archived.find((a) => String(a.uid || '') === wantUid && a.verified !== false && a.latest && a.expired !== true)
+      : null;
+    let targets = pickAutoRestoreTargets({
+      archived,
+      present: force ? present.filter((p) => String(p.userId || '') !== wantUid) : present,
+      recent,
+      now,
+      cooldownMs: AUTO_RESTORE_COOLDOWN_MS,
+    });
+    if (forceRow && !(Number(recent[forceRow.key]) > 0 && now - Number(recent[forceRow.key]) < AUTO_RESTORE_COOLDOWN_MS)
+      && !targets.some((t) => t.key === forceRow.key)) {
+      targets = [{ key: forceRow.key, uid: String(forceRow.uid || ''), uin: String(forceRow.uin || ''), latest: String(forceRow.latest), reason: 'current-unreadable' }, ...targets];
+    }
+    if (!targets.length) return [];
+    // 恢复写回：优先当前生效登录文件所在目录（它刚被删时目录通常还在），否则 loginWriteDir()。
+    let targetDir = '';
+    try {
+      const curDir = dirname(AUTH_PINNED_PATH);
+      if (curDir && isAbsolute(curDir) && existsSync(curDir)) targetDir = curDir;
+    } catch { /* 用默认 */ }
+    const restored = [];
+    for (const target of targets) {
+      const dir = join(ACCOUNT_ARCHIVE_DIR, target.key);
+      const pick = target.latest || '';
+      if (!pick) continue;
+      const res = restorePick(target.key, dir, pick, { auto: true, ...(targetDir ? { dir: targetDir } : {}) });
+      autoRestoreRecent.set(target.key, Date.now());
+      if (res.ok && res.path) {
+        restored.push({ key: target.key, uid: target.uid, path: res.path, name: res.name || basename(res.path), reused: res.reused === true });
+      }
+    }
+    // 清理过期冷却记录，避免 Map 无限增长
+    for (const [k, t] of autoRestoreRecent) {
+      if (now - t > AUTO_RESTORE_COOLDOWN_MS * 4) autoRestoreRecent.delete(k);
+    }
+    if (restored.length) {
+      const currentUid = String(memoryAuth?.userId || authFileCache?.auth?.userId || '');
+      const currentUsable = (() => {
+        try {
+          const st = statSync(AUTH_PATH);
+          return st.size > 0;
+        } catch { return false; }
+      })();
+      let applyPath = force ? null : chooseAuthPathAfterAutoRestore({
+        restored: restored.map((r) => ({ key: r.key, uid: r.uid, path: r.path })),
+        currentPath: AUTH_PATH,
+        currentUid,
+        currentUsable,
+      });
+      if (force) {
+        const hit = restored.find((r) => r.uid === currentUid) || (forceRow ? restored.find((r) => r.key === forceRow.key) : null) || restored[0];
+        if (hit) applyPath = { path: hit.path, uid: hit.uid };
+      }
+      if (applyPath) {
+        AUTH_PATH = applyPath.path;
+        AUTH_AUTO_RESTORED_PATH = applyPath.path;
+        memoryAuth = null;
+        authFileCache = null;
+        try { invalidateCatalogCache(); } catch { /* 目录缓存清理失败不影响恢复 */ }
+        log('auth credential missing; auto-restored from archive', applyPath.path);
+      }
+      log('auto-restored archived login snapshots', reason, restored.map((r) => r.key).join(', '));
+    }
+    autoRestoreResult = { at: Date.now(), restored: restored.length, skipped: targets.length - restored.length, reason, items: restored.map((r) => ({ key: r.key, uid: r.uid, path: r.path })) };
+    return restored;
+  })();
+  autoRestorePending = run;
+  try {
+    return await run;
+  } finally {
+    if (autoRestorePending === run) autoRestorePending = null;
+  }
 }
 
 /**
@@ -15921,6 +16188,14 @@ if (url.pathname === '/v1/quota') {
           scanned: archiveSweepResult.scanned,
           degraded: archiveSweepResult.degraded || 0,
           merged: archiveSweepResult.merged || 0,
+          restored: archiveSweepResult.restored || 0,
+          autoRestore: {
+            at: autoRestoreResult.at ? new Date(autoRestoreResult.at).toISOString() : '',
+            restored: autoRestoreResult.restored || 0,
+            skipped: autoRestoreResult.skipped || 0,
+            reason: autoRestoreResult.reason || '',
+            items: (autoRestoreResult.items || []).map((i) => ({ key: i.key, uid: i.uid })),
+          },
           accounts: listArchivedAccounts(),
         });
       }
@@ -15935,6 +16210,7 @@ if (url.pathname === '/v1/quota') {
           scanned: result.scanned,
           degraded: result.degraded || 0,
           merged: result.merged || 0,
+          restored: result.restored || 0,
           accounts: listArchivedAccounts(),
         });
       }
