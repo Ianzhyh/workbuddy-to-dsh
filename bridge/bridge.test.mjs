@@ -156,7 +156,13 @@ async function startBridge(env = {}, opts = {}) {
         WORKBUDDY_HOST: '127.0.0.1',
         WORKBUDDY_PORT: String(port),
         WORKBUDDY_LOCAL_TOKEN: TOKEN,
+        WORKBUDDY_AUTH_DIR: dir,
         WORKBUDDY_AUTH_FILE: authFile,
+        // 数据目录与自动换号默认隔离：避免读取本机 .env 的 WORKBUDDY_ACCOUNT_FAILOVER_AFTER 或污染 ~/.workbuddy-bridge/rate-state.json。
+        WORKBUDDY_DATA_DIR: join(dir, 'data'),
+        WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '0',
+        // 计费网关隔离：测试用假令牌（fake-access-token）绝不该打到真实的 https://www.codebuddy.cn 吃 5 秒超时。
+        WORKBUDDY_BILLING_BASE: env.CODEBUDDY_ENDPOINT || 'http://127.0.0.1:1',
         // 凭据库必须隔离：否则测试会读到本机真实的插件登录凭据（/health 不再是 503）。
         WORKBUDDY_CREDENTIAL_DIR: join(dir, 'credentials'),
         WORKBUDDY_USAGE_FILE: join(dir, 'usage.jsonl'),
@@ -5741,6 +5747,7 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
   let bridge3 = null;
   let bridge4 = null;
   let bridge5 = null;
+  let bridge5b = null;
   let bridge6 = null;
   let bridgeFollow = null;
   let bridgeLegacyFollow = null;
@@ -5842,11 +5849,10 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
       assert.equal(refreshes, 1, '1 小时有效期内不应再次刷新');
     }
 
-    // ⑥b 来源=plugin，但用户在桌面客户端换号：桥必须跟随桌面（issue #6 的残留形态）
+    // ⑥b 来源=plugin（独立会话）：桌面客户端换号或退出绝不能把来源劫持回 desktop
     if (storeMode !== 'memory') {
       const followPath = join(credRoot, 'desktop-follow.info');
       writeFileSync(followPath, JSON.stringify(authFileFor('uid-1')));
-      // 模拟「用户在桌面文件最后一次写入之后才选择插件来源」：此刻不该抢桌面
       writeFileSync(join(credDir, 'source.json'), JSON.stringify({
         source: 'plugin',
         updatedAt: new Date(Date.now() + 60_000).toISOString(),
@@ -5858,26 +5864,17 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
       }, { auth: authFileFor('uid-1') });
       const health = async () => (await fetch(`${bridgeFollow.baseUrl}/health`, { headers: auth })).json();
       const before = await health();
-      assert.equal(before.auth?.source, 'plugin', '来源偏好仍是 plugin（上一步登录造成）');
+      assert.equal(before.auth?.source, 'plugin', '显式 plugin 来源应保持 plugin');
       assert.equal(before.auth?.userId, 'uid-1');
 
       writeFileSync(followPath, JSON.stringify(authFileFor('uid-new')));
-      let after = null;
-      const deadlineFollow = Date.now() + 10_000;
-      while (Date.now() < deadlineFollow) {
-        after = await health().catch(() => null);
-        if (after?.auth?.userId === 'uid-new' && after?.auth?.source === 'desktop') break;
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      assert.equal(after?.auth?.userId, 'uid-new', '桌面换号后桥必须改读桌面，而不是继续用旧插件账号');
-      assert.equal(after?.auth?.source, 'desktop', '桌面换号是更新的用户意图：来源应从 plugin 跟随到 desktop');
-      assert.equal(after?.authFollow, true);
+      await new Promise((r) => setTimeout(r, 600));
+      const after = await health();
+      assert.equal(after?.auth?.source, 'plugin', '显式 plugin 模式下桌面换号绝不能劫持来源回 desktop');
+      assert.equal(after?.auth?.userId, 'uid-1', '显式 plugin 模式下桌面换号不得改变当前插件账号');
     }
 
-    /*
-     * ⑥c 旧 source.json（没有 desktopUid 基线）但桌面文件在选择之后被重写：
-     * 升级后第一次就要跟上用户刚做的换号，不能要求再换一次。
-     */
+    // ⑥c 旧 source.json=plugin 同样保持 plugin，不再因桌面文件晚于 updatedAt 而被抢回 desktop
     if (storeMode !== 'memory') {
       const legacyFollow = join(credRoot, 'legacy-follow.info');
       writeFileSync(legacyFollow, JSON.stringify(authFileFor('legacy-desktop-new')));
@@ -5889,18 +5886,10 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
         ...sharedEnv,
         WORKBUDDY_AUTH_FILE_FOLLOW: legacyFollow,
       }, { auth: authFileFor('legacy-desktop-old') });
-      let legacy = null;
-      const deadlineLegacy = Date.now() + 10_000;
-      while (Date.now() < deadlineLegacy) {
-        legacy = await (await fetch(`${bridgeLegacyFollow.baseUrl}/health`, { headers: auth })).json().catch(() => null);
-        if (legacy?.auth?.userId === 'legacy-desktop-new' && legacy?.auth?.source === 'desktop') break;
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      assert.equal(legacy?.auth?.userId, 'legacy-desktop-new',
-        '旧 source.json 没有基线时，桌面文件更新于选择时刻 → 应跟随桌面；输出：\n'
-        + bridgeLegacyFollow.out()
-        + '\nsource.json=' + readFileSync(join(credDir, 'source.json'), 'utf8'));
-      assert.equal(legacy?.auth?.source, 'desktop');
+      await new Promise((r) => setTimeout(r, 400));
+      const legacy = await (await fetch(`${bridgeLegacyFollow.baseUrl}/health`, { headers: auth })).json();
+      assert.equal(legacy?.auth?.source, 'plugin', '旧 source.json=plugin 也不得被桌面文件覆写劫持');
+      assert.equal(legacy?.auth?.userId, 'uid-1');
     }
 
     // ⑦ auto：桌面端可用时仍然优先桌面端（老行为不变）
@@ -5926,9 +5915,9 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
     assert.equal(sourcePin.effective.source, 'desktop');
 
     /*
-     * ⑨ 同账号双凭据互通：桌面 JWT 的 sub = 插件 uid，桌面端 401 后必须自动
-     * 接管到插件凭据，且请求身份切到 WorkBuddy。memory 模式下另一个进程没有
-     * 插件凭据（设计如此），这条只在能落盘的 Windows 跑。
+     * ⑨ 同账号双凭据：
+     *   - auto 模式下，桌面 JWT sub = 健康插件 uid → 直接优先走独立插件凭据（避免桌面退出吊销波及）；
+     *   - 显式 WORKBUDDY_CREDENTIAL_SOURCE=desktop 时先试桌面凭据，桌面 401 后自动接管到同账号插件凭据。
      */
     if (storeMode !== 'memory') {
       const sameAuth = {
@@ -5943,9 +5932,18 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
       const sourceSame = await (await fetch(`${bridge5.baseUrl}/v1/auth/source`, { headers: auth })).json();
       assert.equal(sourceSame.desktop.available, true);
       assert.equal(sourceSame.sameAccount, true, '桌面 JWT sub 与插件 uid 相同时必须识别为同一账号');
-      assert.equal(sourceSame.effective.source, 'desktop', 'auto 仍先走桌面端');
+      assert.equal(sourceSame.effective.source, 'plugin', 'auto 下同 uid 存在健康插件凭据时应直接优先走独立插件凭据');
       assert.equal((await chat(bridge5.baseUrl)).status, 200);
-      assert.ok(chatAuths.some((a) => a === `Bearer ${desktopJwtForSameAccount}`), '必须先尝试桌面凭据');
+      assert.match(String(chatAuths.at(-1) || ''), /^Bearer plugin-access-/, 'auto 下同账号请求直接走插件凭据');
+      assert.equal(chatHeaders.at(-1)['x-ide-type'], 'WorkBuddy');
+
+      // ⑨b 显式 desktop 仍先尝试桌面凭据，遇到 401 时同账号自动接管到插件凭据
+      const beforeCount = chatAuths.length;
+      bridge5b = await startBridge({ ...sharedEnv, WORKBUDDY_CREDENTIAL_SOURCE: 'desktop' }, { auth: sameAuth });
+      const sourceDesktopSame = await (await fetch(`${bridge5b.baseUrl}/v1/auth/source`, { headers: auth })).json();
+      assert.equal(sourceDesktopSame.effective.source, 'desktop', '显式 desktop 时仍以桌面为首选');
+      assert.equal((await chat(bridge5b.baseUrl)).status, 200);
+      assert.ok(chatAuths.slice(beforeCount).some((a) => a === `Bearer ${desktopJwtForSameAccount}`), '显式 desktop 必须先尝试桌面凭据');
       assert.match(String(chatAuths.at(-1) || ''), /^Bearer plugin-access-/, '桌面端 401 后必须自动接管到同账号插件凭据');
       assert.equal(chatHeaders.at(-1)['x-ide-type'], 'WorkBuddy', '接管后身份头要切到插件来源');
     }
@@ -5972,11 +5970,11 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
       assert.equal(chatHeaders.at(-1)['x-ide-type'], 'WorkBuddy');
     }
   } finally {
-    for (const b of [bridge1, bridge2, bridge3, bridge4, bridge5, bridge6, bridgeFollow, bridgeLegacyFollow]) {
+    for (const b of [bridge1, bridge2, bridge3, bridge4, bridge5, bridge5b, bridge6, bridgeFollow, bridgeLegacyFollow]) {
       if (b) { try { await b.stop(); } catch { /* 忽略 */ } }
     }
     try { await stub.close(); } catch { /* 忽略 */ }
-    for (const b of [bridge1, bridge2, bridge3, bridge4, bridge5, bridge6, bridgeFollow, bridgeLegacyFollow]) {
+    for (const b of [bridge1, bridge2, bridge3, bridge4, bridge5, bridge5b, bridge6, bridgeFollow, bridgeLegacyFollow]) {
       if (b) { try { rmSync(b.dir, { recursive: true, force: true }); } catch { /* 忽略 */ } }
     }
     rmSync(credRoot, { recursive: true, force: true });

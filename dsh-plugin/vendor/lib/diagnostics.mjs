@@ -18,7 +18,7 @@ import {
 import { inspectClientInstalls } from './find-workbuddy.mjs';
 import config from '../config.mjs';
 import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readHiddenAccountMeta, readState, writeState } from './state.mjs';
-import { isEntryHidden, planAccountVisibility } from './account-visibility.mjs';
+import { hiddenTokenMatchesEntry, isEntryHidden, planAccountVisibility } from './account-visibility.mjs';
 import { applyAccountVisibilityPlan } from './state.mjs';
 import { describeConfigCheck, validateConfigEnv } from './config-schema.mjs';
 import { readDshStatus, bundleHealth, isCoreBundle } from './dsh.mjs';
@@ -921,6 +921,183 @@ export function mergeArchivedAccounts(liveAccounts, archivedEntries, aliases = {
       expired: entry.expired === true || (expiresAt > 0 && expiresAt <= Date.now()),
       verified: entry.verified !== false,
       archivedOnly: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * 将桥里的插件 OAuth 凭据与桌面账号列表按 `uid` 合并为统一账号视图（纯函数，无 IO）。
+ *
+ * 规则：
+ *   1. 同 `uid` 同时有桌面 `.info` 与健康插件 OAuth 凭据时：
+ *      - 合并为同一行，标 `hasDesktop:true`、`hasPlugin:true`、`preferredSource:'plugin'`；
+ *      - 即使桌面 `.info` 已过期/被登出吊销，只要独立插件凭据仍未过期，该行保持 `usable:true`、
+ *        并用插件凭据的 `expiresAt` / `remainingMs` 参与自动换号排序与选号；
+ *   2. 仅存在于插件凭据（桌面登录目录无 `.info`）的账号：
+ *      - 生成完整一等账号行（`name: 'plugin:<uid>'`），同样支持余额、健康态、别名（按归档 uin 或 uid）、
+ *        拖拽排序、隐藏、免重启热切与自动换号；
+ *   3. 按自定义顺序 `order` 对整张合并后的列表统一排序。
+ *
+ * @param {any[]} desktopAccounts `listAccounts().accounts`
+ * @param {any[]} pluginCredentials 桥 `GET /v1/auth/credentials` 的 `credentials[]`
+ * @param {{
+ *   activeSource?: string,
+ *   activePluginUid?: string,
+ *   aliases?: Record<string, string>,
+ *   order?: string[],
+ *   hidden?: string[],
+ *   archiveEntries?: any[],
+ *   now?: number,
+ * }} [opts]
+ * @returns {any[]}
+ */
+export function mergePluginAccounts(desktopAccounts, pluginCredentials, opts = {}) {
+  const {
+    activeSource = '',
+    activePluginUid = '',
+    aliases = {},
+    order = [],
+    hidden = [],
+    archiveEntries = [],
+    now = Date.now(),
+  } = opts || {};
+  const desktop = Array.isArray(desktopAccounts) ? desktopAccounts.map((a) => ({ ...a })) : [];
+  const plugins = Array.isArray(pluginCredentials) ? pluginCredentials.filter((c) => c && c.uid) : [];
+  const hiddenList = Array.isArray(hidden) ? hidden : [];
+  const archiveByUid = new Map();
+  for (const row of Array.isArray(archiveEntries) ? archiveEntries : []) {
+    const uid = String(row?.uid || '').trim();
+    if (uid && !archiveByUid.has(uid)) archiveByUid.set(uid, row);
+  }
+  const pluginByUid = new Map();
+  for (const c of plugins) {
+    const uid = String(c.uid || '').trim();
+    if (uid && !pluginByUid.has(uid)) pluginByUid.set(uid, c);
+  }
+  const parseTs = (v) => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    const ms = Date.parse(String(v || ''));
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const isPluginEff = (uid, activeFlag) => activeSource === 'plugin'
+    && (activePluginUid ? String(activePluginUid) === String(uid) : activeFlag === true);
+
+  const seenUids = new Set();
+  const out = [];
+  for (const a of desktop) {
+    const uid = String(a.userId || '').trim();
+    if (uid) seenUids.add(uid);
+    const plugin = uid ? pluginByUid.get(uid) : null;
+    a.hasDesktop = true;
+    a.desktopSelected = a.active === true;
+    if (plugin) {
+      const pExp = parseTs(plugin.expiresAt);
+      const pRemaining = pExp > 0 ? pExp - now : null;
+      const pFresh = !(pExp > 0 && pExp <= now);
+      const pRegion = plugin.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(plugin.domain || a.domain || ''))
+        ? 'global'
+        : 'cn';
+      a.hasPlugin = true;
+      a.pluginUid = uid;
+      a.pluginRegion = pRegion;
+      a.pluginActive = plugin.active === true;
+      a.pluginExpiresAt = pExp;
+      a.pluginRemainingMs = pRemaining;
+      a.pluginExpired = !pFresh;
+      a.preferredSource = pFresh ? 'plugin' : 'desktop';
+      if (!a.nickname && plugin.nickname) a.nickname = String(plugin.nickname);
+      if (pFresh) {
+        a.desktopUsable = a.usable === true;
+        a.desktopExpiresAt = Number(a.expiresAt) || 0;
+        a.desktopRemainingMs = a.remainingMs;
+        const desktopExpired = (typeof a.remainingMs === 'number' && a.remainingMs <= 0)
+          || (Number(a.expiresAt) > 0 && Number(a.expiresAt) <= now);
+        if (!a.usable || desktopExpired) {
+          a.usable = true;
+          a.error = '';
+          if (pExp > 0) {
+            a.expiresAt = pExp;
+            a.remainingMs = pExp - now;
+          }
+        }
+      }
+      if (activeSource === 'plugin') {
+        a.active = isPluginEff(uid, plugin.active === true);
+        if (a.active) a.effectiveSource = 'plugin';
+      } else if (a.active) {
+        a.effectiveSource = activeSource || 'desktop';
+      }
+    } else {
+      a.hasPlugin = false;
+      a.preferredSource = 'desktop';
+      if (activeSource === 'plugin') a.active = false;
+      else if (a.active) a.effectiveSource = activeSource || 'desktop';
+    }
+    out.push(a);
+  }
+
+  for (const c of plugins) {
+    const uid = String(c.uid || '').trim();
+    if (!uid || seenUids.has(uid)) continue;
+    seenUids.add(uid);
+    const arch = archiveByUid.get(uid) || null;
+    const uin = String(arch?.uin || '').trim();
+    const region = c.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(c.domain || '')) ? 'global' : 'cn';
+    const domain = String(c.domain || (region === 'global' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'));
+    const exp = parseTs(c.expiresAt);
+    const updated = parseTs(c.updatedAt);
+    const name = `plugin:${uid}`;
+    const aliasKey = uin || uid;
+    const alias = String(aliases?.[aliasKey] || aliases?.[uin] || aliases?.[uid] || aliases?.[name] || '').trim();
+    const entryStub = { name, fileName: name, path: '' };
+    const hiddenToken = hiddenList.find((t) => hiddenTokenMatchesEntry(t, entryStub)) || '';
+    const active = isPluginEff(uid, c.active === true);
+    out.push({
+      name,
+      fileName: name,
+      path: '',
+      dir: '',
+      source: 'plugin',
+      hasDesktop: false,
+      hasPlugin: true,
+      pluginUid: uid,
+      pluginRegion: region,
+      pluginActive: c.active === true,
+      pluginExpiresAt: exp,
+      pluginRemainingMs: exp > 0 ? exp - now : null,
+      pluginExpired: exp > 0 && exp <= now,
+      preferredSource: 'plugin',
+      effectiveSource: active ? 'plugin' : '',
+      desktopSelected: false,
+      active,
+      usable: true,
+      account: uin || uid,
+      domain,
+      region,
+      enterpriseId: String(c.enterpriseId || ''),
+      encrypted: true,
+      expiresAt: exp,
+      remainingMs: exp > 0 ? exp - now : 0,
+      modifiedAt: updated,
+      nickname: String(c.nickname || arch?.nickname || ''),
+      userId: uid,
+      aliasKey,
+      alias,
+      hidden: Boolean(hiddenToken),
+      hiddenKey: hiddenToken,
+      sameAccount: 1,
+    });
+  }
+
+  const rank = new Map((Array.isArray(order) ? order : []).map((n, i) => [String(n), i]));
+  if (rank.size > 0) {
+    const idx = new Map(out.map((a, i) => [a, i]));
+    out.sort((x, y) => {
+      const rx = rank.has(x.name) ? rank.get(x.name) : Number.MAX_SAFE_INTEGER;
+      const ry = rank.has(y.name) ? rank.get(y.name) : Number.MAX_SAFE_INTEGER;
+      if (rx !== ry) return rx - ry;
+      return (idx.get(x) || 0) - (idx.get(y) || 0);
     });
   }
   return out;

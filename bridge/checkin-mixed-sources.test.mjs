@@ -57,7 +57,13 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
     /* 把可能的前缀 `async ` 一起带上：否则 async 函数被取成普通函数，
        里面的 await 会在 new Function 里直接抛错（本用例踩过）。 */
     if (src.slice(Math.max(0, at - 6), at) === 'async ') at -= 6;
-    let i = src.indexOf('{', at);
+    let p = src.indexOf('(', at);
+    let pDepth = 0;
+    for (; p < src.length; p += 1) {
+      if (src[p] === '(') pDepth += 1;
+      else if (src[p] === ')') { pDepth -= 1; if (pDepth === 0) break; }
+    }
+    let i = src.indexOf('{', p + 1);
     let depth = 0;
     for (; i < src.length; i += 1) {
       if (src[i] === '{') depth += 1;
@@ -69,7 +75,9 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
   const now = Date.now();
   const desktop = [
     // 桌面凭据的形状：access（不是 accessToken）+ expiresAt（毫秒）
-    { source: 'desktop', userId: 'uid-cn-desktop', nickname: '桌面国内号', access: 't-desktop', domain: 'www.workbuddy.cn', expiresAt: now + 86_400_000 },
+    { source: 'desktop', userId: 'uid-cn-desktop', nickname: '桌面国内号', uin: '3301001', access: 't-desktop', domain: 'www.workbuddy.cn', expiresAt: now + 86_400_000 },
+    // 另一个同 uid 桌面号：它的插件凭据已过期，去重时应回退到这份健康桌面凭据
+    { source: 'desktop', userId: 'uid-cn-desktop-fallback', nickname: '桌面兜底号', access: 't-desktop-fallback', domain: 'www.workbuddy.cn', expiresAt: now + 86_400_000 },
     // 已过期的桌面凭据：不该被打上游（签到路径不会刷新令牌）
     { source: 'desktop', userId: 'uid-desktop-expired', nickname: '过期桌面号', access: 't-old', expiresAt: now - 1000 },
     // 缺 access 的坏条目
@@ -78,39 +86,65 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
   const plugin = [
     // 只在插件里登录过、桌面目录没有痕迹的那种（issue #34 的核心）
     { uid: 'uid-cn-plugin', nickname: '插件国内号', accessToken: 't-plugin', domain: 'www.workbuddy.cn', expiresAtMs: now + 86_400_000 },
-    // 与桌面同一个号：必须去重，且优先桌面那份
-    { uid: 'uid-cn-desktop', nickname: '插件里的同名号', accessToken: 't-plugin-dup', expiresAtMs: now + 86_400_000 },
+    // 与桌面同一个号且插件健康：必须去重，且优先独立插件 OAuth 会话（防桌面登出吊销波及）
+    { uid: 'uid-cn-desktop', nickname: '插件里的同名号', accessToken: 't-plugin-dup', domain: 'www.workbuddy.cn', expiresAtMs: now + 86_400_000 },
+    // 与桌面同一个号但插件已过期：必须回退到桌面凭据
+    { uid: 'uid-cn-desktop-fallback', nickname: '过期插件同名号', accessToken: 't-plugin-expired', domain: 'www.workbuddy.cn', expiresAtMs: now - 1000 },
     // 已过期的插件凭据
     { uid: 'uid-expired', nickname: '过期号', accessToken: 't-old', expiresAtMs: now - 1000 },
     // 没有 accessToken 的坏条目
     { uid: 'uid-no-token', nickname: '无令牌' },
   ];
 
-  const code = [grab('pluginAccountShape'), grab('checkinAccountList'), 'return checkinAccountList;'].join('\n');
+  const code = [
+    grab('isPluginCredentialHealthy'),
+    grab('pluginAccountShape'),
+    grab('checkinAccountList'),
+    'return checkinAccountList;',
+  ].join('\n');
   /*
    * checkinAccountList 是 async 函数，而 new Function 的函数体默认不是 async
    * —— 直接 return 它会在调用时抛「await is only valid in async functions」。
    * 包一层 async IIFE，函数体里就能正常 await；IIFE 内**调用**它再返回结果。
    */
-  const factory = new Function('safeLocalAccounts', 'safePluginAccounts',
-    'return (async () => {\n' + code.replace('return checkinAccountList;', '') + '\nreturn checkinAccountList();\n})();');
-  const accounts = await factory(async () => desktop, async () => plugin);
+  const factory = new Function(
+    'safeLocalAccounts',
+    'safePluginAccounts',
+    'healthStore',
+    'accountHealthKey',
+    'decodeJwt',
+    'shouldClearHealthForNewCredential',
+    'return (async () => {\n' + code.replace('return checkinAccountList;', '') + '\nreturn checkinAccountList();\n})();',
+  );
+  const accounts = await factory(
+    async () => desktop,
+    async () => plugin,
+    { accounts: {} },
+    (r, u) => `${r}:${u}`,
+    () => ({}),
+    () => false,
+  );
 
   const keys = accounts.map((a) => a.userId);
   console.log('checkinAccountList =', JSON.stringify(keys));
 
   assert.ok(keys.includes('uid-cn-plugin'),
     '插件 OAuth 账号必须出现在签到清单里（issue #34）。实际：' + JSON.stringify(keys));
-  assert.ok(keys.includes('uid-cn-desktop'), '桌面账号仍要在列');
+  assert.ok(keys.includes('uid-cn-desktop'), '双凭据账号仍要在列');
+  assert.ok(keys.includes('uid-cn-desktop-fallback'), '插件过期时同号桌面兜底要在列');
   assert.ok(!keys.includes('uid-expired'), '已过期的插件凭据不该被打上游');
   assert.ok(!keys.includes('uid-no-token'), '没有 accessToken 的条目要跳过');
   assert.ok(!keys.includes('uid-desktop-expired'), '已过期的桌面凭据不该被打上游');
   assert.ok(!keys.includes('uid-desktop-no-access'), '缺 access 的桌面条目要跳过');
 
-  /* 去重：同一 uid 只出现一次，且用桌面那份 */
+  /* 去重：同一 uid 只出现一次；健康插件优先（并保留桌面 uin），插件过期则回退桌面 */
   assert.equal(keys.filter((k) => k === 'uid-cn-desktop').length, 1, '同一 uid 必须只出现一次');
   const dup = accounts.find((a) => a.userId === 'uid-cn-desktop');
-  assert.equal(dup.access, 't-desktop', '同号去重时必须优先桌面凭据（插件那份可能已过期）');
+  assert.equal(dup.access, 't-plugin-dup', '同号去重时应优先健康的独立插件 OAuth 凭据');
+  assert.equal(dup.uin, '3301001', '同号优先插件时应顺手继承桌面 uin 以便对齐别名');
+
+  const fallback = accounts.find((a) => a.userId === 'uid-cn-desktop-fallback');
+  assert.equal(fallback.access, 't-desktop-fallback', '同号插件凭据过期时必须自动回退到健康桌面凭据');
 
   /*
    * 形状统一：插件来源必须被转成 userId / access，

@@ -107,7 +107,9 @@ try {
    */
   const VENDOR_ALLOWED = new Set([
     'dsh-plugin/vendor/lib/failover.mjs',
-  'dsh-plugin/vendor/lib/env-file.mjs',
+    'dsh-plugin/vendor/lib/account-health.mjs',
+    'dsh-plugin/vendor/lib/account-visibility.mjs',
+    'dsh-plugin/vendor/lib/env-file.mjs',
     'dsh-plugin/vendor/lib/log-rotate.mjs',
     /*
      * 用量上限的共享规则。插件宿主入口**静态 import** 它（`../vendor/lib/limits.mjs`），

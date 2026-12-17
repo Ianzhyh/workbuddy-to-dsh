@@ -39,6 +39,7 @@ export const CONSOLE_API_ALLOWLIST = {
   '/account/archive': ['GET', 'POST'],
   '/account/restore': ['POST'],
   '/account/rebuild': ['POST'],
+  '/account/safe-switch': ['GET', 'POST'],
   '/probe': ['POST'],
   '/probe-results': ['GET', 'POST', 'DELETE'],
   '/checkin': ['GET', 'POST'],

@@ -1277,3 +1277,52 @@ test('自动恢复不影响别的账号：登录目录里还有别的可用账�
     ws.cleanup();
   }
 });
+
+test('多插件账号同秒批量重建：每个账号产出独立 .rebuild-<uid8> 文件，不互相覆盖', async () => {
+  const ws = workspace();
+  const credKey = randomBytes(32);
+  const uidA = 'aaaa1111-0000-0000-0000-000000000001';
+  const uidB = 'bbbb2222-0000-0000-0000-000000000002';
+  const now = Date.now();
+  // 先放一个别的登录文件让目录初始化
+  writeFileSync(join(ws.authDir, 'workbuddy-desktop.info'), JSON.stringify({
+    auth: { accessToken: jwt('cccc3333-0000-0000-0000-000000000003'), refreshToken: 'r', domain: 'www.workbuddy.cn', expiresAt: now + 86_400_000 },
+    account: { uid: 'cccc3333-0000-0000-0000-000000000003' },
+  }));
+  for (const uid of [uidA, uidB]) {
+    const cred = {
+      uid,
+      accessToken: jwt(uid, { iss: 'https://www.workbuddy.cn/auth/realms/copilot' }),
+      refreshToken: jwt(uid, { typ: 'Offline' }),
+      expiresAtMs: now + 86_400_000,
+      region: 'cn',
+      domain: 'www.workbuddy.cn',
+      nickname: `user-${uid.slice(0, 4)}`,
+      updatedAt: new Date(now).toISOString(),
+    };
+    writeFileSync(join(ws.credDir, `${credentialFileFor(uid, uid)}.cred`), sealCredential(cred, credKey));
+  }
+  const bridge = await startBridge({
+    authDir: ws.authDir, authFileName: 'workbuddy-desktop.info',
+    archiveDir: ws.archiveDir, credDir: ws.credDir, credKey,
+    extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_AUTO: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0', WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0' },
+  });
+  try {
+    const res = await fetch(`${bridge.baseUrl}/v1/accounts/rebuild`, {
+      method: 'POST', headers: auth, body: JSON.stringify({}), signal: AbortSignal.timeout(15000),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    const okRows = (body.results || []).filter((r) => r.ok);
+    assert.equal(okRows.length, 2, `两个插件账号都必须重建成功，实际：${JSON.stringify(body)}`);
+    const paths = new Set(okRows.map((r) => r.path));
+    assert.equal(paths.size, 2, `同秒批量重建不能撞名覆盖，实际路径：${JSON.stringify([...paths])}`);
+    for (const row of okRows) {
+      assert.equal(existsSync(row.path), true, `重建文件必须存在：${row.path}`);
+      assert.ok(row.path.includes(`.rebuild-${row.uid.slice(0, 8)}-`), `文件名应含 uid 前缀：${row.path}`);
+    }
+  } finally {
+    await bridge.stop();
+    ws.cleanup();
+  }
+});

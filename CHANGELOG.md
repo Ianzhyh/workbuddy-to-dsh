@@ -21,6 +21,13 @@
 
 ### Added
 
+- **客户端退出不再拖垮桥凭据：同账号独立插件 OAuth 优先 + 统一账号热切 + 桌面免吊销换号**：
+  经对 WorkBuddy 5.13.1 客户端实证排查，客户端点击「退出登录」会主动向服务端发送 `POST /v2/plugin/auth/logout`（`revokeServerSession: true`）吊销桌面会话并清理本地 `.info` 文件。本次从会话隔离、统一调度与客户端换号三条路径同时根治：
+  - **同 `uid` 独立插件凭据优先 & 显式来源锁定**：同一 `uid` 同时存在桌面 `.info` 与健康插件 OAuth 凭据时，在 `resolveAuth`、`readPoolCredentials`、`/v1/quota/all`、批量签到及账号列表中均自动优先使用独立插件会话；桌面侧 `credential-rejected`（带 `credSource: 'desktop'`）不再污染同号插件凭据，也不再被桌面换号/登出劫持回 `desktop` 来源。
+  - **统一账号列表 & 免重启热切 & 全来源故障转移**：`lib/diagnostics.mjs` 新增 `mergePluginAccounts()`，将纯插件 OAuth 账号（`plugin:<uid>`）与桌面/双凭据账号合并为统一列表，完整支持余额、健康状态、别名、拖拽排序与隐藏；`switchAccount()` 对拥有健康插件凭据的账号直接执行热切（无需重启桥）；桥内同请求池换号（`buildPoolCtx`）与控制台/插件自动换号看门狗（`failoverSignal`）现同时支持 `plugin` 与 `desktop` 凭据来源（仍严格同区换号，排除 `api-key`）。
+  - **智能自动恢复 & 重建防撞名**：`pickAutoRestoreTargets()` 自动跳过已知桌面会话被吊销或已有健康独立插件凭据的归档账号；`rebuildLoginFileFromCredential()` 为重建快照加入 `uid` 前缀与随机防撞后缀，避免多账号同秒覆盖。
+  - **桌面免吊销换号（支持国内版 CN / 国际版 AI）**：新增 `lib/desktop-safe-switch.mjs` 及控制台 `GET/POST /api/account/safe-switch`（已接入 Web 控制台与 dsh 插件面板）。确认后先将所选版本活动 `.info` 完整备份为同目录独立 `.saved-*.info` 快照并同步归档、仅优雅关闭所选版本 WorkBuddy 进程、移除活动 `.info` 与残留 `.logged-out` 标记（绝不调服务端 `/auth/logout`）、再重开客户端直接进入登录页。
+
 - **对齐 dsh-connect-workbuddy：账号健康证据化 + 同请求内透明换号 + 逐账号探测与凭据保险箱**（用户：「它怎么做到」「学习对齐它比我们强的地方」「账号凭据识别存储呢你也得学」「它账号会不会消失反正我们会」）。
   对照仓库 `dingminhua/dsh-connect-workbuddy`（HEAD eb9c983，只读分析 `src/account-pool.ts`、`src/probe.ts`、`src/shim.ts`、`src/upstream.ts`、`src/auth.ts`），逐项补齐它比我们强的地方：
   - **证据化错误分类（`gateway_auth` vs `session_dead`）**：上一轮把 `/v1/quota/all` 的任意 401 直接标成 `authInvalid` 是过判 —— 它可能是 APISIX/OPENRESTY 网关边缘的 HTML 401（同一 token 可能换个路由就 200，issue #305/#316）。现在 `annotateAccountUpstreamHealth` 只把 quota 401 记为「余额读取 401（未证实吊销）」；结论性吊销只认业务 JSON `12153/Offline user session not found` 或**刷新跳** 401/403 / `invalid_grant / session revoked`（`doRefreshAuth` 在确证后记入 `credentialRevokedIdentities`，随后网关 HTML 401 也按结论性处理）。`classifyUpstreamFailure` 新增 `gateway_auth`（非吊销、不入永久出池、不触发换号）。

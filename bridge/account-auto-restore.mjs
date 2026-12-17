@@ -31,14 +31,27 @@ export const AUTO_RESTORE_COOLDOWN_MS = 10 * 60_000;
  * @param {Array<{path:string, userId?:string, account?:string, usable?:boolean, encrypted?:boolean}>} input.present
  *   当前登录目录里所有能解开 / 可读的登录文件条目（至少带 userId / usable）
  * @param {Record<string, number>} [input.recent] 最近自动恢复记录：key → 时间戳（毫秒）
+ * @param {Set<string>|string[]} [input.revokedUids] 已知桌面会话被服务端吊销（credential-rejected）的 uid/key，跳过避免反复恢复死号
+ * @param {Set<string>|string[]} [input.pluginUids] 已拥有健康插件 OAuth 凭据的 uid/key，无需再把桌面旧快照拷回登录目录
  * @param {number} [input.now]
  * @param {number} [input.cooldownMs]
  * @returns {Array<{key:string, uid:string, uin:string, latest:string, reason:string}>} 需要自动恢复的账号（按 key 去重）
  */
 export function pickAutoRestoreTargets(input) {
   const {
-    archived = [], present = [], recent = {}, now = Date.now(), cooldownMs = AUTO_RESTORE_COOLDOWN_MS,
+    archived = [], present = [], recent = {}, revokedUids = null, pluginUids = null, now = Date.now(), cooldownMs = AUTO_RESTORE_COOLDOWN_MS,
   } = input || /** @type {any} */ ({});
+  const toSet = (v) => {
+    const s = new Set();
+    if (!v) return s;
+    for (const item of v instanceof Set ? v : (Array.isArray(v) ? v : [])) {
+      const t = String(item || '').trim();
+      if (t) s.add(t);
+    }
+    return s;
+  };
+  const revokedSet = toSet(revokedUids);
+  const pluginSet = toSet(pluginUids);
   const presentUids = new Set();
   for (const e of Array.isArray(present) ? present : []) {
     if (!e || e.usable === false) continue;
@@ -59,6 +72,10 @@ export function pickAutoRestoreTargets(input) {
     const uid = String(row.uid || '').trim();
     const uin = String(row.uin || '').trim();
     if (!uid && !uin) continue;
+    // 已被服务端确认吊销的桌面会话（如桌面点退出登录触发 12153）→ 放回也是 401 死号，不再徒劳恢复
+    if (revokedSet.has(key) || (uid && revokedSet.has(uid))) continue;
+    // 同账号已经拥有健康的独立插件 OAuth 凭据 → 不受桌面删文件影响，无需再往登录目录写桌面副本
+    if (pluginSet.has(key) || (uid && pluginSet.has(uid))) continue;
     // 登录目录里已经有这个号（同一 uid 或同一 uin 能解开）→ 它没有消失，不需要恢复
     const alreadyPresent = (uid && presentUids.has(uid)) || (uin && presentUids.has(uin));
     if (alreadyPresent) continue;

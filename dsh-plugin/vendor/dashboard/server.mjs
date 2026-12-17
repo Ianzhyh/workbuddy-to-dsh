@@ -41,6 +41,7 @@ import {
   listAccountFiles,
   listAccounts,
   mergeArchivedAccounts,
+  mergePluginAccounts,
   normalizePath,
   probeModel,
   readBridgeLog,
@@ -70,10 +71,11 @@ import {
   verifyAgainstBridge,
   verifyWritten,
 } from '../lib/client-connect.mjs';
-import { effectiveAuthFile, readAccountAliases, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
+import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../lib/account-health.mjs';
+import { inspectDesktopEditions, prepareDesktopSafeSwitch } from '../lib/desktop-safe-switch.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
@@ -1154,6 +1156,112 @@ export async function switchDesktopAccount(file, deps = {}) {
 export { pickAccountFailoverTarget };
 
 /**
+ * 统一账号切换：支持「插件 OAuth 免重启热切」与「桌面快照重启切换」。
+ *
+ * 规则：
+ *   - 目标是 `plugin:<uid>`，或目标桌面账号对应的 `uid` 拥有未过期的独立插件 OAuth 凭据
+ *     （且调用方未指定 `forceDesktop:true`、桥在运行且未被 env 锁在 desktop）：
+ *     直接调桥的 `/v1/auth/active` + `/v1/auth/source(plugin)` **免重启热切**（不中断在途请求）；
+ *   - 否则走既有 `switchDesktopAccount(file)`，并在需要时同步来源偏好。
+ */
+export async function switchAccount(file, { forceDesktop = false } = {}, deps = {}) {
+  const api = {
+    listAccountFiles,
+    bridgeHealth,
+    bridgeAuthCredentials,
+    bridgeAuthSource,
+    bridgeAuthActive,
+    bridgeSetAuthSource,
+    clearProbeResults,
+    invalidateQuotaCache,
+    switchDesktopAccount,
+    ...deps,
+  };
+  const target = String(file || '').trim();
+  if (!target) throw new Error('缺少 file');
+
+  const isPluginTarget = target.startsWith('plugin:');
+  let hotUid = isPluginTarget ? target.slice('plugin:'.length).trim() : '';
+  let desktopHit = null;
+  if (!isPluginTarget) {
+    const listed = await api.listAccountFiles();
+    desktopHit = listed.accounts.find((a) => a.name === target) || null;
+  }
+
+  // 检查是否可以走免重启插件热切
+  if (!forceDesktop && (isPluginTarget || desktopHit?.userId)) {
+    const health = await api.bridgeHealth(1500).catch(() => null);
+    if (health?.running === true) {
+      const [credsRes, srcRes] = await Promise.all([
+        api.bridgeAuthCredentials().catch(() => null),
+        api.bridgeAuthSource().catch(() => null),
+      ]);
+      const envLockedDesktop = srcRes?.envPinned === true && srcRes?.configured === 'desktop';
+      const creds = Array.isArray(credsRes?.credentials) ? credsRes.credentials : [];
+      const wantUid = hotUid || String(desktopHit?.userId || '').trim();
+      const hitCred = wantUid ? creds.find((c) => String(c?.uid || '') === wantUid) : null;
+      const expMs = hitCred?.expiresAt ? Date.parse(String(hitCred.expiresAt)) : 0;
+      const credExpired = Number.isFinite(expMs) && expMs > 0 && expMs <= Date.now();
+
+      if (isPluginTarget) {
+        if (!hitCred) throw new Error(`未知插件账号：${wantUid || target}`);
+        if (credExpired) throw new Error(`该插件账号凭据已过期（${hitCred.nickname || wantUid}），请重新通过浏览器授权`);
+        if (envLockedDesktop) throw new Error('当前凭据来源被环境变量锁定为 desktop，无法切换到纯插件账号');
+      }
+
+      if (hitCred && !credExpired && !envLockedDesktop) {
+        return runBridgeLifecycle(async () => {
+          const act = await api.bridgeAuthActive(wantUid);
+          if (act?.ok === false) {
+            return { switched: false, restarted: false, error: act.error || '切换插件 active 失败' };
+          }
+          const src = await api.bridgeSetAuthSource('plugin');
+          if (src?.ok === false) {
+            return { switched: false, restarted: false, error: src.error || '切换凭据来源到 plugin 失败' };
+          }
+          api.clearProbeResults();
+          api.invalidateQuotaCache();
+          const nextHealth = (await api.bridgeHealth(2000).catch(() => null))?.body || null;
+          const domain = hitCred.domain || (hitCred.region === 'global' ? 'www.workbuddy.ai' : 'www.workbuddy.cn');
+          return {
+            switched: true,
+            hotSwitched: true,
+            restarted: false,
+            source: 'plugin',
+            account: {
+              name: isPluginTarget ? target : (desktopHit?.name || target),
+              uid: wantUid,
+              account: desktopHit?.account || wantUid,
+              domain,
+            },
+            health: nextHealth,
+            warning: null,
+          };
+        });
+      }
+    } else if (isPluginTarget) {
+      throw new Error('桥未运行，无法切换到插件账号；请先启动桥');
+    }
+  }
+
+  if (isPluginTarget) {
+    throw new Error(`无法切换到插件账号：${target}`);
+  }
+
+  const res = await api.switchDesktopAccount(target);
+  if (res?.switched) {
+    // 之前若是 plugin 来源，切到桌面账号后把来源同步回 desktop/auto，确保本次切换真正生效。
+    try {
+      const srcRes = await api.bridgeAuthSource().catch(() => null);
+      if (srcRes && srcRes.envPinned !== true && (forceDesktop || srcRes.configured === 'plugin')) {
+        await api.bridgeSetAuthSource(forceDesktop ? 'desktop' : 'auto');
+      }
+    } catch { /* 来源同步失败不覆盖已成功的切号，由界面提示 */ }
+  }
+  return res;
+}
+
+/**
  * Web 控制台的限流自动切号（`.env` 显式开启，默认关闭）。
  *
  * 只处理桌面来源：桥的 `/health.rateLimit` 给出当前账号同一模型最近 10 分钟
@@ -1193,13 +1301,39 @@ async function maybeAutoSwitchAccount() {
     if (!signal) return;
     lastAccountFailoverAt = Date.now();
     const listed = await listAccounts();
-    // 用同一份上游实测标注可用性：上游 401 的号不是可用候选（不能切到已死会话上）。
+    // 合并插件 OAuth 凭据 + 上游实测，使纯插件账号与双凭据账号全部参与自动换号。
     try {
-      const quotaAll = await fetch(`${config.bridge.url}/v1/quota/all`, {
-        headers: { Authorization: `Bearer ${config.bridge.token}` },
-        signal: AbortSignal.timeout(12000),
-      }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      if (quotaAll && Array.isArray(quotaAll.accounts)) annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
+      const [quotaAll, credsRes, archiveRes] = await Promise.all([
+        fetch(`${config.bridge.url}/v1/quota/all`, {
+          headers: { Authorization: `Bearer ${config.bridge.token}` },
+          signal: AbortSignal.timeout(12000),
+        }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        bridgeAuthCredentials().catch(() => null),
+        bridgeAccountsArchive().catch(() => null),
+      ]);
+      const pluginCreds = Array.isArray(credsRes?.credentials) ? credsRes.credentials : [];
+      const activeSource = health.body?.auth?.source || health.body?.credential?.source || '';
+      const activePluginUid = String(credsRes?.activeUid || (activeSource === 'plugin' ? health.body?.auth?.userId : '') || '');
+      listed.accounts = mergePluginAccounts(listed.accounts, pluginCreds, {
+        activeSource,
+        activePluginUid,
+        aliases: readAccountAliases(),
+        order: readAccountOrder(),
+        hidden: readHiddenAccounts(),
+        archiveEntries: Array.isArray(archiveRes?.accounts) ? archiveRes.accounts : [],
+      });
+      if (quotaAll && Array.isArray(quotaAll.accounts)) {
+        const byUid = new Map(quotaAll.accounts.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
+        for (const a of listed.accounts) {
+          const row = a ? byUid.get(String(a.userId || a.account || '')) : null;
+          if (!row) continue;
+          if (typeof row.total === 'number') {
+            a.balance = row.total;
+            a.quota = { packages: [{ remain: row.total, size: row.total, monthly: false }] };
+          }
+        }
+        annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
+      }
       if (health.body?.accountHealth) {
         // 上游实测反证：成功读到余额 → 旧吊销结论作废；读到正余额 → 旧耗尽结论作废。看门狗不能拿过期红标乱切号。
         const { authedUids, positiveUids } = quotaEvidence(quotaAll && quotaAll.accounts);
@@ -1218,7 +1352,7 @@ async function maybeAutoSwitchAccount() {
       console.warn(`账号自动切换跳过：没有其它可用账号（${why}）`);
       return;
     }
-    const result = await switchDesktopAccount(target.name);
+    const result = await switchAccount(target.name);
     if (!result.switched) {
       console.warn(`账号自动切换失败：${result.error || '未知原因'}`);
       return;
@@ -1625,7 +1759,7 @@ const server = createServer(async (req, res) => {
      * 不能让一个跨站简单请求随随便便读到 —— 所以即使只是读也要求面板头。
      * `/api/account/archive` 同理：它是账号清单的第二份（含存档时间与路径）。
      */
-    const PANEL_ONLY_GET = new Set(['/api/connect', '/api/clients', '/api/diagnose', '/api/accounts', '/api/account/archive', '/api/limits']);
+    const PANEL_ONLY_GET = new Set(['/api/connect', '/api/clients', '/api/diagnose', '/api/accounts', '/api/account/archive', '/api/account/safe-switch', '/api/limits']);
     const needsPanel = !isRead
       || PANEL_ONLY_GET.has(route)
       || (route === '/api/models' && url.searchParams.get('refresh') === '1');
@@ -2430,28 +2564,40 @@ const server = createServer(async (req, res) => {
          */
         const alive = await bridgeHealth(1200);
         if (alive?.running === true) {
-    const [quotaAll, archiveRes] = await Promise.all([
+    const [quotaAll, archiveRes, credsRes] = await Promise.all([
             fetch(`${config.bridge.url}/v1/quota/all`, {
               headers: { Authorization: `Bearer ${config.bridge.token}` },
               signal: AbortSignal.timeout(15000),
             }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
             bridgeAccountsArchive().catch((e) => ({ ok: false, error: String(e?.message || e) })),
+            bridgeAuthCredentials().catch(() => null),
     ]);
+    const pluginCreds = Array.isArray(credsRes?.credentials) ? credsRes.credentials : [];
+    const activeSource = alive.body?.auth?.source || alive.body?.credential?.source || '';
+    const activePluginUid = String(credsRes?.activeUid || (activeSource === 'plugin' ? alive.body?.auth?.userId : '') || '');
+    const archiveEntries = Array.isArray(archiveRes?.accounts) ? archiveRes.accounts : [];
+    // 把插件 OAuth 凭据按 uid 合并进主账号列表（同号优先健康插件凭据，纯插件号成一等账号行）。
+    listed.accounts = mergePluginAccounts(listed.accounts, pluginCreds, {
+      activeSource,
+      activePluginUid,
+      aliases: readAccountAliases(),
+      order: readAccountOrder(),
+      hidden: readHiddenAccounts(),
+      archiveEntries,
+    });
     /*
-     * 已归档账号（不在登录目录里，但存档里还有）：单独一列，不混进
-     * `accounts.accounts` —— 那是可排序/切换/隐藏的实时账号。
+     * 已归档账号（既不在登录目录里，也没有活着的插件凭据，只在存档里还有）：单独一列。
      * 归档拉取失败不影响主列表（沿用「附加信息失败不 500」原则）。
      */
     {
-      const entries = Array.isArray(archiveRes?.accounts) ? archiveRes.accounts : [];
       archiveMeta = {
         ok: archiveRes?.ok === true,
         dir: String(archiveRes?.dir || ''),
         lastSweepAt: String(archiveRes?.lastSweepAt || ''),
-        count: entries.length,
+        count: archiveEntries.length,
         error: archiveRes?.ok === true ? '' : String(archiveRes?.error || ''),
       };
-      archivedAccounts = mergeArchivedAccounts(listed.accounts, entries, readAccountAliases());
+      archivedAccounts = mergeArchivedAccounts(listed.accounts, archiveEntries, readAccountAliases());
     }
     /*
      * 每个账号一行余额：`balance` 给界面显示，`quota.packages` 给切号排序
@@ -2503,8 +2649,16 @@ const server = createServer(async (req, res) => {
       const visibility = await reconcileAccountVisibility({ upstream: quotaAccounts });
       if (visibility.changed) {
         listed = await listAccounts();
+        listed.accounts = mergePluginAccounts(listed.accounts, pluginCreds, {
+          activeSource,
+          activePluginUid,
+          aliases: readAccountAliases(),
+          order: readAccountOrder(),
+          hidden: readHiddenAccounts(),
+          archiveEntries,
+        });
         // 放回的账号若之前被当作归档-only 算过，重新按 live 列表合并（避免同一号两处显示）。
-        archivedAccounts = mergeArchivedAccounts(listed.accounts, archivedAccounts, readAccountAliases());
+        archivedAccounts = mergeArchivedAccounts(listed.accounts, archiveEntries, readAccountAliases());
         if (quotaAccounts && Array.isArray(listed.accounts)) {
           const byUid = new Map(quotaAccounts.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
           for (const a of listed.accounts) {
@@ -2651,18 +2805,13 @@ const server = createServer(async (req, res) => {
 
     if (route === '/api/account/switch' && req.method === 'POST') {
       try {
-        const { file } = JSON.parse(await readBody(req));
-        if (typeof file !== 'string' || !file) throw new Error('缺少 file');
+        const body = JSON.parse(await readBody(req));
+        const rawFile = typeof body?.file === 'string' && body.file
+          ? body.file
+          : (typeof body?.uid === 'string' && body.uid ? `plugin:${body.uid.trim()}` : '');
+        if (!rawFile) throw new Error('缺少 file');
 
-        /*
-         * 用**未折叠**的登录文件列表校验：列表页已经一个账号一行，但版本错配时
-         * （旧插件/旧页面还在跑）它可能传来同一账号里被合并掉的那份快照文件名 ——
-         * 那也是一份真实存在的登录文件，切过去同样有效，不该报"未知账号"。
-         *
-         * 状态码跟着真实结果走：失败回 500 且 `switched:false`。原先无条件
-         * `switched:true` + 200，面板与插件都会把失败当成功（issue #17 审计）。
-         */
-        const result = await switchDesktopAccount(file);
+        const result = await switchAccount(rawFile, { forceDesktop: body?.forceDesktop === true });
         sendJson(res, result.switched ? 200 : 500, result);
       } catch (err) {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
@@ -2685,17 +2834,31 @@ const server = createServer(async (req, res) => {
         if (alias !== undefined && alias !== null && typeof alias !== 'string') {
           throw new Error('alias 必须是字符串（留空 = 恢复默认显示）');
         }
-        // alias 也按**未折叠**列表校验：旧页面可能拿着被合并掉的那份快照文件名来改名，
-        // 键由服务端现读该文件决定（同一账号自然得到同一个键），结果是对的。
-        const listed = await listAccountFiles();
-        const hit = listed.accounts.find((a) => a.name === file);
-        if (!hit) throw new Error(`未知账号：${file}`);
-        if (!hit.aliasKey) throw new Error('这个账号读不出标识（uin），无法命名');
-        const accountAliases = writeAccountAlias(hit.aliasKey, alias ?? '');
+        let aliasKey = '';
+        if (file.startsWith('plugin:')) {
+          const uid = file.slice('plugin:'.length).trim();
+          const [credsRes, archRes] = await Promise.all([
+            bridgeAuthCredentials().catch(() => null),
+            bridgeAccountsArchive().catch(() => null),
+          ]);
+          const hitCred = (Array.isArray(credsRes?.credentials) ? credsRes.credentials : []).find((c) => String(c?.uid || '') === uid);
+          if (!hitCred) throw new Error(`未知账号：${file}`);
+          const arch = (Array.isArray(archRes?.accounts) ? archRes.accounts : []).find((a) => String(a?.uid || '') === uid);
+          aliasKey = String(arch?.uin || uid).trim();
+        } else {
+          // alias 也按**未折叠**列表校验：旧页面可能拿着被合并掉的那份快照文件名来改名，
+          // 键由服务端现读该文件决定（同一账号自然得到同一个键），结果是对的。
+          const listed = await listAccountFiles();
+          const hit = listed.accounts.find((a) => a.name === file);
+          if (!hit) throw new Error(`未知账号：${file}`);
+          aliasKey = hit.aliasKey || '';
+        }
+        if (!aliasKey) throw new Error('这个账号读不出标识（uin），无法命名');
+        const accountAliases = writeAccountAlias(aliasKey, alias ?? '');
         sendJson(res, 200, {
           ok: true,
-          key: hit.aliasKey,
-          alias: accountAliases[hit.aliasKey] || '',
+          key: aliasKey,
+          alias: accountAliases[aliasKey] || '',
           accountAliases,
         });
       } catch (err) {
@@ -2716,8 +2879,14 @@ const server = createServer(async (req, res) => {
       try {
         const { order } = JSON.parse(await readBody(req));
         if (!Array.isArray(order)) throw new Error('order 必须是数组');
-        const listed = await listAccounts();
+        const [listed, credsRes] = await Promise.all([
+          listAccounts(),
+          bridgeAuthCredentials().catch(() => null),
+        ]);
         const known = new Set(listed.accounts.map((a) => a.name));
+        for (const c of Array.isArray(credsRes?.credentials) ? credsRes.credentials : []) {
+          if (c?.uid) known.add(`plugin:${String(c.uid).trim()}`);
+        }
         const clean = order.filter((f) => typeof f === 'string' && known.has(f));
         sendJson(res, 200, { ok: true, order: writeAccountOrder(clean) });
       } catch (err) {
@@ -2739,6 +2908,24 @@ const server = createServer(async (req, res) => {
         const { file, hidden } = JSON.parse(await readBody(req));
         if (typeof file !== 'string' || !file) throw new Error('缺少 file');
         if (typeof hidden !== 'boolean') throw new Error('hidden 必须是布尔值');
+        if (file.startsWith('plugin:')) {
+          const uid = file.slice('plugin:'.length).trim();
+          const [credsRes, alive] = await Promise.all([
+            bridgeAuthCredentials().catch(() => null),
+            bridgeHealth(1200).catch(() => null),
+          ]);
+          const hitCred = (Array.isArray(credsRes?.credentials) ? credsRes.credentials : []).find((c) => String(c?.uid || '') === uid);
+          if (!hitCred) throw new Error(`未知账号：${file}`);
+          const isEff = alive?.running === true
+            && alive.body?.auth?.source === 'plugin'
+            && String(alive.body?.auth?.userId || '') === uid;
+          if (hidden && isEff) throw new Error('当前生效中的账号不能隐藏，请先切换到别的账号');
+          const expMs = hitCred.expiresAt ? Date.parse(String(hitCred.expiresAt)) : 0;
+          const wasUsable = !(Number.isFinite(expMs) && expMs > 0 && expMs <= Date.now());
+          const list = writeAccountHidden(file, hidden, { usable: wasUsable });
+          sendJson(res, 200, { ok: true, hidden: list, files: [file] });
+          return;
+        }
         const listed = await listAccountFiles();
         const hit = listed.accounts.find((a) => a.name === file);
         if (!hit) throw new Error(`未知账号：${file}`);
@@ -2819,6 +3006,40 @@ const server = createServer(async (req, res) => {
       } catch (err) {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
         sendJson(res, 400, { ok: false, error: err.message });
+      }
+      return;
+    }
+
+    if (route === '/api/account/safe-switch' && req.method === 'GET') {
+      try {
+        sendJson(res, 200, inspectDesktopEditions());
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+      }
+      return;
+    }
+
+    if (route === '/api/account/safe-switch' && req.method === 'POST') {
+      try {
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const edition = typeof body?.edition === 'string' ? body.edition : 'cn';
+        const result = await prepareDesktopSafeSwitch({
+          edition,
+          closeClient: body?.closeClient !== false,
+          relaunchClient: body?.relaunchClient !== false,
+        }, {
+          onArchiveSweep: async () => {
+            try { await bridgeAccountsArchiveSweep(); } catch { /* 桥未跑不阻塞 */ }
+          },
+        });
+        if (result.ok) {
+          try { await bridgeAccountsArchiveSweep(); } catch { /* 刷新快照索引 */ }
+        }
+        sendJson(res, result.ok ? 200 : 400, result);
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        sendJson(res, 400, { ok: false, error: String(err?.message || err) });
       }
       return;
     }

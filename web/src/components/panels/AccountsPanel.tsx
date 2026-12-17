@@ -21,7 +21,14 @@ import {
 import { useConsole } from '../../context/ConsoleContext';
 import { api, copyToClipboard, fmtDateTime, fmtDuration, fmtNum } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
-import type { AccountArchiveEntry, AccountArchiveResponse, AccountEntry, PluginCredential } from '../../types/api';
+import type {
+  AccountArchiveEntry,
+  AccountArchiveResponse,
+  AccountEntry,
+  DesktopSafeSwitchResult,
+  DesktopSafeSwitchStatusResponse,
+  PluginCredential,
+} from '../../types/api';
 import { useDialog } from '../ui/Dialog';
 import { Collapse } from '../ui/Collapse';
 import { EmptyState, Panel, SkeletonBlock } from '../ui/Panel';
@@ -72,6 +79,36 @@ export const AccountsPanel: React.FC = () => {
   const [archiveItems, setArchiveItems] = useState<AccountArchiveEntry[] | null>(null);
   const [archiveError, setArchiveError] = useState('');
 
+  // Desktop Safe-Switch (preserve server session instead of calling client logout)
+  const [safeSwitchStatus, setSafeSwitchStatus] = useState<DesktopSafeSwitchStatusResponse | null>(null);
+  const [safeEdition, setSafeEdition] = useState<'cn' | 'global'>('cn');
+  const [safeEditionTouched, setSafeEditionTouched] = useState(false);
+  const [safeSwitchLoading, setSafeSwitchLoading] = useState(false);
+  const [safeSwitchBusy, setSafeSwitchBusy] = useState(false);
+
+  const loadSafeSwitch = async () => {
+    setSafeSwitchLoading(true);
+    try {
+      const r = await api<DesktopSafeSwitchStatusResponse>('/api/account/safe-switch');
+      if (r && typeof r === 'object') {
+        setSafeSwitchStatus(r);
+        if (!safeEditionTouched && r.editions) {
+          if (r.editions.cn?.hasActiveLogin) setSafeEdition('cn');
+          else if (r.editions.global?.hasActiveLogin) setSafeEdition('global');
+        }
+      }
+    } catch {
+      // Ignore probe error on non-desktop / unsupported environments
+    } finally {
+      setSafeSwitchLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSafeSwitch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (!regionTouched && pluginLogin?.loginRegion) {
       setLoginRegion(pluginLogin.loginRegion === 'global' ? 'global' : 'cn');
@@ -111,8 +148,12 @@ export const AccountsPanel: React.FC = () => {
 
   const hiddenCount = desktopRows.filter((a) => a.hidden).length;
   const visibleDesktop = showHidden ? desktopRows : desktopRows.filter((a) => !a.hidden);
-  const archivedRows = accounts?.archivedAccounts || [];
+  const archivedRows = useMemo(
+    () => (accounts?.archivedAccounts || []).filter((row) => !(row.uid && desktopUids.has(String(row.uid)))),
+    [accounts?.archivedAccounts, desktopUids],
+  );
   const activeSource = pluginLogin?.effective?.source || overview?.bridge?.auth?.source || 'desktop';
+  const envLockedDesktop = pluginLogin?.envPinned === true && pluginLogin?.configured === 'desktop';
   /*
    * 账号列表中「人看的名字」：自定义别名 > 官方昵称（服务端已从登录文件的
    * `account.nickname` 解开 AtRest 信封）> 仍没有才退回文件显示名。
@@ -204,33 +245,53 @@ export const AccountsPanel: React.FC = () => {
     }
   };
 
-  const handleSwitchDesktop = async (a: AccountEntry) => {
-    if (a.active && activeSource === 'plugin') {
+  const handleSwitchAccount = async (a: AccountEntry, opts?: { forceDesktop?: boolean }) => {
+    const forceDesktop = opts?.forceDesktop === true;
+    const isPluginOnly = a.source === 'plugin' || a.hasDesktop === false || a.name.startsWith('plugin:');
+    const pluginFor = a.userId ? pluginByUid.get(String(a.userId)) : undefined;
+    const pluginHealthy = Boolean((a.hasPlugin && !a.pluginExpired) || (pluginFor && !pluginFor.expired));
+    const willHotSwitch = !forceDesktop && (isPluginOnly || a.preferredSource === 'plugin' || (pluginHealthy && !envLockedDesktop));
+
+    const isSelectedDesktopOnly = !willHotSwitch && Boolean(a.desktopSelected ?? a.active) && activeSource === 'plugin';
+    if (isSelectedDesktopOnly) {
       await handleSourceChange('desktop');
       return;
     }
-    const extra = [
-      t('切换会自动重启桥，并清空上一个账号的体检结论（结论只对被测时的账号成立）。', 'Switching restarts the bridge and clears previous probe results.'),
-      ...(probeRunning ? [t('体检进行中，停止桥会中断本轮体检。', 'A model probe is running and will be interrupted.')] : []),
-    ];
-    const ok = await confirmDangerous(t(`确定切换到账号 ${titleOf(a)}？`, `Switch bridge to account ${titleOf(a)}?`), extra);
-    if (!ok) return;
+
+    if (!willHotSwitch) {
+      const extra = [
+        t('切换会自动重启桥，并清空上一个账号的体检结论（结论只对被测时的账号成立）。', 'Switching restarts the bridge and clears previous probe results.'),
+        ...(probeRunning ? [t('体检进行中，停止桥会中断本轮体检。', 'A model probe is running and will be interrupted.')] : []),
+      ];
+      const ok = await confirmDangerous(t(`确定切换到账号 ${titleOf(a)}？`, `Switch bridge to account ${titleOf(a)}?`), extra);
+      if (!ok) return;
+    }
+
     setAcctBusy(true);
-    setMsg(t('正在切换账号，桥会重启，请稍候…', 'Switching account — the bridge will restart, please wait…'));
+    setMsg(
+      willHotSwitch
+        ? t(`正在热切换到 ${titleOf(a)}…`, `Hot-switching to ${titleOf(a)}…`)
+        : t('正在切换账号，桥会重启，请稍候…', 'Switching account — the bridge will restart, please wait…'),
+    );
     try {
-      const r = await api<{ switched?: boolean; error?: string }>('/api/account/switch', {
+      const r = await api<{ switched?: boolean; hotSwitched?: boolean; restarted?: boolean; error?: string }>('/api/account/switch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ file: a.name }),
+        body: JSON.stringify({ file: a.name, ...(forceDesktop ? { forceDesktop: true } : {}) }),
         timeoutMs: 35_000,
       });
       if (r.switched) {
         resetProbeState();
-        setMsg(t(`已切换到 ${titleOf(a)}`, `Switched to ${titleOf(a)}`), 'good');
+        setMsg(
+          r.hotSwitched || r.restarted === false
+            ? t(`已热切换到 ${titleOf(a)}（无需重启桥）`, `Hot-switched to ${titleOf(a)} (no bridge restart)`)
+            : t(`已切换到 ${titleOf(a)}`, `Switched to ${titleOf(a)}`),
+          'good',
+        );
       } else {
         setMsg(t('切换失败：', 'Switch failed: ') + (r.error || t('未知错误', 'unknown error')), 'err');
       }
-      await Promise.all([loadAccounts(), loadOverview(), loadDiag(), loadCheckin(), loadModels()]);
+      await Promise.all([loadPluginLogin(), loadAccounts(), loadOverview(), loadDiag(), loadCheckin(), loadModels()]);
     } finally {
       setAcctBusy(false);
     }
@@ -327,13 +388,18 @@ export const AccountsPanel: React.FC = () => {
     }
   };
 
-  const handleStartLogin = async () => {
+  const handleStartLogin = async (overrideRegion?: 'cn' | 'global') => {
+    const targetRegion = overrideRegion || loginRegion;
+    if (overrideRegion) {
+      setRegionTouched(true);
+      setLoginRegion(overrideRegion);
+    }
     setStartingLogin(true);
     try {
       const r = await api<{ ok?: boolean; state?: string; url?: string; error?: string }>('/api/login/start', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ region: loginRegion, open: true }),
+        body: JSON.stringify({ region: targetRegion, open: true }),
       });
       if (r.ok && r.state && r.url) {
         setPendingAuth({ state: r.state, url: r.url });
@@ -446,6 +512,65 @@ export const AccountsPanel: React.FC = () => {
     }
   };
 
+  const handleSafeSwitch = async () => {
+    const info = safeSwitchStatus?.editions?.[safeEdition];
+    const edLabel = safeEdition === 'global' ? t('国际版 (WorkBuddy AI)', 'Global (WorkBuddy AI)') : t('国内版 (WorkBuddy)', 'China (WorkBuddy)');
+    const extra = [
+      t(
+        `先将 ${edLabel} 当前活动登录文件备份为同目录独立快照并同步归档。`,
+        `Back up the active ${edLabel} login file to a timestamped snapshot and update archive.`,
+      ),
+      info?.running
+        ? t(
+          `关闭当前运行中的 ${edLabel} 客户端进程（${info.runningCount} 个进程，不影响另一版本）。`,
+          `Close running ${edLabel} processes (${info.runningCount} running; the other edition is untouched).`,
+        )
+        : t(
+          `该版本客户端当前未运行；如有残留进程会安全关闭。`,
+          `This edition is not currently running; any lingering processes will be closed safely.`,
+        ),
+      t(
+        '移除活动登录文件并重新打开客户端进入登录页——全程不调用客户端退出登录接口，旧账号的服务端会话继续有效。',
+        'Remove the active login file and relaunch directly to the sign-in screen without calling logout, keeping the previous server session valid.',
+      ),
+    ];
+    const ok = await confirmDangerous(
+      t(`准备对 ${edLabel} 执行免吊销换号？`, `Prepare safe account switch for ${edLabel}?`),
+      extra,
+    );
+    if (!ok) return;
+    setSafeSwitchBusy(true);
+    setMsg(t(`正在为 ${edLabel} 备份并准备换号…`, `Backing up and preparing safe switch for ${edLabel}…`));
+    try {
+      const r = await api<DesktopSafeSwitchResult>('/api/account/safe-switch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ edition: safeEdition, closeClient: true, relaunchClient: true }),
+        timeoutMs: 35_000,
+      });
+      if (r.ok) {
+        setMsg(
+          r.note || t(
+            `已备份为 ${r.snapshotName || '快照'} 并准备好登录新账号（原账号未被吊销）。`,
+            `Saved snapshot ${r.snapshotName || ''} and prepared sign-in without revoking the previous session.`,
+          ),
+          'good',
+        );
+        await Promise.all([
+          loadAccounts(),
+          loadOverview(),
+          loadSafeSwitch(),
+          archiveOpen ? loadArchive() : Promise.resolve(),
+        ]);
+      } else {
+        setMsg(t('准备换号失败：', 'Safe switch failed: ') + (r.error || t('未知错误', 'unknown error')), 'err');
+        await loadSafeSwitch();
+      }
+    } finally {
+      setSafeSwitchBusy(false);
+    }
+  };
+
   const currentAfter = autoSwitch?.after ?? 0;
 
   return (
@@ -456,8 +581,8 @@ export const AccountsPanel: React.FC = () => {
         title={t('账号', 'Account')}
         subtitle={t('切换当前服务账号、排序、别名与自动换号策略', 'Switch active account, reorder, alias, and auto-failover policy')}
         helpText={t(
-          '登录目录下有多个账号快照时可切换桥使用哪一个（会自动重启桥并清空体检结论）。隐藏只记在本地 .state.json 中，绝不删改登录目录文件。同账号多快照与插件凭据自动合并为一行。',
-          'Switch between local login snapshots (restarts bridge and clears probe results). Hiding only updates .state.json and never deletes desktop login files. Multiple snapshots or dual credentials for the same account merge automatically.',
+          '登录目录快照与插件独立凭据统一展示并自动按账号合并。拥有健康插件凭据的账号支持直接热切换（无需重启桥），桌面客户端退出登录不会吊销独立插件会话。隐藏只记在本地 .state.json 中，绝不删改登录目录文件。',
+          'Desktop snapshots and independent plugin OAuth credentials are merged by account. Accounts with a healthy plugin credential hot-switch without restarting the bridge and survive desktop logout. Hiding only updates .state.json and never deletes login files.',
         )}
         icon={<Users className="h-4 w-4" />}
         stamp={accountsStamp ? t(`更新于 ${accountsStamp}`, `Updated ${accountsStamp}`) : undefined}
@@ -551,8 +676,18 @@ export const AccountsPanel: React.FC = () => {
           ) : (
             <>
               {visibleDesktop.map((a, idx) => {
+                const isPluginOnly = a.source === 'plugin' || a.hasDesktop === false || a.name.startsWith('plugin:');
                 const pluginFor = a.userId ? pluginByUid.get(String(a.userId)) : undefined;
-                const isEffective = (pluginFor?.active && activeSource === 'plugin') || (a.active && activeSource !== 'plugin');
+                const hasDual = !isPluginOnly && (a.hasPlugin === true || Boolean(pluginFor));
+                const pluginHealthy = Boolean((a.hasPlugin && !a.pluginExpired) || (pluginFor && !pluginFor.expired));
+                const hasMergedMeta = typeof a.desktopSelected === 'boolean';
+                const isEffective = hasMergedMeta
+                  ? Boolean(a.active)
+                  : ((Boolean(pluginFor?.active) && activeSource === 'plugin') || (Boolean(a.active) && activeSource !== 'plugin'));
+                const isDesktopSelectedNotInUse = !isEffective && !isPluginOnly
+                  && Boolean(hasMergedMeta ? a.desktopSelected : a.active);
+                const willHotSwitch = isPluginOnly || a.preferredSource === 'plugin' || (pluginHealthy && !envLockedDesktop);
+                const accountRegion: 'cn' | 'global' = (a.pluginRegion === 'global' || /workbuddy\.ai/i.test(a.domain || '')) ? 'global' : 'cn';
                 const title = titleOf(a);
                 return (
                   <div
@@ -602,7 +737,7 @@ export const AccountsPanel: React.FC = () => {
                             </span>
                             {isEffective ? (
                               <span className="wb-tag wb-tag-ok">{t('使用中', 'In use')}</span>
-                            ) : a.active ? (
+                            ) : isDesktopSelectedNotInUse ? (
                               <span className="wb-tag wb-tag-warn">{t('已选（未生效）', 'Selected (not in use)')}</span>
                             ) : null}
                             <span
@@ -627,7 +762,19 @@ export const AccountsPanel: React.FC = () => {
                                 {t('登录已失效（需重新登录）', 'Session rejected — sign in again')}
                               </span>
                             )}
-                            {pluginFor && <span className="wb-tag wb-tag-info">{t('双凭据', 'Dual credentials')}</span>}
+                            {a.desktopRevoked && hasDual && (
+                              <span
+                                className="wb-tag wb-tag-warn"
+                                title={t(
+                                  '桌面客户端退出登录吊销了桌面会话，但同账号独立插件凭据仍健康可用，已自动优先走插件会话。',
+                                  'Desktop sign-out revoked the desktop session, while the independent plugin OAuth session stays healthy and active.',
+                                )}
+                              >
+                                {t('桌面已吊销（走独立凭据）', 'Desktop revoked (using OAuth)')}
+                              </span>
+                            )}
+                            {isPluginOnly && <span className="wb-tag wb-tag-info">{t('插件', 'Plugin')}</span>}
+                            {hasDual && <span className="wb-tag wb-tag-info">{t('双凭据（独立会话）', 'Dual credentials (independent)')}</span>}
                             {a.hidden && <span className="wb-tag">{t('已隐藏', 'Hidden')}</span>}
                             {a.balance !== undefined && (
                               <span
@@ -656,10 +803,19 @@ export const AccountsPanel: React.FC = () => {
                               .filter(Boolean)
                               .join(' · ')}
                           </div>
-                          {pluginFor && (
+                          {hasDual && pluginFor && (
                             <div className="mt-1 text-[11.5px]" style={{ color: 'var(--info)' }}>
-                              {t('插件凭据 · ', 'Plugin credential · ')}
+                              {t('独立插件凭据 · ', 'Independent plugin OAuth · ')}
                               {pluginFor.nickname || pluginFor.uid.slice(0, 8)}
+                              {pluginHealthy ? t(' · 客户端退出不影响此会话', ' · survives desktop sign-out') : t(' · 已过期', ' · expired')}
+                            </div>
+                          )}
+                          {!isPluginOnly && !hasDual && a.authInvalid && (
+                            <div className="mt-1 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+                              {t(
+                                '桌面端点击「退出登录」会由客户端主动吊销服务端会话；点右侧「独立授权」获取独立插件凭据，或使用下方「桌面免吊销换号」。',
+                                'Clicking Sign Out in WorkBuddy revokes the server session; click "Add OAuth" for an independent session, or use Safe Desktop Switch below.',
+                              )}
                             </div>
                           )}
                         </div>
@@ -670,13 +826,22 @@ export const AccountsPanel: React.FC = () => {
                           <button
                             type="button"
                             disabled={acctBusy || !a.usable}
-                            onClick={() => void handleSwitchDesktop(a)}
+                            onClick={() => void handleSwitchAccount(a)}
+                            title={
+                              willHotSwitch
+                                ? t('通过独立插件凭据热切换，无需重启桥', 'Hot-switch via independent plugin OAuth without restarting the bridge')
+                                : ''
+                            }
                             className="wb-btn wb-btn-primary wb-btn-sm"
                           >
-                            {a.active && activeSource === 'plugin' ? t('改用桌面端', 'Use desktop') : t('切换', 'Switch')}
+                            {isDesktopSelectedNotInUse && !willHotSwitch
+                              ? t('改用桌面端', 'Use desktop')
+                              : willHotSwitch
+                                ? t('热切换', 'Hot-switch')
+                                : t('切换', 'Switch')}
                           </button>
                         )}
-                        {pluginFor && !(pluginFor.active && activeSource === 'plugin') && (
+                        {hasDual && pluginFor && !(pluginFor.active && activeSource === 'plugin') && (
                           <button
                             type="button"
                             disabled={acctBusy}
@@ -684,6 +849,21 @@ export const AccountsPanel: React.FC = () => {
                             className="wb-btn wb-btn-sm"
                           >
                             {t('用插件凭据', 'Use plugin')}
+                          </button>
+                        )}
+                        {!isPluginOnly && !hasDual && (
+                          <button
+                            type="button"
+                            disabled={startingLogin}
+                            onClick={() => void handleStartLogin(accountRegion)}
+                            title={t(
+                              '为该账号添加独立浏览器 OAuth 会话，之后客户端退出登录不会导致桥断线',
+                              'Add an independent browser OAuth session so desktop sign-out never revokes bridge access',
+                            )}
+                            className="wb-btn wb-btn-sm"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            {t('独立授权', 'Add OAuth')}
                           </button>
                         )}
                         <button
@@ -715,7 +895,7 @@ export const AccountsPanel: React.FC = () => {
                         >
                           <ArrowDown className="h-3.5 w-3.5" />
                         </button>
-                        {!a.active && (
+                        {!isEffective && !a.active && (
                           <button
                             type="button"
                             onClick={() => void handleToggleHidden(a, !a.hidden)}
@@ -724,6 +904,18 @@ export const AccountsPanel: React.FC = () => {
                             className="wb-btn wb-btn-ghost wb-btn-sm px-1.5"
                           >
                             {a.hidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                          </button>
+                        )}
+                        {isPluginOnly && a.userId && (
+                          <button
+                            type="button"
+                            onClick={() => void handleLogoutPlugin(a.userId!)}
+                            title={t('退出并清除插件凭据', 'Sign out & remove plugin credential')}
+                            aria-label={t(`退出 ${title}`, `Sign out ${title}`)}
+                            className="wb-btn wb-btn-ghost wb-btn-sm px-1.5"
+                            style={{ color: 'var(--fail)' }}
+                          >
+                            <LogOut className="h-3.5 w-3.5" />
                           </button>
                         )}
                       </div>
@@ -857,6 +1049,84 @@ export const AccountsPanel: React.FC = () => {
           )}
         </div>
 
+        {/* Desktop Safe-Switch Card (preserve previous desktop session without calling logout) */}
+        <div id="desktopSafeSwitchBox" className="wb-inset mt-4 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Shield className="h-3.5 w-3.5" style={{ color: 'var(--info)' }} />
+                <span className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>
+                  {t('桌面免吊销换号', 'Safe Desktop Account Switch')}
+                </span>
+                <span className="wb-tag wb-tag-info">{t('不触发服务端吊销', 'Preserves server session')}</span>
+              </div>
+              <p className="mt-1 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                {t(
+                  'WorkBuddy 桌面端点击「退出登录」会主动向服务端吊销旧会话。这里会先备份当前登录快照、关闭对应版本客户端、移除活动登录文件并重开进入登录页，让旧号继续可用。',
+                  'Clicking Sign Out in WorkBuddy revokes the server session. This backs up the active login snapshot, closes that edition, clears the active file, and relaunches directly to sign-in so the previous account remains usable.',
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={safeSwitchLoading || safeSwitchBusy}
+              onClick={() => void loadSafeSwitch()}
+              title={t('重新检测客户端状态', 'Re-check desktop client status')}
+              className="wb-btn wb-btn-ghost wb-btn-sm px-2"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${safeSwitchLoading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <SegmentedControl
+                value={safeEdition}
+                ariaLabel={t('选择桌面端版本', 'Select desktop edition')}
+                onChange={(v) => {
+                  setSafeEditionTouched(true);
+                  setSafeEdition(v === 'global' ? 'global' : 'cn');
+                }}
+                options={[
+                  {
+                    value: 'cn',
+                    label: t('国内版 (CN)', 'China (CN)'),
+                    disabled: safeSwitchBusy,
+                  },
+                  {
+                    value: 'global',
+                    label: t('国际版 (AI)', 'Global (AI)'),
+                    disabled: safeSwitchBusy,
+                  },
+                ]}
+              />
+              {(() => {
+                const ed = safeSwitchStatus?.editions?.[safeEdition];
+                if (!ed) return null;
+                return (
+                  <span className={`wb-tag ${ed.hasActiveLogin ? 'wb-tag-ok' : ''}`}>
+                    {ed.hasActiveLogin
+                      ? (ed.running
+                        ? t(`已登录 · 运行中 (${ed.runningCount})`, `Signed in · running (${ed.runningCount})`)
+                        : t('已登录 · 未运行', 'Signed in · stopped'))
+                      : t('当前无活动登录', 'No active login')}
+                  </span>
+                );
+              })()}
+            </div>
+            <button
+              type="button"
+              disabled={safeSwitchBusy || !(safeSwitchStatus?.editions?.[safeEdition]?.hasActiveLogin)}
+              onClick={() => void handleSafeSwitch()}
+              className="wb-btn wb-btn-sm"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              {safeSwitchBusy
+                ? t('正在准备换号…', 'Preparing switch…')
+                : t('准备免吊销换号', 'Prepare safe switch')}
+            </button>
+          </div>
+        </div>
+
         {/* Smoothly Collapsible Account Snapshot Archive & Recovery */}
         <Collapse open={archiveOpen} unmountOnExit>
           <div className="wb-inset mt-4 p-4 space-y-3">
@@ -971,7 +1241,7 @@ export const AccountsPanel: React.FC = () => {
                         {
                           value: 'auto',
                           label: pluginLogin.desktop?.available
-                            ? t('自动（桌面端优先）', 'Auto (desktop first)')
+                            ? t('自动（同号独立凭据优先）', 'Auto (independent OAuth first)')
                             : t('自动', 'Auto'),
                         },
                         ...(pluginLogin.desktop?.available || pluginLogin.configured === 'desktop'

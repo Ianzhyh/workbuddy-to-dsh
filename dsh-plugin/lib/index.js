@@ -3058,11 +3058,10 @@ async function maybeAutoSwitchAccount() {
         log(`自动切号失败：${out?.error || `HTTP ${res.status}`}`);
         return;
       }
-      // 控制台已写 .state.json 并重启桥；把插件的 supervisor 同步到新账号，
-      // 否则下一次 ensureReady 会按旧 authFile 把桥又重启回去。
-      syncBridgeAccountConfig();
+      // 控制台已写 .state.json 并重启桥时同步 supervisor；插件免重启热切无需重置 authFile。
+      if (out?.restarted !== false) syncBridgeAccountConfig();
       adapter.invalidate();
-      log(`${why}，已自动切换账号 -> ${target.name}`);
+      log(`${why}，已自动切换账号 -> ${target.name}${out?.hotSwitched ? '（插件热切）' : ''}`);
     } catch (error) {
       log('自动切号异常', error);
     } finally {

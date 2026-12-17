@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { switchDesktopAccount } = await import('../../dashboard/server.mjs');
+const { switchDesktopAccount, switchAccount } = await import('../../dashboard/server.mjs');
 
 const ACCOUNTS = [
   { name: 'a.info', path: '/auth/a.info', usable: true, userId: 'u1', account: '111' },
@@ -173,4 +173,57 @@ test('并发两次切号必须串行（停/起不交错），最终状态与最�
       `第 ${i / 2 + 1} 段操作被交错：${events.join(' | ')}`);
   }
   assert.equal(h.state().authFile, '/auth/a.info', '最终状态应是最后一次切换的账号');
+});
+
+test('switchAccount：目标拥有健康插件凭据时直接免重启热切（含 plugin:<uid> 与双凭据桌面文件名）', async () => {
+  const calls = [];
+  const baseDeps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeHealth: async () => ({ running: true, ok: true, body: { auth: { source: 'plugin', userId: 'u2' } } }),
+    bridgeAuthCredentials: async () => ({
+      credentials: [
+        { uid: 'u2', region: 'cn', nickname: 'User2', expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+        { uid: 'u-only', region: 'global', nickname: 'PluginOnly', expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+      ],
+    }),
+    bridgeAuthSource: async () => ({ configured: 'auto', envPinned: false }),
+    bridgeAuthActive: async (uid) => { calls.push(`active:${uid}`); return { ok: true }; },
+    bridgeSetAuthSource: async (src) => { calls.push(`source:${src}`); return { ok: true }; },
+    clearProbeResults: () => { calls.push('clearProbe'); },
+    invalidateQuotaCache: () => { calls.push('invalidateQuota'); },
+    switchDesktopAccount: async (f) => { calls.push(`desktop:${f}`); return { switched: true, restarted: true }; },
+  };
+
+  // 1. 双凭据桌面文件名 → 走热切，不重启桥
+  const r1 = await switchAccount('b.info', {}, baseDeps);
+  assert.equal(r1.switched, true);
+  assert.equal(r1.hotSwitched, true);
+  assert.equal(r1.restarted, false);
+  assert.equal(r1.source, 'plugin');
+  assert.deepEqual(calls, ['active:u2', 'source:plugin', 'clearProbe', 'invalidateQuota']);
+
+  // 2. 纯插件账号 plugin:<uid> → 热切成功
+  calls.length = 0;
+  const r2 = await switchAccount('plugin:u-only', {}, baseDeps);
+  assert.equal(r2.switched, true);
+  assert.equal(r2.hotSwitched, true);
+  assert.equal(r2.restarted, false);
+  assert.equal(r2.account.domain, 'www.workbuddy.ai');
+  assert.deepEqual(calls, ['active:u-only', 'source:plugin', 'clearProbe', 'invalidateQuota']);
+
+  // 3. forceDesktop: true → 跳过热切，走桌面文件重启
+  calls.length = 0;
+  const r3 = await switchAccount('b.info', { forceDesktop: true }, baseDeps);
+  assert.equal(r3.switched, true);
+  assert.equal(r3.restarted, true);
+  assert.ok(calls.includes('desktop:b.info'));
+
+  // 4. env 锁定 desktop 时拒绝纯插件账号
+  await assert.rejects(
+    () => switchAccount('plugin:u-only', {}, {
+      ...baseDeps,
+      bridgeAuthSource: async () => ({ configured: 'desktop', envPinned: true }),
+    }),
+    /环境变量锁定为 desktop/,
+  );
 });

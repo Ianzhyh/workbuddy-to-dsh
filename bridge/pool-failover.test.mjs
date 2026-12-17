@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, createHash, createCipheriv } from 'node:crypto';
 import { accountHealthKey } from '../lib/account-health.mjs';
 import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
 
@@ -455,4 +455,67 @@ test('逐账号探测：用账号自己的凭据、默认只选倍率明确为 0
     assert.equal(rb.ok, true);
     assert.equal(rb.changed, true);
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('插件来源（source=plugin）同区透明换号：主插件账号 429/6004 → 同请求内换到同区第二插件账号，绝不跨区', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-plugin-'));
+  const credKeyHex = randomBytes(32).toString('hex');
+  const credKeyBuf = Buffer.from(credKeyHex, 'hex');
+  const credDir = join(home, 'credentials');
+  mkdirSync(credDir, { recursive: true });
+
+  const sealCred = (cred) => {
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', credKeyBuf, iv);
+    c.setAAD(Buffer.from(`workbuddy-credential\0${cred.uid}\0v1`, 'utf8'));
+    const data = Buffer.concat([c.update(JSON.stringify(cred), 'utf8'), c.final()]);
+    return JSON.stringify({
+      v: 1, alg: 'aes-256-gcm', uid: cred.uid,
+      iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64'),
+    });
+  };
+  const writePluginCred = (cred) => {
+    const file = join(credDir, `${createHash('sha256').update(cred.uid).digest('hex').slice(0, 24)}.cred`);
+    writeFileSync(file, sealCred(cred));
+  };
+
+  const now = Date.now();
+  const p1 = { uid: 'uid-plug-cn-1', token: jwt('uid-plug-cn-1'), domain: 'www.workbuddy.cn', region: 'cn' };
+  const p2 = { uid: 'uid-plug-cn-2', token: jwt('uid-plug-cn-2'), domain: 'www.workbuddy.cn', region: 'cn' };
+  const pg = { uid: 'uid-plug-gl-3', token: jwt('uid-plug-gl-3'), domain: 'www.workbuddy.ai', region: 'global' };
+  for (const p of [p1, p2, pg]) {
+    writePluginCred({
+      uid: p.uid, accessToken: p.token, refreshToken: 'r-' + p.uid,
+      expiresAtMs: now + 20 * 86400_000, region: p.region, domain: p.domain,
+      nickname: p.uid, updatedAt: new Date(now).toISOString(),
+    });
+  }
+  writeFileSync(join(credDir, 'active.json'), JSON.stringify({ uid: p1.uid }));
+  writeFileSync(join(credDir, 'source.json'), JSON.stringify({ source: 'plugin' }));
+
+  const byToken = new Map([[p1.token, 'p1'], [p2.token, 'p2'], [pg.token, 'pg']]);
+  const behaviors = { p1: '429-6004', p2: 'ok', pg: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_CREDENTIAL_KEY: credKeyHex,
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3',
+    WORKBUDDY_FAILOVER_GAP_MS: '10',
+    WORKBUDDY_AUTH_FILE: join(home, 'missing-desktop.info'),
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const h = await healthOf(bridge.baseUrl);
+    assert.equal(h.auth?.source, 'plugin');
+    assert.equal(h.auth?.userId, p1.uid);
+
+    const r = await chat(bridge.baseUrl);
+    const bodyText = await r.text();
+    assert.equal(r.status, 200, `插件来源 429 应触发同请求内换到同区第二插件账号；实际 ${r.status}: ${bodyText.slice(0, 300)}\n${bridge.out().slice(-800)}`);
+    assert.deepEqual(upstream.chatSeen.map((x) => x.who).slice(0, 2), ['p1', 'p2'], '必须按同区顺序从 p1 换到 p2，不跨区选 pg');
+  } finally {
+    await bridge.stop();
+    await upstream.close();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
 });

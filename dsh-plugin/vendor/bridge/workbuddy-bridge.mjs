@@ -2498,81 +2498,10 @@ async function probeFollowUidForAdopt() {
   return probeAuthFileUid(pluginFollowPath());
 }
 
-let adoptInflight = null;
-/**
- * 单飞：启动时目录刷新与 /health 会并发调用这里。两次调用如果各跑一遍，
- * 后一次可能在前一次已经把来源改成 desktop 之后又按“没有基线”写回 plugin
- * （source.json 实测被这样来回覆盖）。并发调用必须共享同一个结论。
+/*
+ * 显式使用插件凭据（source === 'plugin'）时，不再因为桌面客户端换号/退出而抢回桌面来源：
+ * 桌面端退出会吊销服务端会话，插件 OAuth 凭据是独立的长期会话。
  */
-async function adoptDesktopAfterPluginSwitch() {
-  if (adoptInflight) return adoptInflight;
-  const task = adoptDesktopAfterPluginSwitchOnce();
-  adoptInflight = task;
-  try {
-    return await task;
-  } finally {
-    if (adoptInflight === task) adoptInflight = null;
-  }
-}
-
-async function adoptDesktopAfterPluginSwitchOnce() {
-  if (CREDENTIAL_SOURCE_PINNED) return false;
-  const followPath = pluginFollowPath();
-  if (!followPath) return false;
-  if ((await effectiveSource()) !== 'plugin') return false;
-  const followUid = await probeAuthFileUid(followPath);
-  if (!followUid) return false;
-  if (adoptedDesktopFollowUid === followUid) return false;
-  /*
-   * 基线 = 「用户选择插件登录时，桌面端是哪个账号」。
-   *   - 钉住过快照：`.state.json` 记录了那一刻的桌面 UID；
-   *   - 新版本登录/切换来源：source.json 记录了 desktopUid；
-   *   - 老 source.json 没有基线：用桌面文件与 source.json 的写入时间判断 ——
-   *     桌面文件在「选择插件」之后被重写，说明客户端换号（或最近一次使用
-   *     是桌面端）是更新的意图，跟随桌面；否则保留插件来源并补记基线。
-   *     这样升级后第一次就能跟上用户刚在客户端做的换号，而不是再等一次。
-   */
-  let baseline = credentialSourceMeta.desktopUid;
-  /*
-   * 老 source.json 有 updatedAt 但没有 desktopUid：选择时刻比 .state.json 的
-   * 钉住时刻更可靠，走下面的时间比较；连 updatedAt 都没有的远古文件才退回
-   * 钉住时的桌面 UID。
-   */
-  if (!baseline && !credentialSourceMeta.updatedAt) baseline = AUTH_FOLLOW_UID;
-  if (!baseline) {
-    let desktopIsNewer = !credentialSourceMeta.updatedAt;
-    try {
-      const st = statSync(followPath);
-      desktopIsNewer = !credentialSourceMeta.updatedAt || st.mtimeMs > credentialSourceMeta.updatedAt;
-    } catch { /* 桌面文件读不到：保持插件来源 */ }
-    if (!desktopIsNewer) {
-      // 结论可能已被并发调用改写；只有来源仍是 plugin 时才补记基线
-      if ((await effectiveSource()) === 'plugin') {
-        try { await setSourcePreference('plugin'); } catch { /* 写不了就仅进程内记住 */ }
-      }
-      return false;
-    }
-    log('plugin source had no desktop baseline; desktop login is newer, following desktop');
-  } else if (String(followUid) === String(baseline)) {
-    return false;
-  }
-  /*
-   * 先占住“已跟随这个 UID”：即使 setSourcePreference 内部有 await，
-   * 其他路径看到同一个桌面账号时也不会重复进入跟随分支。
-   */
-  adoptedDesktopFollowUid = String(followUid);
-  try {
-    await setSourcePreference('desktop');
-  } catch (e) {
-    adoptedDesktopFollowUid = '';
-    throw e;
-  }
-  memoryAuth = null;
-  authFileCache = null;
-  invalidateCatalogCache();
-  log('desktop account switched; following desktop instead of the plugin credential', followUid);
-  return true;
-}
 
 async function readStoredAuth() {
   // 先确认"桌面端是否换号"：换号后必须立刻改读桌面登录文件，
@@ -2803,12 +2732,6 @@ const CREDENTIAL_FAILOVER = (() => {
 })();
 /** 未用 env 锁定时的运行时选择（登录成功后切到 plugin，面板可切回）。 */
 let credentialSourcePreference = null;
-/**
- * source.json 里除 `source` 之外的元数据：
- *   - `desktopUid`：选择插件登录那一刻桌面端的账号（换号基线）；
- *   - `updatedAt`：选择时刻（诊断用）。
- */
-let credentialSourceMeta = { desktopUid: '', updatedAt: 0 };
 const CREDENTIAL_STORE_MODE = (() => {
   const raw = String(process.env.WORKBUDDY_CREDENTIAL_STORE || '').trim().toLowerCase();
   if (raw === 'memory' || raw === 'dpapi' || raw === 'file') return raw;
@@ -2855,8 +2778,15 @@ let credentialKey = null;
 let credentialKeyPrint = '';
 let credentialKeyPending = null; // 并发首次建钥合并：否则两个请求可能各写一把，先写的凭据再也解不开
 let pluginAuthCache = { file: '', uid: '', mtimeMs: -1, size: -1, auth: null };
+let credentialFilesCache = { dir: '', fp: '', keyPrint: '', list: null };
+let poolCredsCache = { at: 0, map: null };
+function invalidatePoolCredsCache() {
+  poolCredsCache = { at: 0, map: null };
+}
 function invalidatePluginAuthCache() {
   pluginAuthCache = { file: '', uid: '', mtimeMs: -1, size: -1, auth: null };
+  credentialFilesCache = { dir: '', fp: '', keyPrint: '', list: null };
+  invalidatePoolCredsCache();
 }
 let credentialLockTail = Promise.resolve();
 
@@ -2949,10 +2879,6 @@ async function effectiveSource() {
   try {
     const parsed = JSON.parse(readFileSync(credentialSourceFile(), 'utf8'));
     if (VALID_SOURCES.has(parsed?.source)) stored = parsed.source;
-    credentialSourceMeta = {
-      desktopUid: typeof parsed?.desktopUid === 'string' ? parsed.desktopUid : '',
-      updatedAt: Date.parse(parsed?.updatedAt) || 0,
-    };
   } catch { /* 没有就是 auto */ }
   /*
    * 上次选了 plugin，但凭据已经不存在（memory 模式重启 / 被手动删掉）：
@@ -2990,7 +2916,6 @@ async function setSourcePreference(source) {
     adoptedDesktopFollowUid = await probeFollowUidForAdopt();
     desktopUid = adoptedDesktopFollowUid || '';
   }
-  credentialSourceMeta = { desktopUid, updatedAt: Date.now() };
   // 来源变了 → 账号/区域可能也变了，模型目录必须重取（后台，不阻塞本请求）。
   invalidateCatalogCache();
   if (credentialStoreMode() === 'memory') return;
@@ -3388,19 +3313,49 @@ async function readAllPluginCredentials() {
  * @param {{ tolerant?: boolean }} [options] `tolerant` 时不把读失败记成全局错误
  */
 async function readCredentialFiles({ tolerant = false } = {}) {
-  const out = [];
   let files;
-  try { files = readdirSync(CREDENTIAL_DIR).filter((f) => f.endsWith('.cred')); }
-  catch { return out; }
+  try { files = readdirSync(CREDENTIAL_DIR).filter((f) => f.endsWith('.cred')).sort(); }
+  catch { return []; }
+  if (!files.length) return [];
+  const fpParts = [];
+  try {
+    const keyBuf = readFileSync(credentialKeyFile());
+    fpParts.push(`key:${createHash('sha256').update(keyBuf).digest('hex').slice(0, 16)}`);
+  } catch {
+    fpParts.push('key:none');
+  }
+  for (const file of files) {
+    try {
+      const st = statSync(join(CREDENTIAL_DIR, file));
+      fpParts.push(`${file}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      fpParts.push(`${file}:0:0`);
+    }
+  }
+  const fp = fpParts.join('|');
+  if (
+    credentialFilesCache.list
+    && credentialFilesCache.dir === CREDENTIAL_DIR
+    && credentialFilesCache.fp === fp
+    && credentialFilesCache.keyPrint === credentialKeyPrint
+  ) {
+    return credentialFilesCache.list.map((c) => ({ ...c }));
+  }
+  const out = [];
+  let hadError = false;
   for (const file of files) {
     const full = join(CREDENTIAL_DIR, file);
     try { out.push(await openCredential(readFileSync(full, 'utf8'))); }
     catch (e) {
+      hadError = true;
       if (!tolerant) {
         pluginCredentialError = `${file}: ${e.message}`;
         log('credential file unreadable', shortError(pluginCredentialError, 160));
       }
     }
+  }
+  if (!hadError) {
+    credentialFilesCache = { dir: CREDENTIAL_DIR, fp, keyPrint: credentialKeyPrint, list: out.map((c) => ({ ...c })) };
   }
   return out;
 }
@@ -4175,11 +4130,16 @@ async function rebuildLoginFileFromCredential(uid) {
   const prefix = /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/iu.test(domain)
     ? 'workbuddy-desktop-ai'
     : 'workbuddy-desktop';
-  const name = `${prefix}.${stamp}.rebuild-${process.pid}.info`;
+  const uidTag = safeArchiveSegment(String(uid)).slice(0, 8) || randomBytes(3).toString('hex');
+  let name = `${prefix}.${stamp}.rebuild-${uidTag}-${process.pid}.info`;
   if (ACTIVE_AUTH_NAMES.includes(name)) {
     return { ok: false, error: '拒绝覆盖客户端正在使用的活动登录文件' };
   }
-  const target = join(dir, name);
+  let target = join(dir, name);
+  if (existsSync(target)) {
+    name = `${prefix}.${stamp}.rebuild-${uidTag}-${process.pid}-${randomBytes(3).toString('hex')}.info`;
+    target = join(dir, name);
+  }
   try {
     writeFileSync(target, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   } catch (e) {
@@ -4443,16 +4403,35 @@ async function autoRestoreMissingCredentials(reason = 'sweep', opts = {}) {
     if (opts.forceSwitch === true) present = present.filter((p) => String(p.path || '').toLowerCase() !== String(AUTH_PATH || '').toLowerCase());
     const recent = Object.fromEntries(autoRestoreRecent.entries());
     const now = Date.now();
+    // 跳过已知桌面会话被服务端吊销（credential-rejected）或已拥有健康插件 OAuth 凭据的账号：
+    // 放回被吊销的桌面快照只会不断制造 401；已有健康独立插件凭据的账号也不需要桌面副本。
+    const revokedUids = new Set();
+    for (const [hk, entry] of Object.entries(healthStore.accounts || {})) {
+      if (!entry || entry.outcome !== 'credential-rejected') continue;
+      if (entry.credSource === 'plugin') continue;
+      const uidPart = String(hk).includes(':') ? String(hk).slice(String(hk).indexOf(':') + 1) : '';
+      if (uidPart) revokedUids.add(uidPart);
+    }
+    const pluginUids = new Set();
+    try {
+      const pCreds = await readAllPluginCredentials();
+      for (const c of pCreds) {
+        if (isPluginCredentialHealthy(c, { now, allowRefreshable: true })) pluginUids.add(String(c.uid));
+      }
+    } catch { /* 插件凭据读不到不影响自动恢复 */ }
     const wantUid = String(memoryAuth?.userId || authFileCache?.auth?.userId || '');
     const force = opts.forceSwitch === true && Boolean(wantUid);
-    // 强制切换场景：当前读取目标所属的账号不可用（文件坏了）。它若不在 present 里，就优先恢复它。
+    // 强制切换场景：当前读取目标所属的账号不可用（文件坏了）。它若不在 present 里且未被吊销/无健康插件凭据，就优先恢复它。
     const forceRow = force && !present.some((p) => String(p.userId || '') === wantUid)
+      && !revokedUids.has(wantUid) && !pluginUids.has(wantUid)
       ? archived.find((a) => String(a.uid || '') === wantUid && a.verified !== false && a.latest && a.expired !== true)
       : null;
     let targets = pickAutoRestoreTargets({
       archived,
       present: force ? present.filter((p) => String(p.userId || '') !== wantUid) : present,
       recent,
+      revokedUids,
+      pluginUids,
       now,
       cooldownMs: AUTO_RESTORE_COOLDOWN_MS,
     });
@@ -4535,6 +4514,10 @@ function enterpriseIdOfCredential(cred) {
 }
 
 function pluginAuthFromCredential(cred) {
+  const issuedAt = Number(cred.issuedAtMs)
+    || (cred.updatedAt ? Date.parse(String(cred.updatedAt)) || 0 : 0)
+    || Number(decodeJwt(cred.accessToken || '').iat || 0) * 1000
+    || 0;
   return {
     source: 'plugin',
     uid: cred.uid,
@@ -4544,6 +4527,7 @@ function pluginAuthFromCredential(cred) {
     refresh: cred.refreshToken || '',
     expiresAt: Number(cred.expiresAtMs) || 0,
     refreshExpiresAt: Number(cred.refreshExpiresAtMs) || 0,
+    issuedAt,
     userId: cred.uid,
     enterpriseId: enterpriseIdOfCredential(cred),
     tenantId: '',
@@ -4551,6 +4535,42 @@ function pluginAuthFromCredential(cred) {
     domain: cred.domain || (cred.region === 'global' ? 'www.workbuddy.ai' : 'www.codebuddy.cn'),
     region: cred.region || 'cn',
   };
+}
+
+/** 插件 OAuth 凭据是否健康可用（未过期或可刷新，且未被健康存储标记为插件侧吊销）。 */
+function isPluginCredentialHealthy(cred, { now = Date.now(), allowRefreshable = false } = {}) {
+  if (!cred || !cred.uid || !cred.accessToken) return false;
+  const exp = Number(cred.expiresAtMs) || 0;
+  const accessValid = !(exp > 0 && exp <= now);
+  if (!accessValid) {
+    if (!allowRefreshable) return false;
+    const hasRefresh = Boolean(cred.refreshToken);
+    const refExp = Number(cred.refreshExpiresAtMs) || 0;
+    if (!hasRefresh || (refExp > 0 && refExp <= now)) return false;
+  }
+  const region = cred.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(cred.domain || '')) ? 'global' : 'cn';
+  const entry = healthStore.accounts[accountHealthKey(region, cred.uid)];
+  if (entry && entry.outcome === 'credential-rejected') {
+    // 桌面端登出吊销（credSource === 'desktop'）只作废桌面会话，绝不波及独立的插件 OAuth 会话。
+    if (entry.credSource === 'plugin') {
+      const issued = Number(cred.issuedAtMs) || (cred.updatedAt ? Date.parse(String(cred.updatedAt)) || 0 : 0) || Number(decodeJwt(cred.accessToken || '').iat || 0) * 1000 || 0;
+      if (!shouldClearHealthForNewCredential(entry, issued)) return false;
+    }
+  }
+  return true;
+}
+
+/** 查找同 uid 下健康的插件 OAuth 凭据（用于同号优先、免受桌面登出吊销影响）。 */
+async function findHealthyPluginAuthForUid(uid, opts = {}) {
+  const id = String(uid || '').trim();
+  if (!id) return null;
+  try {
+    const creds = await readAllPluginCredentials();
+    const hit = creds.find((c) => String(c?.uid || '') === id && isPluginCredentialHealthy(c, opts));
+    return hit ? pluginAuthFromCredential(hit) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -4713,36 +4733,30 @@ function noteAuthIdentity(auth) {
 /** 内部解析 + 记录身份版本；对外只暴露 {@link resolveAuth}。 */
 async function resolveAuthInner() {
   if (API_KEY) return apiKeyAuth();
-  /*
-   * 每次解析凭据前确认桌面端是否换号。原先只有 readStoredAuth() 会做这件事，
-   * 所以来源是 plugin 时永远发现不了桌面换号（issue #6 的另一半）。
-   */
-  await syncAuthPathFollow();
-  let configured = await effectiveSource();
+  const configured = await effectiveSource();
   if (configured === 'api-key') {
     throw new Error('credential source is api-key but CODEBUDDY_API_KEY is not set');
   }
+  /*
+   * 显式选择插件来源（source === 'plugin'）时，不再因为桌面客户端换号/退出而把来源抢回桌面：
+   * 桌面端退出会吊销桌面会话，插件 OAuth 凭据是独立的长期会话，应保持由用户显式控制。
+   */
   if (configured === 'plugin') {
-    if (await adoptDesktopAfterPluginSwitch()) {
-      const adopted = await readStoredAuth();
-      log('adopted desktop auth', adopted.userId || '(none)', 'from', AUTH_PATH);
-      return adopted;
-    }
-    /*
-     * 并发请求可能在上面这一小段时间里已经完成了“跟随桌面”并把来源改成
-     * desktop。此时不能拿着开头读到的 plugin 继续走 readPluginAuth() ——
-     * 否则同一个账号切换会表现为「有的请求用新号、有的还用旧号」（启动时
-     * 的目录刷新与 /health 并发就撞过这个）。
-     */
-    configured = await effectiveSource();
-    if (configured === 'plugin') return await readPluginAuth();
+    return await readPluginAuth();
   }
+  await syncAuthPathFollow();
   if (configured === 'desktop') return await readStoredAuth();
-  // auto：桌面端优先（老行为不变），仅在**本地不可用**时回退到插件登录。
-  // 上游 401 不会触发中途换号 —— 账户可预测性优先（见 SECURITY 文档）。
+  // auto：读取桌面端当前账号；若同一 uid 拥有健康的独立插件 OAuth 凭据，优先使用该插件凭据
+  // （同一钱包不变，且不受桌面端退出登录吊销影响）。桌面读不到时回退到插件登录。
   let desktopError;
-  try { return await readStoredAuth(); }
-  catch (e) { desktopError = e; }
+  try {
+    const desktop = await readStoredAuth();
+    if (desktop?.userId) {
+      const sameUidPlugin = await findHealthyPluginAuthForUid(desktop.userId, { allowRefreshable: true });
+      if (sameUidPlugin) return sameUidPlugin;
+    }
+    return desktop;
+  } catch (e) { desktopError = e; }
   try { return await readPluginAuth(); }
   catch (e) {
     /** @type {Error & { code?: string }} */
@@ -5301,7 +5315,7 @@ async function doRefreshAuth(auth) {
       }
       // 结论性吊销：刷新跳 401/403，或业务 12153 / invalid_grant / session revoked / Offline user session。其它失败（超时/5xx/开关抖动）不判死。
       if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
-        recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', message: (reason || ('HTTP ' + res.status)).slice(0, 160), issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0 });
+        recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', credSource: auth?.source || 'desktop', message: (reason || ('HTTP ' + res.status)).slice(0, 160), issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0 }, { auth });
         // 刷新跳已确认吊销：记入本次进程的吊销身份，随后网关 HTML 401 也按结论性 session_dead 处理（session_dead 分支写 credentialInvalid）。
         { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
 
@@ -5402,7 +5416,18 @@ async function doRefreshPluginAuth(auth) {
   });
   const inner = parsed?.data?.data ?? parsed?.data;
   if (!res.ok || !inner?.accessToken) {
-    log('plugin refresh failed', res.status, shortError(parsed?.msg || text, 200));
+    const reason = String(parsed?.msg || parsed?.message || text || '').trim();
+    log('plugin refresh failed', res.status, shortError(reason, 200));
+    if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
+      recordAccountHealth(region, auth?.uid || auth?.userId || '', {
+        outcome: 'credential-rejected',
+        source: 'refresh',
+        credSource: 'plugin',
+        message: (reason || ('HTTP ' + res.status)).slice(0, 160),
+        issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0,
+      }, { auth });
+      { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
+    }
     return null;
   }
   const access = String(inner.accessToken);
@@ -7603,7 +7628,14 @@ function recordAccountHealth(region, uid, update, authOrOpts = {}) {
   const key = accountHealthKey(region, uid);
   const opts = /** @type {any} */ (authOrOpts && typeof authOrOpts === 'object' ? authOrOpts : {});
   // 结论性失败才长期出池；普通成功的 live 请求不能清除已结论性失败（需手动测试/凭据更换/正余额）。
-  const updateEntry = { ...update, atMs: update.atMs || Date.now(), region: region === 'global' ? 'global' : 'cn' };
+  const usedForSource = opts.auth || opts.usedAuth || null;
+  const credSource = String(update.credSource || usedForSource?.source || '').trim();
+  const updateEntry = {
+    ...update,
+    atMs: update.atMs || Date.now(),
+    region: region === 'global' ? 'global' : 'cn',
+    ...(credSource ? { credSource } : {}),
+  };
   const existing = healthStore.accounts[key];
   if (update.outcome === 'credential-rejected' && !(Number(updateEntry.issuedAt) > 0)) {
     // 记下「做出吊销结论时所用的那份凭据签发于何时」：之后读到更晚签发的新凭据（重新登录/续期）即作废旧结论。
@@ -7663,7 +7695,10 @@ function vaultCredentialFile(region, uid) {
  * 返回 Map<uid, Credential>（同一 uid 多份时取「更晚签发/刷新成功过」的那份）。
  * 绝不在返回或日志里泄露令牌。
  */
-async function readPoolCredentials() {
+async function readPoolCredentials({ forceRefresh = false } = {}) {
+  if (!forceRefresh && poolCredsCache.map && Date.now() - poolCredsCache.at < 15_000) {
+    return new Map(poolCredsCache.map);
+  }
   const byUid = new Map();
   try {
     const desktops = await readLocalAccounts();
@@ -7682,18 +7717,24 @@ async function readPoolCredentials() {
   } catch { /* 桌面文件读不到：不影响其它来源 */ }
   try {
     const plugins = await readAllPluginCredentials();
+    const now = Date.now();
     for (const p of plugins) {
       const uid = String(p?.uid || ''); if (!uid || !p.accessToken) continue;
       const prev = byUid.get(uid);
+      const issuedAt = Number(p.issuedAtMs) || (p.updatedAt ? Date.parse(String(p.updatedAt)) || 0 : 0) || Number(decodeJwt(p.accessToken || '').iat || 0) * 1000 || 0;
       const cand = {
         source: 'plugin', uid, userId: uid, access: p.accessToken, refresh: p.refreshToken || '',
-        expiresAt: Number(p.expiresAtMs) || 0, refreshExpiresAt: Number(p.refreshExpiresAtMs) || 0, issuedAt: Number(p.issuedAtMs) || 0,
+        expiresAt: Number(p.expiresAtMs) || 0, refreshExpiresAt: Number(p.refreshExpiresAtMs) || 0, issuedAt,
         domain: p.domain || (p.region === 'global' ? 'www.workbuddy.ai' : 'www.codebuddy.cn'),
         endpoint: EXPLICIT_ENDPOINT || p.endpoint || (p.region === 'global' ? 'https://www.workbuddy.ai' : 'https://copilot.tencent.com'),
-        enterpriseId: p.enterpriseId || '', tenantId: '', nickname: p.nickname || '', uin: '', authFile: '',
-        region: p.region === 'global' || /workbuddy.ai|codebuddy.ai/.test(String(p.domain || '')) ? 'global' : 'cn', fileMtimeMs: Number(p.mtimeMs) || 0,
+        enterpriseId: enterpriseIdOfCredential(p), tenantId: '', nickname: p.nickname || prev?.nickname || '', uin: prev?.uin || '', authFile: prev?.authFile || '',
+        region: p.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/.test(String(p.domain || '')) ? 'global' : 'cn', fileMtimeMs: Number(p.mtimeMs) || 0,
       };
-      if (!prev || (prev.source === 'plugin' && (Number(prev.fileMtimeMs) || 0) <= (cand.fileMtimeMs || 0))) byUid.set(uid, cand);
+      // 同 uid 优先健康的独立插件 OAuth 凭据（不受桌面登出吊销影响）；插件本身不可用时保留桌面那份。
+      const pluginHealthy = isPluginCredentialHealthy(p, { now, allowRefreshable: true });
+      if (!prev || pluginHealthy || (prev.source === 'plugin' && (Number(prev.fileMtimeMs) || 0) <= (cand.fileMtimeMs || 0))) {
+        byUid.set(uid, cand);
+      }
     }
   } catch { /* 插件凭据读不到不影响 */ }
   // 保险箱副本：只有「比桌面/插件那份更新」（签发时间更晚，或桌面那份已过期而副本未过期）才覆盖。
@@ -7723,40 +7764,55 @@ async function readPoolCredentials() {
       }
     }
   } catch { /* ignore */ }
+  poolCredsCache = { at: Date.now(), map: new Map(byUid) };
   return byUid;
 }
 
 /**
- * 账号池 ctx：在开启自动换号且初始凭据来自桌面时，为本次请求准备同区候选名单
+ * 账号池 ctx：在开启自动换号且初始凭据来自桌面或插件 OAuth 时，为本次请求准备同区候选名单
  * （不含初始账号；按可用性、健康结论与余额快照排序）。失败安全：任何异常都退化成单账号。
  */
 async function buildPoolCtx(initialAuth, model) {
   try {
     if (!poolFailoverEnabled()) return { eligible: false, initialAuth };
-    if (!initialAuth || initialAuth.source !== 'desktop') return { eligible: false, initialAuth };
-    if (String(process.env.WORKBUDDY_CREDENTIAL_SOURCE || '').toLowerCase() === 'plugin') return { eligible: false, initialAuth };
+    if (!initialAuth || (initialAuth.source !== 'desktop' && initialAuth.source !== 'plugin')) return { eligible: false, initialAuth };
+    const envSourcePin = CREDENTIAL_SOURCE_PINNED ? CREDENTIAL_SOURCE_ENV : '';
     const region = upstreamRegion(initialAuth) === 'intl' ? 'global' : 'cn';
-    const creds = await readPoolCredentials();
-    const initialUid = String(initialAuth.userId || '');
-    const candidates = [];
-    for (const [uid, c] of creds) {
-      if (uid === initialUid) continue;
-      const r = c.region === 'global' ? 'global' : 'cn';
-      if (r !== region) continue; // 绝不跨区
-      if (!(c.expiresAt > Date.now() + 30_000)) continue; // 过期/将过期不能当候选
-      const health = healthStore.accounts[accountHealthKey(r, uid)];
-      const excludedBy = exclusionOf(health, Date.now());
-      if (excludedBy) continue;
-      if (health?.outcome === 'model-busy' && health.modelId && health.modelId !== model) {
-        // 模型繁忙只对该模型生效；别的模型可以试
-      } else if (health?.outcome === 'model-busy') continue;
-      candidates.push({ uid, key: accountHealthKey(r, uid), c, health });
-    }
-    if (!candidates.length) return { eligible: false, initialAuth };
-    // 排序：可用优先 → 凭据更晚过期 → uid（稳定）。积分快照若有近期读数可后续接入。
-    candidates.sort((x, y) => (Number(y.c.expiresAt) || 0) - (Number(x.c.expiresAt) || 0) || (x.uid < y.uid ? -1 : 1));
-    log('pool ctx: candidates=' + candidates.length, candidates.map((x) => x.uid.slice(0, 8)).join(','));
-    return { eligible: true, initialAuth, region, candidates };
+    const initialUid = String(initialAuth.userId || initialAuth.uid || '');
+    let loaded = null;
+    // 懒加载候选池：正常 2xx 请求与本地快速拒绝（knownUnavailable）零开销，
+    // 仅在真正遇到账号级失败需要换号时才扫一次池（且 readPoolCredentials 自带缓存）。
+    const getCandidates = async () => {
+      if (loaded) return loaded;
+      const creds = await readPoolCredentials();
+      const candidates = [];
+      for (const [uid, c] of creds) {
+        if (uid === initialUid) continue;
+        if (envSourcePin === 'plugin' && c.source !== 'plugin') continue;
+        if (envSourcePin === 'desktop' && c.source !== 'desktop') continue;
+        const r = c.region === 'global' ? 'global' : 'cn';
+        if (r !== region) continue; // 绝不跨区
+        if (!(c.expiresAt > Date.now() + 30_000)) continue; // 过期/将过期不能当候选
+        const health = healthStore.accounts[accountHealthKey(r, uid)];
+        // 桌面侧吊销（credSource === 'desktop'）不阻挡同 uid 的独立插件 OAuth 凭据参与候选池。
+        const skipBecauseDesktopRevoked = health?.outcome === 'credential-rejected'
+          && health?.credSource === 'desktop'
+          && c.source === 'plugin';
+        const excludedBy = skipBecauseDesktopRevoked ? undefined : exclusionOf(health, Date.now());
+        if (excludedBy) continue;
+        if (health?.outcome === 'model-busy' && health.modelId && health.modelId !== model) {
+          // 模型繁忙只对该模型生效；别的模型可以试
+        } else if (health?.outcome === 'model-busy') continue;
+        candidates.push({ uid, key: accountHealthKey(r, uid), c, health });
+      }
+      candidates.sort((x, y) => (Number(y.c.expiresAt) || 0) - (Number(x.c.expiresAt) || 0) || (x.uid < y.uid ? -1 : 1));
+      if (candidates.length) {
+        log('pool ctx: candidates=' + candidates.length, candidates.map((x) => x.uid.slice(0, 8)).join(','));
+      }
+      loaded = candidates;
+      return loaded;
+    };
+    return { eligible: true, initialAuth, region, getCandidates };
   } catch (e) {
     log('pool ctx build failed', String(e?.message || e));
     return { eligible: false, initialAuth };
@@ -7805,7 +7861,7 @@ async function refreshPoolCredential(cred, region) {
         // 结论性刷新失败（401/403 或 12153/invalid_grant/session revoked）→ 记凭据被拒。
         const msg = String(body?.msg || body?.message || '').slice(0, 160) + ' (HTTP ' + res.status + ')';
         if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg)) {
-          recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 });
+          recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', credSource: cred.source || 'desktop', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { auth: cred });
           refreshFailedAt.set(key, Date.now());
         }
         return null;
@@ -7830,6 +7886,7 @@ async function refreshPoolCredential(cred, region) {
         Object.assign(memoryAuth, { access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt, issuedAt: next.issuedAt });
       }
       clearAccountHealthOnNewCredential(next.region, next.uid);
+      invalidatePoolCredsCache();
       return next;
     } catch (e) {
       log('pool refresh error', String(e?.message || e));
@@ -7904,7 +7961,7 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
   const payload = { model: targetModel, stream: false, max_tokens: 8, messages: [{ role: 'system', content: 'You are a helpful assistant.' }, { role: 'user', content: filler }] };
   const started = Date.now();
   try {
-    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: 'desktop' } });
+    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: cred.source || 'desktop' } });
     const status = Number(attempt.res?.status) || 0;
     if (attempt.res?.ok) {
       recordAccountHealth(region, uid, { outcome: 'ok', source: 'manual-test', modelId: targetModel }, { manual: true });
@@ -9094,7 +9151,8 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
    * 可用账号重试。只对账号级失败换号：限流、额度/积分耗尽、结论性登录失效、账号风控、
    * 最终 5xx/网络失败。请求/内容/模型/渠道/排队/网关边缘拒绝不换号。绝不跨区。
    */
-  const ctx = poolCtx && poolCtx.eligible === true && Array.isArray(poolCtx.candidates) && poolCtx.candidates.length >= 1
+  const ctx = poolCtx && poolCtx.eligible === true
+    && (typeof poolCtx.getCandidates === 'function' || (Array.isArray(poolCtx.candidates) && poolCtx.candidates.length >= 1))
     ? poolCtx : null;
   if (!ctx) {
     // 未开启池 / 没有候选：单次调用，与原行为逐字一致（仅透传 usedAuth 以支持逐账号探测）。
@@ -9105,6 +9163,7 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
   const failures = [];
   let attempt = await runWithoutPool(ctx.initialAuth || null);
   const switchedFrom = String(attempt.auth?.userId || ctx.initialAuth?.userId || '');
+  let candidates = Array.isArray(ctx.candidates) ? ctx.candidates : null;
   for (let hop = 0; hop < 8; hop += 1) {
     if (attempt.res.ok || clientSignal?.aborted) break;
     const status = Number(attempt.res?.status) || 0;
@@ -9123,7 +9182,11 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
     }
     const worth = ['rate_limit', 'quota', 'session_dead', 'account_restricted', 'server', 'network'].includes(kind);
     if (!worth) break;
-    const nextAuth = await pickNextPoolAuth(ctx.candidates, tried, region, clientSignal);
+    if (candidates === null) {
+      candidates = typeof ctx.getCandidates === 'function' ? (await ctx.getCandidates().catch(() => [])) : [];
+    }
+    if (!candidates.length) break;
+    const nextAuth = await pickNextPoolAuth(candidates, tried, region, clientSignal);
     if (!nextAuth) break;
     tried.add(String(nextAuth.userId || nextAuth.uid || ''));
     // 400ms 间隔（可中断）：用量上限按请求频率触发，零间隔会把每个候选都撞一遍。
@@ -14493,19 +14556,28 @@ async function checkinAccountList() {
     if (!rec || !rec.userId || !rec.access) return false;
     return !(rec.expiresAt > 0 && rec.expiresAt <= now);
   };
-  const byUid = new Map();
-  // 桌面在前：同一 uid 时它先占位，插件那份不会覆盖（去重优先级）
+  const desktopByUid = new Map();
   for (const rec of desktopRaw || []) {
     if (!usable(rec)) continue;
     const key = String(rec.userId);
-    if (!byUid.has(key)) byUid.set(key, rec);
+    if (!desktopByUid.has(key)) desktopByUid.set(key, rec);
   }
+  const byUid = new Map();
+  // 健康插件 OAuth 凭据优先占位：桌面登出吊销不会拖垮同 uid 仍存活的独立插件会话；
+  // 顺手补齐桌面记录里的 uin，方便下游按账号编号对齐别名。
   for (const cred of pluginRaw || []) {
+    if (!isPluginCredentialHealthy(cred, { now, allowRefreshable: false })) continue;
     const rec = pluginAccountShape(cred);
     if (!usable(rec)) continue;
     const key = String(rec.userId);
     if (!key || byUid.has(key)) continue;
+    const desk = desktopByUid.get(key);
+    if (desk?.uin && !rec.uin) rec.uin = desk.uin;
+    if (desk?.nickname && !rec.nickname) rec.nickname = desk.nickname;
     byUid.set(key, rec);
+  }
+  for (const [key, rec] of desktopByUid) {
+    if (!byUid.has(key)) byUid.set(key, rec);
   }
   return [...byUid.values()];
 }

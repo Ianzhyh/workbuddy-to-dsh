@@ -2326,6 +2326,27 @@ body.dark .wb-root,
       '退出失败：': 'Sign-out failed: ',
       '凭据来源已切换。': 'Credential source switched.',
       '自动（桌面端优先）': 'Auto (desktop first)',
+      '自动（同号独立凭据优先）': 'Auto (independent OAuth first)',
+      '桌面已吊销（走独立凭据）': 'Desktop revoked (using OAuth)',
+      '桌面客户端退出登录吊销了桌面会话，但同账号独立插件凭据仍健康可用，已自动优先走插件会话。':
+        'Desktop sign-out revoked the desktop session, while the independent plugin OAuth session stays healthy and active.',
+      '热切换': 'Hot-switch',
+      '通过独立插件凭据热切换，无需重启桥': 'Hot-switch via independent plugin OAuth without restarting the bridge',
+      '独立插件凭据 · 剩余 ': 'Independent plugin OAuth · Remaining ',
+      '客户端点「退出登录」会主动吊销服务端会话；可到下方「插件登录」添加独立授权，或用「桌面免吊销换号」保留旧号。':
+        'Clicking Sign Out in WorkBuddy revokes the server session; add an independent browser OAuth login below, or use Safe desktop switch to keep the previous account.',
+      '桌面免吊销换号': 'Safe desktop switch',
+      '准备中…': 'Preparing…',
+      '已登录': 'Signed in',
+      '无活动登录': 'No active login',
+      '准备换号失败：': 'Safe switch failed: ',
+      '桌面免吊销换号：不点客户端「退出登录」（避免服务端吊销旧会话），先备份当前登录快照、关闭所选版本客户端、移除活动登录文件并重开进入登录页。':
+        'Safe desktop switch: instead of clicking Sign Out (which revokes the server session), backs up the active login snapshot, closes the selected edition, removes the active login file, and relaunches to the sign-in screen.',
+      '已热切换到 ': 'Hot-switched to ',
+      '（无需重启桥）。': ' (no bridge restart).',
+      '（无需重启桥）': ' (no bridge restart)',
+      '国内版 (CN)': 'China (CN)',
+      '国际版 (AI)': 'Global (AI)',
       '仅桌面端': 'Desktop only',
       '仅插件登录': 'Plugin sign-in only',
       '企业版': 'Enterprise',
@@ -6448,7 +6469,7 @@ body.dark .wb-root,
        */
       const desktopUsable = data?.desktop?.available === true;
       const sourceOptions = [
-        { value: 'auto', label: desktopUsable ? '自动（桌面端优先）' : '自动' },
+        { value: 'auto', label: desktopUsable ? '自动（同号独立凭据优先）' : '自动' },
         ...(desktopUsable || sourceValue === 'desktop'
           ? [{ value: 'desktop', label: '仅桌面端' }]
           : []),
@@ -6858,6 +6879,16 @@ body.dark .wb-root,
       const panelQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000 });
       const panelAutoSwitchApi = useJson('/workbuddy/auto-switch', { interval: 0 });
       const [panelAutoSwitchBusy, setPanelAutoSwitchBusy] = useState(false);
+      const safeSwitchApi = useConsoleApi(CONSOLE_API + '/account/safe-switch', { interval: 0 });
+      const [safeEdition, setSafeEdition] = useState('cn');
+      const [safeEditionTouched, setSafeEditionTouched] = useState(false);
+      useEffect(() => {
+        if (safeEditionTouched) return;
+        const eds = safeSwitchApi.data?.editions;
+        if (!eds) return;
+        if (eds.cn?.hasActiveLogin) setSafeEdition('cn');
+        else if (eds.global?.hasActiveLogin) setSafeEdition('global');
+      }, [safeSwitchApi.data, safeEditionTouched]);
       /** uid → 余额（读不到为 null，显示破折号而不是 0）。 */
       const panelQuotaByUid = (() => {
         const map = new Map();
@@ -6986,42 +7017,40 @@ body.dark .wb-root,
           setMessage('切换失败：' + (res.data?.error || res.status));
         }
       };
-      const switchTo = async (name, { forceDesktop = false } = {}) => {
-        if (typeof window.confirm === 'function'
+      const switchTo = async (name, { forceDesktop = false, hotSwitch = false, label = '' } = {}) => {
+        if (!hotSwitch && typeof window.confirm === 'function'
           && !window.confirm(t('切换账号会重启桥，正在进行的请求会被中断。继续？'))) return;
         setWorking(name);
         setMessage('');
-        const res = await postJson(CONSOLE_API + '/account/switch', { file: name });
+        const res = await postJson(CONSOLE_API + '/account/switch', {
+          file: name,
+          ...(forceDesktop ? { forceDesktop: true } : {}),
+        });
         setWorking('');
-        if (res.data?.switched) {          /*
-           * 切桌面账号会重启桥；如果来源还停在 plugin，这个桌面账号依旧不会生效
-           * （插件 active 可能是另一个账号）。用户点的是"用这个桌面账号"，
-           * 所以把来源一起切到 desktop，避免"切了但没生效"。
-           *
-           * 这一步的结果必须读：以前直接丢弃响应，来源被 env 锁定 / 桥刚重启
-           * 都会让切换失败，而页面照样显示"两边同步" —— 请求实际还在扣插件账号。
-           */
+        if (res.data?.switched) {
+          const isHot = res.data.hotSwitched === true || res.data.restarted === false;
           let sourceFailure = null;
-          if (forceDesktop) {
+          if (forceDesktop && !isHot) {
             const source = await postJson('/workbuddy/login/source', { source: 'desktop' });
             if (source?.data?.ok !== true) {
               sourceFailure = source?.data?.error || `HTTP ${source?.status ?? '?'}`;
             }
             setPluginRefreshKey((k) => k + 1);
+          } else if (isHot) {
+            setPluginRefreshKey((k) => k + 1);
           }
-          // 切换成功：立刻刷本面板 + 强制重读状态（status?quota=1 会带着新账号的
-          // 积分回来；宿主端 reconciliation 也会因账号变化作废旧缓存）—— 不等 8 秒轮询。
-          // 诚实性：只有**新构建**的宿主才认识 quota=1（旧构建会静默忽略），
-          // 所以"积分已更新"这句话只在确认拿到新账号的积分时才说。
           const fresh = await getJson('/workbuddy/status?quota=1').catch(() => null);
           const quotaFresh = fresh && fresh.status === 200
             && fresh.data?.quotaAccount && fresh.data?.bridgeAccount
             && fresh.data.quotaAccount === fresh.data.bridgeAccount;
-          if (sourceFailure) {
-            setMessage('已把桌面登录文件切到 ' + (res.data?.account?.name || name)
+          const displayLabel = label || res.data?.account?.name || name;
+          if (isHot) {
+            setMessage(t('已热切换到 ') + displayLabel + t('（无需重启桥）。'));
+          } else if (sourceFailure) {
+            setMessage('已把桌面登录文件切到 ' + displayLabel
               + '，但凭据来源没能切回桌面端（' + sourceFailure + '）—— 请求可能仍走插件账号，请检查后重试。');
           } else {
-            setMessage('已切换到 ' + (res.data?.account?.name || name) + '。桥已重启，两边同步。'
+            setMessage('已切换到 ' + displayLabel + '。桥已重启，两边同步。'
               + (quotaFresh ? '积分已更新。' : '（积分正在后台刷新，稍后自动显示新账号的值。）'));
           }
         } else {
@@ -7163,6 +7192,34 @@ body.dark .wb-root,
           setMessage('恢复失败：' + (res.data?.error || res.status));
         }
       };
+      const prepareSafeSwitch = async () => {
+        const edLabel = safeEdition === 'global'
+          ? (en ? 'Global (WorkBuddy AI)' : '国际版 (WorkBuddy AI)')
+          : (en ? 'China (WorkBuddy)' : '国内版 (WorkBuddy)');
+        const ask = en
+          ? `Prepare safe desktop switch for ${edLabel}?\n\n1. Back up the active login file as a timestamped snapshot and update the archive.\n2. Close running ${edLabel} client processes (the other edition is untouched).\n3. Remove the active login file and relaunch directly to sign-in without revoking the previous server session.`
+          : `准备对 ${edLabel} 执行免吊销换号？\n\n1. 先将当前活动登录文件备份为同目录独立快照并同步归档；\n2. 关闭当前运行中的 ${edLabel} 客户端进程（不影响另一版本）；\n3. 移除活动登录文件并重开客户端进入登录页（不调用退出登录接口，原账号服务端会话继续有效）。`;
+        if (typeof window.confirm === 'function' && !window.confirm(ask)) return;
+        setWorking('safe-switch');
+        setMessage('');
+        const res = await postJson(CONSOLE_API + '/account/safe-switch', {
+          edition: safeEdition,
+          closeClient: true,
+          relaunchClient: true,
+        });
+        setWorking('');
+        if (res.data?.ok) {
+          setMessage(res.data.note || (en
+            ? `Saved snapshot ${res.data.snapshotName || ''} and prepared sign-in without revoking the previous session.`
+            : `已安全保存为 ${res.data.snapshotName || '快照'} 并准备好登录新账号（未触发服务端吊销）。`));
+          reload();
+          safeSwitchApi.reload();
+          if (reloadStatus) reloadStatus();
+        } else {
+          setMessage(t('准备换号失败：') + (res.data?.error || res.status));
+          safeSwitchApi.reload();
+        }
+      };
       const firstRun = distinct.length === 0 && pluginOnly.length === 0 && archived.length === 0;
       return h(Fragment, null,
         firstRun ? loginCard : null,
@@ -7224,21 +7281,22 @@ body.dark .wb-root,
               : '全部账号都被隐藏了 —— 勾选下方「显示已隐藏」可以恢复。')
             : null,
           visible.map((a) => {
+            const isPluginOnly = a.source === 'plugin' || a.hasDesktop === false || String(a.name || '').startsWith('plugin:');
             const pluginFor = a.userId ? pluginByUid.get(String(a.userId)) : null;
-            const pluginEffective = !!(pluginFor && pluginFor.active && effectiveSource === 'plugin');
-            const desktopEffective = !!(a.active && effectiveSource !== 'plugin');
+            const hasDual = !isPluginOnly && (a.hasPlugin === true || !!pluginFor);
+            const pluginHealthy = !!((a.hasPlugin && !a.pluginExpired) || (pluginFor && !pluginFor.expired));
+            const envLockedDesktop = pluginLoginData?.envPinned === true && pluginLoginData?.configured === 'desktop';
+            const pluginEffective = !!(pluginFor && pluginFor.active && effectiveSource === 'plugin')
+              || (isPluginOnly && !!a.active);
+            const desktopEffective = !isPluginOnly && !!(a.active && effectiveSource !== 'plugin');
+            const hasMergedMeta = typeof a.desktopSelected === 'boolean';
+            const isEffective = hasMergedMeta ? !!a.active : (pluginEffective || desktopEffective);
+            const isDesktopSelected = !isEffective && !isPluginOnly && !!(hasMergedMeta ? a.desktopSelected : a.active);
+            const willHotSwitch = isPluginOnly || a.preferredSource === 'plugin' || (pluginHealthy && !envLockedDesktop);
+            const displayTitle = a.alias || a.nickname || a.displayName || a.name;
             const cls = 'wb-account'
               + (a.usable ? '' : ' bad')
               + (a.hidden ? ' wb-account-hidden' : '');
-            /*
-             * 三段布局（与用量/请求面板的"主行 + 副行 + 工具行"一致）：
-             *   head    : 拖拽手柄 | 名字 + 状态徽标 | 改名 (+ 切换)
-             *   sub     : uin · domain / 剩余 X · 凭据 Y
-             *   toolbar : 上移 / 下移 / 隐藏（或改名时的输入框）
-             *
-             * 把"上移/下移/隐藏"从 head 拆出来独占一行 —— head 里就不会出现
-             * 「按钮一多就乱折行、把整行撑得歪七扭八」的局面，风格才和整页统一。
-             */
             return h('div', { key: a.name, className: cls, 'data-account': a.name },
               // ── head：拖拽手柄 + 标题 + 主操作 ──
               h('div', { className: 'wb-account-head' },
@@ -7251,23 +7309,29 @@ body.dark .wb-root,
                 }, '⋮⋮'),
                 h('div', { className: 'wb-account-title' },
                   h('b', { title: a.path || a.name, 'data-wb-raw': '' }, h(Raw, { text: a.alias || a.nickname || a.displayName || a.name })),
-                  (pluginEffective || desktopEffective)
+                  isEffective
                     ? h(Pill, { tone: 'ok', text: '使用中' })
-                    : a.active
+                    : isDesktopSelected
                       ? h(Pill, { tone: '', text: '已选（未生效）' })
                       : (a.usable ? h(Pill, { tone: '', text: '可用' }) : h(Pill, { tone: 'bad', text: a.error ? '不可用' : '未验证' })),
                   // 上游已拒绝这个登录（401）：即使本地文件看起来还没到期，也要明确标红，不能只显示「使用中 / 可用」。
                   a.authInvalid ? h(Pill, { tone: 'bad', text: '登录已失效（需重新登录）', title: a.error || a.health?.message || '' }) : null,
+                  a.desktopRevoked && hasDual ? h(Pill, {
+                    tone: 'warn',
+                    text: '桌面已吊销（走独立凭据）',
+                    title: '桌面客户端退出登录吊销了桌面会话，但同账号独立插件凭据仍健康可用，已自动优先走插件会话。',
+                  }) : null,
                   // 桥的逐账号健康结论（对齐 dsh-connect-workbuddy）：限流/耗尽/模型繁忙/网关拒绝等按出池原因显示，冷却到期自动消失。
                   a.health && a.health.excludedBy && !a.authInvalid ? h(Pill, { tone: 'warn', text: a.health.label || a.health.outcome, title: (a.health.message || '') + (a.health.retryAtMs ? ' · 恢复 ' + fmtTime(a.health.retryAtMs) : '') }) : null,
-                  (pluginEffective || desktopEffective)
+                  isEffective
                     ? (restricted
                       ? h(Pill, { tone: 'bad', text: en ? 'Account restricted' : '账号风控', title: en ? 'Re-login will not help; switch account.' : '重新登录无效，建议切换账号' })
                       : quotaLimit
                         ? h(Pill, { tone: 'warn', text: en ? 'Usage limit' : '额度上限', title: quotaReset ? (en ? 'Resets ' : '恢复 ') + quotaReset : '' })
                         : null)
                     : null,
-                  pluginFor ? h(Pill, { tone: '', text: '双凭据' }) : null,
+                  isPluginOnly ? h(Pill, { tone: '', text: '插件' }) : null,
+                  hasDual ? h(Pill, { tone: '', text: '双凭据' }) : null,
                   /*
                    * 余额胶囊：**始终渲染**，靠内容区分三态。
                    *
@@ -7281,21 +7345,33 @@ body.dark .wb-root,
                   a.hidden ? h(Pill, { tone: '', text: '已隐藏' }) : null),
                 h('div', { className: 'wb-account-primary' },
                   h(Btn, { disabled: saving, onClick: () => startEdit(a) }, '改名'),
-                  (!a.active || (effectiveSource === 'plugin' && !desktopEffective))
+                  !isEffective
                     ? h(Btn, {
                       disabled: !!working || busy || !a.usable,
-                      onClick: () => (a.active ? useDesktopSource() : switchTo(a.name, { forceDesktop: true })),
-                      title: a.error || (a.active ? '桥当前在用插件凭据；切回桌面端账号（同一份登录文件）' : ''),
-                    }, working === (a.active ? 'desktop-source' : a.name)
+                      onClick: () => {
+                        if (willHotSwitch) switchTo(a.name, { hotSwitch: true, label: displayTitle });
+                        else if (isDesktopSelected) useDesktopSource();
+                        else switchTo(a.name, { forceDesktop: true, label: displayTitle });
+                      },
+                      title: a.error || (willHotSwitch
+                        ? '通过独立插件凭据热切换，无需重启桥'
+                        : (isDesktopSelected ? '桥当前在用插件凭据；切回桌面端账号（同一份登录文件）' : '')),
+                    }, working === (isDesktopSelected && !willHotSwitch ? 'desktop-source' : a.name)
                       ? '切换中…'
-                      : (a.active ? '改用桌面端' : '切换'))
+                      : (willHotSwitch ? '热切换' : (isDesktopSelected ? '改用桌面端' : '切换')))
                     : null,
-                  pluginFor && !(pluginFor.active && effectiveSource === 'plugin')
+                  hasDual && pluginFor && !(pluginFor.active && effectiveSource === 'plugin')
                     ? h(Btn, {
                       disabled: working === 'plugin:' + pluginFor.uid,
                       onClick: () => usePluginForDesktop(pluginFor.uid),
                       title: '把请求切到这个账号的插件凭据（同一账号，钱包不变）',
                     }, working === 'plugin:' + pluginFor.uid ? '切换中…' : '用插件凭据')
+                    : null,
+                  isPluginOnly && a.userId
+                    ? h(Btn, {
+                      disabled: working === 'logout:' + a.userId,
+                      onClick: () => logoutPluginCredential(a.userId),
+                    }, '退出')
                     : null)),
               // ── sub：身份 + 凭据 ──
               h('div', { className: 'wb-account-sub' },
@@ -7303,22 +7379,22 @@ body.dark .wb-root,
                 (a.account || a.userId || '(未识别账号)')
                   + (a.domain ? ' · ' + a.domain : '')),
               h('div', { className: 'wb-account-sub' },
-                a.authInvalid
-                  ? '本地凭据剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
-                    + '，但上游已拒绝登录（' + (a.error || a.health?.message || a.upstreamError || '需重新登录') + '）—— 需要重新登录该账号'
-                  : '剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
-                    + ' · 凭据 ' + (a.encrypted ? 'AtRest 信封' : '明文')),
-              /*
-               * 额度上限与恢复时间**写在这一行上**，不只在顶部横幅里。
-               *
-               * 用户反馈（原话）：*"那个 deepseek 上限了在账号那里写一下，还有恢复时间也写一下"* ——
-               * 顶部横幅是概览页的，而用户是在**账号页**判断"该换哪个号"，站在这里
-               * 看不到"为什么这个号现在不能用来跑 deepseek-v4.1-flash、什么时候好"，
-               * 就得来回切页签。徽标只有「额度上限」四个字，恢复时间藏在悬停提示里 ——
-               * 触屏与键盘用户根本拿不到。所以：生效中的那一行多一条独立副行，
-               * 模型名 + 恢复时间全部明文写出，不依赖 tooltip。
-               */
-              (pluginEffective || desktopEffective) && quotaLimit
+                isPluginOnly
+                  ? h(Fragment, null,
+                    h('span', null, a.pluginRegion === 'global' ? '国际版' : '国内版'),
+                    h('span', null, ' · '),
+                    h('span', null, '独立插件凭据 · 剩余 '),
+                    h('span', null, a.expiresAt ? fmtRemaining(a.expiresAt) : '未知'))
+                  : (a.authInvalid
+                    ? '本地凭据剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
+                      + '，但上游已拒绝登录（' + (a.error || a.health?.message || a.upstreamError || '需重新登录') + '）—— 需要重新登录该账号'
+                    : '剩余 ' + (a.expiresAt ? fmtRemaining(a.expiresAt) : '未知')
+                      + ' · 凭据 ' + (a.encrypted ? 'AtRest 信封' : '明文'))),
+              !isPluginOnly && !hasDual && a.authInvalid
+                ? h('div', { className: 'wb-account-sub' },
+                  '客户端点「退出登录」会主动吊销服务端会话；可到下方「插件登录」添加独立授权，或用「桌面免吊销换号」保留旧号。')
+                : null,
+              isEffective && quotaLimit
                 ? h('div', { className: 'wb-account-sub wb-account-limit' },
                   h('span', { className: 'wb-account-limit-label' }, en ? 'Usage limit' : '额度上限'),
                   h('span', null, ' · '),
@@ -7328,7 +7404,7 @@ body.dark .wb-root,
                     ? h('span', null, (en ? 'resets ' : '恢复 ') + quotaReset)
                     : h('span', null, en ? 'reset time unknown' : '恢复时间未知'))
                 : null,
-              pluginFor
+              hasDual && pluginFor
                 ? h('div', { className: 'wb-account-sub' },
                   h('span', null, pluginEffective ? '插件凭据 · ' : '插件凭据（未使用）· '),
                   h('span', null, pluginFor.nickname || String(pluginFor.uid).slice(0, 8) + '…'),
@@ -7358,7 +7434,7 @@ body.dark .wb-root,
                       h(Btn, { sm: true, onClick: () => move(a.name, -1), title: '上移' }, '上移'),
                       h(Btn, { sm: true, onClick: () => move(a.name, 1), title: '下移' }, '下移'),
                       // 生效中的那个不能隐藏（服务端也会拒），所以不渲染这个按钮
-                      a.active ? null : h(Btn, { sm: true, onClick: () => toggleHidden(a) }, a.hidden ? '恢复' : '隐藏'))));
+                      (isEffective || a.active) ? null : h(Btn, { sm: true, onClick: () => toggleHidden(a) }, a.hidden ? '恢复' : '隐藏'))));
           })),
           ...pluginOnly.map((c) => {
             const isEffective = c.active && effectiveSource === 'plugin'
@@ -7478,7 +7554,34 @@ body.dark .wb-root,
               },
             }, working === 'archive-sweep' ? '存档中…' : '立即存档登录状态')),
           h('p', { className: 'wb-note wb-account-recover-note' },
-            '换号前会自动存档；已归档的账号会保留在上方列表并标「已归档」，可直接点恢复。'))),
+            '换号前会自动存档；已归档的账号会保留在上方列表并标「已归档」，可直接点恢复。'),
+          h('div', { className: 'wb-actions', style: { marginTop: '10px', flexWrap: 'wrap', alignItems: 'center' } },
+            h(Btn, {
+              sm: true,
+              primary: safeEdition === 'cn',
+              disabled: working === 'safe-switch',
+              onClick: () => { setSafeEditionTouched(true); setSafeEdition('cn'); },
+            }, '国内版 (CN)'),
+            h(Btn, {
+              sm: true,
+              primary: safeEdition === 'global',
+              disabled: working === 'safe-switch',
+              onClick: () => { setSafeEditionTouched(true); setSafeEdition('global'); },
+            }, '国际版 (AI)'),
+            (() => {
+              const ed = safeSwitchApi.data?.editions?.[safeEdition];
+              if (!ed) return null;
+              return h(Pill, {
+                tone: ed.hasActiveLogin ? 'ok' : '',
+                text: ed.hasActiveLogin ? '已登录' : '无活动登录',
+              });
+            })(),
+            h(Btn, {
+              disabled: working === 'safe-switch' || !(safeSwitchApi.data?.editions?.[safeEdition]?.hasActiveLogin),
+              onClick: () => { void prepareSafeSwitch(); },
+            }, working === 'safe-switch' ? '准备中…' : '桌面免吊销换号')),
+          h('p', { className: 'wb-note wb-account-recover-note' },
+            '桌面免吊销换号：不点客户端「退出登录」（避免服务端吊销旧会话），先备份当前登录快照、关闭所选版本客户端、移除活动登录文件并重开进入登录页。'))),
         firstRun ? null : loginCard,
         h(ImportCard, { onOpen: onOpenImport }));
     }
@@ -12604,22 +12707,31 @@ const probeOne = async (id) => {
        * 否则来源还停在 plugin 时，切了也不会生效（面板会显示"已切"却在扣旧号）。
        * 采用行内二次确认（`confirmSwitch`）替代阻塞窗口的 window.confirm。
        */
-      const switchDesktop = async (name) => {
+      const switchDesktop = async (name, opts = {}) => {
+        const hot = opts.hot === true;
         setConfirmSwitch(null);
         setBusy('switch:' + name);
         setNotice({ text: '', bad: false });
         try {
-          const res = await postJson(CONSOLE_API + '/account/switch', { file: name });
+          const res = await postJson(CONSOLE_API + '/account/switch', {
+            file: name,
+            ...(hot ? {} : { forceDesktop: true }),
+          });
           if (!res.data?.switched) {
             setNotice({ text: t('切换失败：') + (res.data?.error || res.status), bad: true });
             return;
           }
-          const source = await postJson('/workbuddy/login/source', { source: 'desktop' });
-          const label = res.data?.account?.name || name;
-          setNotice(source.data?.ok
-            // 句号按语言取：`t('已切换到')` 只翻前缀，尾部标点不能跟着中文走。
-            ? { text: t('已切换到') + ' ' + label + sentenceEnd(), bad: false }
-            : { text: t('切换失败：') + (source.data?.error || source.status), bad: true });
+          const isHot = res.data.hotSwitched === true || res.data.restarted === false;
+          const label = opts.label || res.data?.account?.name || name;
+          if (isHot) {
+            setNotice({ text: t('已热切换到 ') + label + t('（无需重启桥）') + sentenceEnd(), bad: false });
+          } else {
+            const source = await postJson('/workbuddy/login/source', { source: 'desktop' });
+            setNotice(source.data?.ok
+              // 句号按语言取：`t('已切换到')` 只翻前缀，尾部标点不能跟着中文走。
+              ? { text: t('已切换到') + ' ' + label + sentenceEnd(), bad: false }
+              : { text: t('切换失败：') + (source.data?.error || source.status), bad: true });
+          }
           accountApi.reload();
           loginApi.reload();
           /*
@@ -13470,8 +13582,12 @@ const probeOne = async (id) => {
               : h('div', { className: 'wb-rail-list' },
                 rows.length
                   ? rows.map((a) => {
-                    const active = effectiveSource === 'desktop'
-                      && (a.active === true || (a.userId && a.userId === effectiveUid));
+                    const isPluginRow = a.source === 'plugin' || a.hasDesktop === false || String(a.name || '').startsWith('plugin:');
+                    const active = typeof a.desktopSelected === 'boolean'
+                      ? a.active === true
+                      : (effectiveSource === 'desktop'
+                        && (a.active === true || (a.userId && a.userId === effectiveUid)));
+                    const canHotSwitch = isPluginRow || a.preferredSource === 'plugin';
                     const lim = a.userId ? limitCountByUid.get(a.userId) : null;
                     return h('div', {
                       className: 'wb-rail-item' + (active ? ' on' : ''),
@@ -13504,8 +13620,10 @@ const probeOne = async (id) => {
                           : h(Btn, {
                             sm: true,
                             disabled: busy === 'switch:' + a.name || consoleDown || a.usable === false,
-                            onClick: () => setConfirmSwitch({ name: a.name, label: desktopLabel(a) }),
-                          }, busy === 'switch:' + a.name ? t('切换中…') : t('切换'))));
+                            onClick: () => (canHotSwitch
+                              ? switchDesktop(a.name, { hot: true, label: desktopLabel(a) })
+                              : setConfirmSwitch({ name: a.name, label: desktopLabel(a) })),
+                          }, busy === 'switch:' + a.name ? t('切换中…') : (canHotSwitch ? t('热切换') : t('切换')))));
                   })
                   : h('div', { className: 'wb-rail-empty' }, t('没有可切换的账号。'))),
             h('div', { className: 'wb-rail-foot' },

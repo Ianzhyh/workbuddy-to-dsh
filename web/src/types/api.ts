@@ -251,8 +251,64 @@ export interface AccountEntry {
   authInvalid?: boolean;
   upstreamError?: string;
   /** 桥的逐账号健康结论（对齐 dsh-connect-workbuddy）：outcome/excludedBy/冷却时刻/脱敏原因。 */
-  health?: { outcome: string; excludedBy?: string | null; label?: string; retryAtMs?: number; modelId?: string; message?: string; source?: string };
+  health?: { outcome: string; excludedBy?: string | null; label?: string; retryAtMs?: number; modelId?: string; message?: string; source?: string; credSource?: string };
   available?: boolean;
+  error?: string;
+  /** 统一账号模型字段：桌面/插件合并与优先来源 */
+  source?: 'desktop' | 'plugin' | string;
+  hasDesktop?: boolean;
+  hasPlugin?: boolean;
+  pluginUid?: string;
+  pluginRegion?: 'cn' | 'global' | string;
+  pluginActive?: boolean;
+  pluginExpired?: boolean;
+  preferredSource?: 'desktop' | 'plugin' | string;
+  effectiveSource?: 'desktop' | 'plugin' | string;
+  desktopSelected?: boolean;
+  desktopRevoked?: boolean;
+}
+
+export interface DesktopSafeSwitchEditionStatus {
+  edition: 'cn' | 'global';
+  label: string;
+  labelEn: string;
+  installed: boolean;
+  hasActiveLogin: boolean;
+  activePath: string;
+  launcherExe: string;
+  running: boolean;
+  runningCount: number;
+  account?: {
+    uid?: string;
+    uin?: string;
+    domain?: string;
+  };
+}
+
+export interface DesktopSafeSwitchStatusResponse {
+  ok: boolean;
+  editions?: {
+    cn?: DesktopSafeSwitchEditionStatus;
+    global?: DesktopSafeSwitchEditionStatus;
+  };
+  platform?: string;
+  error?: string;
+}
+
+export interface DesktopSafeSwitchResult {
+  ok: boolean;
+  edition?: 'cn' | 'global';
+  label?: string;
+  activePath?: string;
+  snapshotName?: string;
+  snapshotPath?: string;
+  closedCount?: number;
+  relaunched?: boolean;
+  launchExe?: string;
+  launchError?: string;
+  note?: string;
+  code?: string;
+  runningCount?: number;
   error?: string;
 }
 

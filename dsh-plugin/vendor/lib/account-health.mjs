@@ -38,6 +38,7 @@ export function normalizeHealthEntry(entry) {
     ...(entry.modelId ? { modelId: String(entry.modelId).slice(0, 80) } : {}),
     ...(entry.message ? { message: String(entry.message).slice(0, 240) } : {}),
     ...(entry.source ? { source: String(entry.source) } : {}),
+    ...(entry.credSource ? { credSource: String(entry.credSource) } : {}),
     ...(entry.region ? { region: String(entry.region) } : {}),
     ...(entry.accountName ? { accountName: String(entry.accountName).slice(0, 80) } : {}),
     // 做出这次结论时所用凭据的签发时刻（毫秒）。之后若读到**更晚签发**的凭据，
@@ -214,6 +215,11 @@ export function annotateAccountsHealth(accounts, accountsHealth, now = Date.now(
     const entry = uid ? normalizeHealthEntry(store[accountHealthKey(region, uid)]) : null;
     if (!entry) continue;
     if (entry.outcome === 'credential-rejected' && authed && authed.has(uid)) continue;
+    // 桌面侧登出吊销（credSource === 'desktop'）只作废桌面会话，不把已拥有健康插件 OAuth 凭据的同一账号标死。
+    if (entry.outcome === 'credential-rejected' && entry.credSource === 'desktop' && a.hasPlugin === true && a.preferredSource === 'plugin') {
+      a.desktopRevoked = true;
+      continue;
+    }
     if (entry.outcome === 'out-of-credit' && positive && positive.has(uid)) continue;
     const excludedBy = exclusionOf(entry, now);
     a.health = { ...entry, excludedBy: excludedBy || null, label: healthOutcomeLabel(entry.outcome, false) };

@@ -82,3 +82,19 @@ test('chooseAuthPathAfterAutoRestore：当前 uid 未知且文件不可用 → �
   const next = chooseAuthPathAfterAutoRestore({ restored, currentPath: 'C:\\auth\\gone.info', currentUid: '', currentUsable: false });
   assert.deepEqual(next, { path: 'C:\\auth\\restored-a.info', uid: 'uid-a' });
 });
+
+test('pickAutoRestoreTargets：跳过已知桌面吊销（revokedUids）与已有健康插件凭据（pluginUids）的归档账号', () => {
+  const rows = [
+    archived('revoked', { uid: 'uid-revoked' }),
+    archived('has-plugin', { uid: 'uid-plugin' }),
+    archived('normal', { uid: 'uid-normal' }),
+  ];
+  const targets = pickAutoRestoreTargets({
+    archived: rows,
+    present: [],
+    revokedUids: new Set(['uid-revoked']),
+    pluginUids: ['uid-plugin'],
+    now: NOW,
+  });
+  assert.deepEqual(targets.map((t) => t.key), ['normal'], '只应恢复既未吊销又无独立插件凭据的归档账号');
+});
