@@ -611,6 +611,14 @@ export const AccountsPanel: React.FC = () => {
                             >
                               {a.usable ? t('可用', 'Available') : t('不可用', 'Unavailable')}
                             </span>
+                            {a.health && a.health.excludedBy && !a.authInvalid && (
+                              <span
+                                className="wb-tag wb-tag-warn"
+                                title={a.health.message || ''}
+                              >
+                                {a.health.label || a.health.outcome}
+                              </span>
+                            )}
                             {a.authInvalid && (
                               <span
                                 className="wb-tag wb-tag-fail"

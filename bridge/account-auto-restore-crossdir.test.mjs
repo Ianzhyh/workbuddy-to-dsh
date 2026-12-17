@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, 'workbuddy-bridge.mjs');
@@ -121,3 +121,6 @@ test('跨目录：同号还活在旧登录目录时不被误判消失；真正�
     try { rmSync(home, { recursive: true, force: true }); } catch { /* Windows 句柄 */ }
   }
 });
+
+// 文件级收尾：即使某个用例在 try 之前抛错，也不留下监听 socket / 子进程导致 node --test 挂住。
+test.after(async () => { await new Promise((r) => setTimeout(r, 50)); });

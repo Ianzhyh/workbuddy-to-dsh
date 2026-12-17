@@ -7258,6 +7258,8 @@ body.dark .wb-root,
                       : (a.usable ? h(Pill, { tone: '', text: '可用' }) : h(Pill, { tone: 'bad', text: a.error ? '不可用' : '未验证' })),
                   // 上游已拒绝这个登录（401）：即使本地文件看起来还没到期，也要明确标红，不能只显示「使用中 / 可用」。
                   a.authInvalid ? h(Pill, { tone: 'bad', text: '登录已失效（上游 401）', title: a.error || '' }) : null,
+                  // 桥的逐账号健康结论（对齐 dsh-connect-workbuddy）：限流/耗尽/模型繁忙/网关拒绝等按出池原因显示，冷却到期自动消失。
+                  a.health && a.health.excludedBy && !a.authInvalid ? h(Pill, { tone: 'warn', text: a.health.label || a.health.outcome, title: (a.health.message || '') + (a.health.retryAtMs ? ' · 恢复 ' + fmtTime(a.health.retryAtMs) : '') }) : null,
                   (pluginEffective || desktopEffective)
                     ? (restricted
                       ? h(Pill, { tone: 'bad', text: en ? 'Account restricted' : '账号风控', title: en ? 'Re-login will not help; switch account.' : '重新登录无效，建议切换账号' })

@@ -51,7 +51,7 @@ export function isAccountExpired(entry, now = Date.now()) {
  */
 export function pickAccountFailoverTarget(accounts, currentUid = '', { now = Date.now() } = {}) {
   const usable = (Array.isArray(accounts) ? accounts : [])
-    .filter((a) => a && a.usable === true && a.authInvalid !== true && a.hidden !== true && !isAccountExpired(a, now));
+    .filter((a) => a && a.usable === true && a.available !== false && a.authInvalid !== true && !a.health?.excludedBy && a.hidden !== true && !isAccountExpired(a, now));
   if (usable.length < 2) return null;
   const uid = currentUid === undefined || currentUid === null ? '' : String(currentUid);
   const idOf = (a) => String(a.userId ?? a.account ?? '');
@@ -158,7 +158,7 @@ export function expiringCredits(packages, now = Date.now()) {
  */
 export function rankAccounts(accounts, { now = Date.now(), excludeUid = '' } = {}) {
   const list = (Array.isArray(accounts) ? accounts : []).filter((a) => {
-    if (!a || a.usable !== true || a.authInvalid === true || a.hidden === true) return false;
+    if (!a || a.usable !== true || a.available === false || a.authInvalid === true || a.health?.excludedBy || a.hidden === true) return false;
     if (isAccountExpired(a, now)) return false;
     if (excludeUid && String(a.userId ?? a.account ?? '') === String(excludeUid)) return false;
     return true;
@@ -233,7 +233,7 @@ export function pickFailoverTarget(accounts, currentUid = '', { now = Date.now()
    * 等于放弃了"和改动前逐字等价"这个保证。
    */
   const hasExpiring = list.some((a) => {
-    if (!a || a.usable !== true || a.authInvalid === true || a.hidden === true) return false;
+    if (!a || a.usable !== true || a.available === false || a.authInvalid === true || a.health?.excludedBy || a.hidden === true) return false;
     if (isAccountExpired(a, now)) return false;
     if (!a.quota || !Array.isArray(a.quota.packages)) return false;
     return expiringCredits(a.quota.packages, now).expiring > 0;

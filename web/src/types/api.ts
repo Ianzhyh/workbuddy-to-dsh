@@ -250,6 +250,9 @@ export interface AccountEntry {
   /** 上游实测已拒绝这个登录（401 / 会话被撤销）。本地 remainingMs 仍可能为正。 */
   authInvalid?: boolean;
   upstreamError?: string;
+  /** 桥的逐账号健康结论（对齐 dsh-connect-workbuddy）：outcome/excludedBy/冷却时刻/脱敏原因。 */
+  health?: { outcome: string; excludedBy?: string | null; label?: string; retryAtMs?: number; modelId?: string; message?: string; source?: string };
+  available?: boolean;
   error?: string;
 }
 

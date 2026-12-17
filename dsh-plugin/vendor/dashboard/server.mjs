@@ -46,6 +46,9 @@ import {
   readBridgeLog,
   reconcileAccountPin,
   reconcileAccountVisibility,
+  bridgeAccountsHealth,
+  bridgeAccountProbe,
+  bridgeAccountsVault,
 } from '../lib/diagnostics.mjs';
 import { readDshStatus, writeRegistration } from '../lib/dsh.mjs';
 import {
@@ -70,6 +73,7 @@ import {
 import { effectiveAuthFile, readAccountAliases, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
+import { annotateAccountsHealth } from '../lib/account-health.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
@@ -1177,6 +1181,7 @@ async function maybeAutoSwitchAccount() {
         signal: AbortSignal.timeout(12000),
       }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
       if (quotaAll && Array.isArray(quotaAll.accounts)) annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
+      if (health.body?.accountHealth) annotateAccountsHealth(listed.accounts, health.body.accountHealth);
     } catch { /* 读不到实测就沿用本地判定 */ }
     const target = pickFailoverTarget(listed.accounts, health.body?.auth?.userId || '');
     const why = signal.reason === 'quota'
@@ -2461,6 +2466,7 @@ const server = createServer(async (req, res) => {
        * 之前界面只看 usable，把被上游撤销会话的号显示成「可用 / 使用中」，误导了用户。
        */
       annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
+      if (alive?.body?.accountHealth) annotateAccountsHealth(listed.accounts, alive.body.accountHealth);
     }
     /*
      * 「账号有用了就不要隐藏」：拿到上游实测后对一次隐藏表。
@@ -2487,6 +2493,7 @@ const server = createServer(async (req, res) => {
             if (row.error) a.balanceError = String(row.error).slice(0, 160);
           }
           annotateAccountUpstreamHealth(listed.accounts, quotaAccounts);
+          if (alive?.body?.accountHealth) annotateAccountsHealth(listed.accounts, alive.body.accountHealth);
         }
       }
     } catch (error) {
@@ -2800,6 +2807,47 @@ const server = createServer(async (req, res) => {
       } catch (err) {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
         sendJson(res, 400, { ok: false, error: err.message });
+      }
+      return;
+    }
+
+    if (route === '/api/account/health') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'POST only' }); return; }
+      try {
+        const parsed = await readBody(req).then((raw) => (raw ? JSON.parse(raw) : {})).catch(() => ({}));
+        const action = String(parsed?.action || '');
+        if (action === 'probe') {
+          const uid = typeof parsed?.uid === 'string' ? parsed.uid.trim() : '';
+          if (!uid) { sendJson(res, 400, { ok: false, error: 'uid is required' }); return; }
+          const out = await bridgeAccountProbe({ uid, model: typeof parsed?.model === 'string' ? parsed.model : '', ...(parsed?.inputTokens ? { inputTokens: parsed.inputTokens } : {}), ...(parsed?.confirmCharged === true ? { confirmCharged: true } : {}) }).catch((e) => ({ ok: false, error: e?.message || String(e), status: e?.status || 502 }));
+          sendJson(res, 200, out);
+          return;
+        }
+        if (action === 'reset') {
+          const uid = typeof parsed?.uid === 'string' ? parsed.uid.trim() : '';
+          const r2 = await fetch(config.bridge.url + '/v1/accounts/health', { method: 'POST', headers: { Authorization: 'Bearer ' + config.bridge.token, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'reset', ...(uid ? { uid } : {}) }), signal: AbortSignal.timeout(8000) }).then((r) => r.json()).catch(() => ({ ok: false, error: 'bridge unavailable' }));
+          sendJson(res, 200, r2);
+          return;
+        }
+        if (action === 'vault') {
+          const out = await bridgeAccountsVault().catch((e) => ({ ok: false, error: e?.message || String(e) }));
+          sendJson(res, 200, out);
+          return;
+        }
+        if (action === 'list') {
+          const out = await bridgeAccountsHealth().catch((e) => ({ ok: false, error: e?.message || String(e) }));
+          sendJson(res, 200, out);
+          return;
+        }
+        if (action === 'maintain') {
+          const r2 = await fetch(config.bridge.url + '/v1/accounts/health', { method: 'POST', headers: { Authorization: 'Bearer ' + config.bridge.token, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'maintain' }), signal: AbortSignal.timeout(90000) }).then((r) => r.json()).catch(() => ({ ok: false, error: 'bridge unavailable' }));
+          sendJson(res, 200, r2);
+          return;
+        }
+        sendJson(res, 400, { ok: false, error: 'unknown action' });
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
       }
       return;
     }

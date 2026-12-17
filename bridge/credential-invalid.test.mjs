@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { createConnection } from 'node:net';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, 'workbuddy-bridge.mjs');
@@ -123,7 +124,7 @@ async function startIsolatedBridge({ upstreamBase, authDoc }) {
   const authFile = join(authDir, 'workbuddy-desktop.info');
   writeFileSync(authFile, JSON.stringify(authDoc));
   const env = cleanEnv(home, upstreamBase);
-  let port = await freePort();
+  let port = await reserveBridgePort();
   const child = spawn(process.execPath, [BRIDGE], {
     cwd: home,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -251,3 +252,6 @@ test('凭证失效：刷新也失败（session revoked）时 /health.rateLimit.c
     await bridge.stop(); await upstream.close(); bridge.cleanup();
   }
 });
+
+// 文件级收尾：即使某个用例在 try 之前抛错，也不留下监听 socket / 子进程导致 node --test 挂住。
+test.after(async () => { await new Promise((r) => setTimeout(r, 50)); });

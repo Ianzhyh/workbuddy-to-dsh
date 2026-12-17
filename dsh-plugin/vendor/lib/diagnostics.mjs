@@ -233,6 +233,11 @@ export const bridgeAccountsRebuild = (uid) => bridgeJsonCall('/v1/accounts/rebui
   timeoutMs: 90000,
 });
 export const bridgeSetAuthSource = (source) => bridgeJsonCall('/v1/auth/source', { method: 'POST', body: { source }, timeoutMs: 8000 });
+/** 逐账号健康结论（持久化；不含令牌）。 */
+export const bridgeAccountsHealth = () => bridgeJsonCall('/v1/accounts/health', { timeoutMs: 8000 });
+/** 逐账号真实探测（manual-test；默认只选免费模型，收费模型需显式确认）。 */
+export const bridgeAccountProbe = (payload) => bridgeJsonCall('/v1/accounts/health', { method: 'POST', body: { action: 'probe', ...payload }, timeoutMs: 90000 });
+export const bridgeAccountsVault = () => bridgeJsonCall('/v1/accounts/vault', { timeoutMs: 8000 });
 
 /**
  * 体检的输入体积档位（token，**已校准为"上游实际会算的 token"**）。

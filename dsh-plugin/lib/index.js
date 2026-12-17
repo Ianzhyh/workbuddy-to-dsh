@@ -1002,6 +1002,8 @@ export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   'WORKBUDDY_ACCOUNT_ARCHIVE',
   // 自动存档（启动即扫 / 目录监听 / 轮询兜底 / 降级存档）的细粒度开关
   'WORKBUDDY_ACCOUNT_ARCHIVE_AUTO',
+  'WORKBUDDY_ACCOUNT_VAULT_REFRESH',
+  'WORKBUDDY_FAILOVER_GAP_MS',
   'WORKBUDDY_ACCOUNT_ARCHIVE_WATCH',
   'WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS',
   'WORKBUDDY_ACCOUNT_ARCHIVE_DEBOUNCE_MS',
@@ -1233,6 +1235,8 @@ export function apply(ctx, rawConfig = {}) {
       ...(config.credentialStore ? { WORKBUDDY_CREDENTIAL_STORE: config.credentialStore } : {}),
       ...(config.credentialDir ? { WORKBUDDY_CREDENTIAL_DIR: config.credentialDir } : {}),
       ...(config.loginRegion ? { WORKBUDDY_LOGIN_REGION: config.loginRegion } : {}),
+      // 账号池（同请求内透明换号/健康存储/凭据保险箱）只在用户显式开启时生效。
+      ...(Number(config.accountFailoverAfter) > 0 ? { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: String(config.accountFailoverAfter) } : {}),
     },
     onLog: (line) => log(line),
   });

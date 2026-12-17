@@ -50,6 +50,7 @@ import { submitVideo, queryVideo, MioraVideoError, MAX_VIDEO_WAIT_MS } from './m
 import { submitImage, queryImage } from './miora-image.mjs';
 import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
 import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
+import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf } from '../lib/account-health.mjs';
 
 /**
  * 本桥源码的构建指纹。
@@ -5244,6 +5245,13 @@ async function doRefreshAuth(auth) {
         ? `${body.code ?? ''} ${body.msg || body.message || ''}`.trim()
         : '';
       log('refresh failed', res.status, shortError(reason || '(no protocol message)'));
+      // 结论性吊销：刷新跳 401/403，或业务 12153 / invalid_grant / session revoked / Offline user session。其它失败（超时/5xx/开关抖动）不判死。
+      if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
+        recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', message: (reason || ('HTTP ' + res.status)).slice(0, 160) });
+        // 刷新跳已确认吊销：记入本次进程的吊销身份，随后网关 HTML 401 也按结论性 session_dead 处理（session_dead 分支写 credentialInvalid）。
+        { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
+
+      }
       return null;
     }
     let currentPrint = '';
@@ -7505,6 +7513,347 @@ let rateLimitIdentity = '';
  * 同一账号一旦有请求成功也立即清掉 —— 那说明上游已经认它了（例如重新登录）。
  */
 const credentialInvalidStats = new Map();
+/** 刷新跳已确认吊销的账号身份（`source:uid`）：随后网关 HTML 401 也按结论性 session_dead 处理。 */
+const credentialRevokedIdentities = new Set();
+
+/* ── 账号健康存储 + 凭据保险箱（持久化）───────────────────────────────────
+ * 对齐 dsh-connect-workbuddy：每个账号的最近一次测量（ok/限流/耗尽/登录被拒…）落盘，
+ * 出池与回池只按结论性证据；每个账号的续期凭据加密落盘（轮换后的 refreshToken 也保存），
+ * 桌面登录文件仍只读不改，而「账号消失」由存档/保险箱双重兜底。
+ */
+const healthStoreFile = () => join(RUNTIME_DATA_DIR, 'account-health.json');
+let healthStore = { v: 1, accounts: {} };
+let healthSaveTimer = null;
+function loadAccountHealth() {
+  try {
+    const raw = JSON.parse(readFileSync(healthStoreFile(), 'utf8'));
+    healthStore = normalizeHealthStore(raw);
+  } catch { healthStore = { v: 1, accounts: {} }; }
+}
+function saveAccountHealthSoon() {
+  // 账号健康是低频、小体积的事实文件：同步落盘（原子写），重启后仍保留出池/回池结论。
+  try {
+    mkdirSync(RUNTIME_DATA_DIR, { recursive: true });
+    writeFileAtomic(healthStoreFile(), JSON.stringify({ v: 1, updatedAt: Date.now(), accounts: healthStore.accounts }), 0o600);
+  } catch (e) { log('save account health failed', String(e?.message || e)); }
+}
+/** @param {string} region @param {string} uid @param {any} update @param {any} [authOrOpts] */
+function recordAccountHealth(region, uid, update, authOrOpts = {}) {
+  if (!uid) return;
+  const key = accountHealthKey(region, uid);
+  const opts = /** @type {any} */ (authOrOpts && typeof authOrOpts === 'object' ? authOrOpts : {});
+  // 结论性失败才长期出池；普通成功的 live 请求不能清除已结论性失败（需手动测试/凭据更换/正余额）。
+  const updateEntry = { ...update, atMs: update.atMs || Date.now(), region: region === 'global' ? 'global' : 'cn' };
+  if (opts.successOnly === true || update.outcome === 'ok') {
+    const existing = healthStore.accounts[key];
+    if (existing && ['credential-rejected', 'account-restricted', 'out-of-credit'].includes(existing.outcome)) return;
+  }
+  const merged = mergeProbe(healthStore.accounts[key], updateEntry);
+  if (!merged) return;
+  if (healthStore.accounts[key] && JSON.stringify(healthStore.accounts[key]) === JSON.stringify(merged)) return;
+  healthStore.accounts[key] = merged;
+  saveAccountHealthSoon();
+  // 结论性登录失效同步给 rateLimitSummary 的临时标记之外，也写日志便于诊断。
+  if (merged.outcome === 'credential-rejected') log('account health: credential-rejected', region, String(uid).slice(0, 8), String(merged.message || '').slice(0, 120));
+}
+/** 凭据被结论性拒绝：清掉旧 access 的 memoryAuth，让下次读取重新走刷新/被迫重登。 */
+function clearAccountHealthOnNewCredential(region, uid) {
+  const key = accountHealthKey(region, uid);
+  if (healthStore.accounts[key]) {
+    delete healthStore.accounts[key];
+    saveAccountHealthSoon();
+  }
+  if (String(memoryAuth?.userId || '') === String(uid)) {
+    // 刷新成功/重新签发：旧的「登录失效」标记作废。
+    for (const key2 of [...credentialInvalidStats.keys()]) if (key2.startsWith(String(rateLimitKey(memoryAuth, '')).split('\0')[0])) credentialInvalidStats.delete(key2);
+    saveRateStateSoon();
+  }
+}
+
+/** 账号池是否开启（用户显式 opt-in：WORKBUDDY_ACCOUNT_FAILOVER_AFTER>0，且未被环境变量关掉）。 */
+function poolFailoverEnabled() {
+  return numEnv('WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 0, { min: 0, integer: true }) > 0;
+}
+
+/** 凭据保险箱目录：每账号一份加密记录（只存插件刷新所得，桌面文件只读）。 */
+const accountVaultDir = () => join(RUNTIME_DATA_DIR, 'account-vault');
+function vaultCredentialFile(region, uid) {
+  return join(accountVaultDir(), region === 'global' ? 'global' : 'cn', createHash('sha256').update(String(uid)).digest('hex').slice(0, 32) + '.cred');
+}
+
+/**
+ * 读取磁盘上所有账号的「统一凭据视图」：桌面登录文件 + 插件凭据 + 保险箱里更新过的副本。
+ * 返回 Map<uid, Credential>（同一 uid 多份时取「更晚签发/刷新成功过」的那份）。
+ * 绝不在返回或日志里泄露令牌。
+ */
+async function readPoolCredentials() {
+  const byUid = new Map();
+  try {
+    const desktops = await readLocalAccounts();
+    for (const d of desktops) {
+      if (!d?.userId || !d.access) continue;
+      const prev = byUid.get(d.userId);
+      const cand = {
+        source: 'desktop', uid: d.userId, userId: d.userId, access: d.access, refresh: d.refresh || '',
+        expiresAt: d.expiresAt || 0, refreshExpiresAt: d.refreshExpiresAt || 0, issuedAt: d.issuedAt || 0,
+        domain: d.domain || '', endpoint: d.endpoint || pickUpstream(d.domain || ''), enterpriseId: d.enterpriseId || '',
+        tenantId: d.tenantId || '', nickname: d.nickname || '', uin: d.uin || '', authFile: d.authFile || '',
+        region: d.region || (regionOfDomain(d.domain) === 'intl' ? 'global' : 'cn'), fileMtimeMs: d.mtimeMs || 0,
+      };
+      if (!prev || (Number(prev.fileMtimeMs) || 0) <= (cand.fileMtimeMs || 0)) byUid.set(d.userId, cand);
+    }
+  } catch { /* 桌面文件读不到：不影响其它来源 */ }
+  try {
+    const plugins = await readAllPluginCredentials();
+    for (const p of plugins) {
+      const uid = String(p?.uid || ''); if (!uid || !p.accessToken) continue;
+      const prev = byUid.get(uid);
+      const cand = {
+        source: 'plugin', uid, userId: uid, access: p.accessToken, refresh: p.refreshToken || '',
+        expiresAt: Number(p.expiresAtMs) || 0, refreshExpiresAt: Number(p.refreshExpiresAtMs) || 0, issuedAt: Number(p.issuedAtMs) || 0,
+        domain: p.domain || (p.region === 'global' ? 'www.workbuddy.ai' : 'www.codebuddy.cn'),
+        endpoint: EXPLICIT_ENDPOINT || p.endpoint || (p.region === 'global' ? 'https://www.workbuddy.ai' : 'https://copilot.tencent.com'),
+        enterpriseId: p.enterpriseId || '', tenantId: '', nickname: p.nickname || '', uin: '', authFile: '',
+        region: p.region === 'global' || /workbuddy.ai|codebuddy.ai/.test(String(p.domain || '')) ? 'global' : 'cn', fileMtimeMs: Number(p.mtimeMs) || 0,
+      };
+      if (!prev || (prev.source === 'plugin' && (Number(prev.fileMtimeMs) || 0) <= (cand.fileMtimeMs || 0))) byUid.set(uid, cand);
+    }
+  } catch { /* 插件凭据读不到不影响 */ }
+  // 保险箱副本：只有「比桌面/插件那份更新」（签发时间更晚，或桌面那份已过期而副本未过期）才覆盖。
+  try {
+    for (const region of ['cn', 'global']) {
+      const dir = join(accountVaultDir(), region);
+      let names = []; try { names = readdirSync(dir).filter((f) => f.endsWith('.cred')); } catch { continue; }
+      for (const name of names) {
+        try {
+          const rec = await openCredential(readFileSync(join(dir, name), 'utf8'));
+          if (!rec?.uid || !rec?.access) continue;
+          const uid = String(rec.uid);
+          const cur = byUid.get(uid);
+          const newer = !cur
+            || (Number(rec.issuedAt) > (Number(cur.issuedAt) || 0))
+            || (Number(rec.expiresAt) > (Number(cur.expiresAt) || 0) && !(Number(cur.expiresAt) > Date.now()));
+          if (!newer) continue;
+          byUid.set(uid, {
+            ...cur, source: cur?.source || 'vault', uid, userId: uid, access: rec.access, refresh: rec.refresh || cur?.refresh || '',
+            expiresAt: Number(rec.expiresAt) || 0, refreshExpiresAt: Number(rec.refreshExpiresAt) || 0, issuedAt: Number(rec.issuedAt) || 0,
+            domain: rec.domain || cur?.domain || '', endpoint: rec.endpoint || cur?.endpoint || pickUpstream(rec.domain || cur?.domain || ''),
+            enterpriseId: rec.enterpriseId || cur?.enterpriseId || '', nickname: rec.nickname || cur?.nickname || '',
+            uin: cur?.uin || '', authFile: cur?.authFile || '', region: rec.region || region || cur?.region || 'cn',
+            vaulted: true,
+          });
+        } catch { /* 单个损坏不影响其它 */ }
+      }
+    }
+  } catch { /* ignore */ }
+  return byUid;
+}
+
+/**
+ * 账号池 ctx：在开启自动换号且初始凭据来自桌面时，为本次请求准备同区候选名单
+ * （不含初始账号；按可用性、健康结论与余额快照排序）。失败安全：任何异常都退化成单账号。
+ */
+async function buildPoolCtx(initialAuth, model) {
+  try {
+    if (!poolFailoverEnabled()) return { eligible: false, initialAuth };
+    if (!initialAuth || initialAuth.source !== 'desktop') return { eligible: false, initialAuth };
+    if (String(process.env.WORKBUDDY_CREDENTIAL_SOURCE || '').toLowerCase() === 'plugin') return { eligible: false, initialAuth };
+    const region = upstreamRegion(initialAuth) === 'intl' ? 'global' : 'cn';
+    const creds = await readPoolCredentials();
+    const initialUid = String(initialAuth.userId || '');
+    const candidates = [];
+    for (const [uid, c] of creds) {
+      if (uid === initialUid) continue;
+      const r = c.region === 'global' ? 'global' : 'cn';
+      if (r !== region) continue; // 绝不跨区
+      if (!(c.expiresAt > Date.now() + 30_000)) continue; // 过期/将过期不能当候选
+      const health = healthStore.accounts[accountHealthKey(r, uid)];
+      const excludedBy = exclusionOf(health, Date.now());
+      if (excludedBy) continue;
+      if (health?.outcome === 'model-busy' && health.modelId && health.modelId !== model) {
+        // 模型繁忙只对该模型生效；别的模型可以试
+      } else if (health?.outcome === 'model-busy') continue;
+      candidates.push({ uid, key: accountHealthKey(r, uid), c, health });
+    }
+    if (!candidates.length) return { eligible: false, initialAuth };
+    // 排序：可用优先 → 凭据更晚过期 → uid（稳定）。积分快照若有近期读数可后续接入。
+    candidates.sort((x, y) => (Number(y.c.expiresAt) || 0) - (Number(x.c.expiresAt) || 0) || (x.uid < y.uid ? -1 : 1));
+    log('pool ctx: candidates=' + candidates.length, candidates.map((x) => x.uid.slice(0, 8)).join(','));
+    return { eligible: true, initialAuth, region, candidates };
+  } catch (e) {
+    log('pool ctx build failed', String(e?.message || e));
+    return { eligible: false, initialAuth };
+  }
+}
+
+/** 从候选里挑下一个尚未试过且此刻未被出池的账号凭据。 */
+async function pickNextPoolAuth(candidates, tried, region, signal) {
+  const now = Date.now();
+  for (const cand of candidates) {
+    if (signal?.aborted) return null;
+    if (tried.has(String(cand.uid))) continue;
+    const health = healthStore.accounts[cand.key];
+    if (exclusionOf(health, now)) continue;
+    if (!(cand.c.expiresAt > now + 15_000)) continue;
+    if (!cand.c.access) continue;
+    // 若 access 已过期但 refresh 可用，先用保险箱里的 refresh 换新（同一账号，不改变候选身份）。
+    if (cand.c.refresh && cand.c.expiresAt <= now + 60_000) {
+      try {
+        const refreshed = await refreshPoolCredential(cand.c, region);
+        if (refreshed) return refreshed;
+      } catch { /* 刷新失败就试下一个 */ }
+      continue;
+    }
+    return cand.c;
+  }
+  return null;
+}
+
+/** 对任意账号的凭据做一次刷新（用该账号自己的 domain/endpoint 与 refreshToken），成功持久化到保险箱。 */
+async function refreshPoolCredential(cred, region) {
+  if (!cred?.refresh) return null;
+  const key = 'vault:' + String(cred.uid);
+  const inflight = refreshInFlight.get(key);
+  if (inflight) return inflight;
+  const run = (async () => {
+    const refreshRegion = (region || cred.region) === 'global' ? 'plugin' : 'workbuddy';
+    try {
+      const res = await fetch(`${cred.endpoint}/v2/plugin/auth/token/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Refresh-Token': cred.refresh, 'X-Auth-Refresh-Source': refreshRegion, ...(cred.uid ? { 'X-User-Id': String(cred.uid) } : {}), ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}) },
+        signal: AbortSignal.timeout(10000),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body || body.code !== 0 || !body.data?.accessToken) {
+        // 结论性刷新失败（401/403 或 12153/invalid_grant/session revoked）→ 记凭据被拒。
+        const msg = String(body?.msg || body?.message || '').slice(0, 160) + ' (HTTP ' + res.status + ')';
+        if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg)) {
+          recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', message: msg, source: 'refresh' });
+          refreshFailedAt.set(key, Date.now());
+        }
+        return null;
+      }
+      const now = Date.now();
+      const next = {
+        ...cred,
+        access: String(body.data.accessToken),
+        refresh: typeof body.data.refreshToken === 'string' && body.data.refreshToken ? body.data.refreshToken : cred.refresh,
+        expiresAt: expiryFromToken(body.data.accessToken, body.data.expiresIn),
+        refreshExpiresAt: now + Number(body.data.refreshExpiresIn || 0) * 1000 || cred.refreshExpiresAt || 0,
+        issuedAt: now,
+        refreshedAtMs: now,
+      };
+      try {
+        const dir = join(accountVaultDir(), next.region === 'global' ? 'global' : 'cn');
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileAtomic(vaultCredentialFile(next.region, next.uid), await sealCredential({ uid: next.uid, access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt, issuedAt: next.issuedAt, domain: next.domain, endpoint: next.endpoint, enterpriseId: next.enterpriseId || '', nickname: next.nickname || '', region: next.region }), 0o600);
+      } catch (e) { log('vault write failed', String(e?.message || e)); }
+      // 当前主账号就是它时，同步内存，供后续请求继续使用新令牌。
+      if (String(memoryAuth?.userId || '') === String(next.uid)) {
+        Object.assign(memoryAuth, { access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt });
+      }
+      clearAccountHealthOnNewCredential(next.region, next.uid);
+      return next;
+    } catch (e) {
+      log('pool refresh error', String(e?.message || e));
+      return null;
+    }
+  })();
+  refreshInFlight.set(key, run);
+  try {
+    const out = await run;
+    if (out) refreshFailedAt.delete(key); else refreshFailedAt.set(key, Date.now());
+    return out;
+  } finally { refreshInFlight.delete(key); }
+}
+
+/** 后台维护：池里快到期的凭据提前续期（提前量：min(到期前 10 分钟, 剩余寿命 25%)），写入保险箱。 */
+let poolRefreshTimer = null;
+async function maintainPoolCredentialsOnce() {
+  if (!poolFailoverEnabled()) return;
+  if (String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') return;
+  try {
+    const creds = await readPoolCredentials();
+    const now = Date.now();
+    for (const c of creds.values()) {
+      if (!c.refresh || !(c.expiresAt > 0)) continue;
+      const lifetime = c.issuedAt > 0 && c.expiresAt > c.issuedAt ? c.expiresAt - c.issuedAt : 0;
+      const margin = Math.min(10 * 60_000, lifetime > 0 ? Math.floor(lifetime * 0.25) : 10 * 60_000);
+      if (now + margin < c.expiresAt) continue;
+      if (c.refreshExpiresAt > 0 && c.refreshExpiresAt <= now) continue;
+      await refreshPoolCredential(c, c.region);
+    }
+  } catch { /* ignore */ }
+}
+function startPoolRefreshTimer() {
+  if (poolRefreshTimer) return;
+  if (!poolFailoverEnabled() || String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') return;
+  poolRefreshTimer = setInterval(() => { void maintainPoolCredentialsOnce(); }, 60_000);
+  try { poolRefreshTimer.unref?.(); } catch { /* ignore */ }
+}
+
+/**
+ * 逐账号真实探测：用该账号自己的凭据向该区聊天端发一条真实请求（与 chat 同路径同头），
+ * 默认目标只选「倍率明确为 0」的免费模型（credits 缺失不等于免费），没有免费模型拒绝回退收费。
+ * 不切换 AUTH_PATH、不重启桥、并发单飞。
+ */
+async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 25000, confirmCharged = false } = {}) {
+  const creds = await readPoolCredentials();
+  const cred = creds.get(String(uid));
+  if (!cred) return { ok: false, error: 'unknown-account', status: 404 };
+  const region = cred.region === 'global' ? 'global' : 'cn';
+  let targetModel = String(wantModel || '').trim();
+  let charged = false;
+  if (!targetModel) {
+    // 从目录缓存里找免费模型：credits 明确为 0 或 free===true。
+    let catalog = null;
+    try { catalog = await getCatalogCachedOrFetch(); } catch { catalog = null; }
+    const rows = Array.isArray(catalog) ? catalog : (Array.isArray(catalog?.models) ? catalog.models : []);
+    const free = rows.find((m) => m && (m.free === true || Number(m.credits) === 0) && typeof m.credits !== 'undefined');
+    if (!free) return { ok: false, error: 'no-free-model', status: 409, message: '本区目录里没有倍率明确为 0 的免费模型；不静默回退收费模型。显式指定收费模型须带 confirmCharged:true。' };
+    targetModel = String(free.id);
+  } else {
+    // 显式指定：查目录判断是否收费。
+    let catalog = null;
+    try { catalog = await getCatalogCachedOrFetch(); } catch { catalog = null; }
+    const rows = Array.isArray(catalog) ? catalog : (Array.isArray(catalog?.models) ? catalog.models : []);
+    const hit = rows.find((m) => m && m.id === targetModel);
+    charged = !(hit && (hit.free === true || Number(hit.credits) === 0));
+    if (charged && confirmCharged !== true) return { ok: false, error: 'charged-model-needs-confirm', status: 409, modelId: targetModel, message: '指定的是收费模型（或倍率未知）；会消耗积分，须显式 confirmCharged:true。' };
+  }
+  // 用聊天路径发真实请求；system 开头；长度按 probeFiller 类似的填充，上限沿用安全值。
+  const tokens = Math.min(Math.max(Number(inputTokens) || 25000, 1000), 60000);
+  const filler = 'Hello. ' .repeat(Math.min(tokens, 60000));
+  const payload = { model: targetModel, stream: false, max_tokens: 8, messages: [{ role: 'system', content: 'You are a helpful assistant.' }, { role: 'user', content: filler }] };
+  const started = Date.now();
+  try {
+    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: 'desktop' } });
+    const status = Number(attempt.res?.status) || 0;
+    if (attempt.res?.ok) {
+      recordAccountHealth(region, uid, { outcome: 'ok', source: 'manual-test', modelId: targetModel }, { manual: true });
+      return { ok: true, uid, region, modelId: targetModel, charged: charged === true, status, ms: Date.now() - started };
+    }
+    const text = String(attempt.bodyText || '');
+    const verdict = classifyUpstreamFailure({ status, parsed: attempt.parsed, text, region: upstreamRegion(cred) });
+    let kind = status === 0 ? 'network' : verdict.kind;
+    if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
+    else if (kind === 'auth') kind = 'gateway_auth';
+    const mapped = outcomeFromKind(kind, { verdict, model: targetModel });
+    if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160) }, { manual: true });
+    return { ok: false, uid, region, modelId: targetModel, status, kind, outcome: mapped?.outcome || 'failed', message: redactSecrets(text).slice(0, 200), ms: Date.now() - started };
+  } catch (e) {
+    return { ok: false, uid, region, modelId: targetModel, error: 'probe-failed', message: String(e?.message || e).slice(0, 200), ms: Date.now() - started };
+  }
+}
+
+/** 取目录里的模型列表（只读现有缓存；没有缓存返回空表，不主动联网）。 */
+async function getCatalogCachedOrFetch() {
+  try {
+    if (typeof catalogCache !== 'undefined' && Array.isArray(catalogCache?.models) && catalogCache.models.length) return catalogCache.models;
+  } catch { /* ignore */ }
+  return [];
+}
+
 
 const rateLimitKey = (auth, model) => `${auth?.source || ''}:${auth?.uid || auth?.userId || ''}\0${model || ''}`;
 
@@ -7760,7 +8109,19 @@ function noteFailureStats(auth, model, attempt) {
     text,
     region: upstreamRegion(auth),
   });
-  switch (verdict.kind) {
+  /* 刷新跳已确认吊销（12153/401 on refresh）：即使网关随后回 HTML 401，也按结论性 session_dead 记。 */
+  let effectiveKind = verdict.kind;
+  if ((effectiveKind === 'gateway_auth' || effectiveKind === 'auth') && credentialRevokedIdentities.has(rateLimitKey(auth, '').split('\0')[0])) effectiveKind = 'session_dead';
+  const verdictForStats = { ...verdict, kind: effectiveKind };
+  /* 统一写入逐账号健康存储（仅账号级、脱敏原因；手动测试/凭据更换/正余额才清结论性失败）。 */
+  try {
+    const hUid = String(auth.uid || auth.userId || '');
+    const mapped = outcomeFromKind(effectiveKind, { verdict: verdictForStats, now: Date.now(), model });
+    if (mapped && hUid) {
+      recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', hUid, { ...mapped, source: 'live-request', modelId: model, ...(text ? { message: text.slice(0, 180) } : {}) }, { auth });
+    }
+  } catch { /* 健康记录失败不影响统计 */ }
+  switch (effectiveKind) {
     case 'quota':
       /*
        * `noResetTime`：积分/余额耗尽（14018）。它有 quota 的一切下游语义
@@ -7771,8 +8132,8 @@ function noteFailureStats(auth, model, attempt) {
       if (verdict.noResetTime) noteCreditsEmpty(auth, model);
       else noteQuotaReset(auth, model, text);
       break;
-    case 'auth':
-      /* 鉴权失败已经过刷新 / 同账号接管重试仍 401：记事实，供 /health 展示与 opt-in 自动切号。 */
+    case 'session_dead':
+      /* 业务 JSON 12153 / Offline user session not found：结论性凭据被拒（健康记录已在上面统一写入）+ rateLimit 临时事实。 */
       credentialInvalidStats.set(rateLimitKey(auth, model), { lastAt: Date.now(), model });
       if (credentialInvalidStats.size > 300) {
         const nowMs = Date.now();
@@ -7936,8 +8297,11 @@ function rateLimitSummary(auth) {
   for (const [key, info] of credentialInvalidStats) {
     if (!key.startsWith(prefix)) continue;
     if (!info || Number(info.lastAt) <= 0 || now - Number(info.lastAt) > 24 * 3_600_000) { credentialInvalidStats.delete(key); continue; }
-    if (!credentialInvalid || Number(info.lastAt) > credentialInvalid.lastAtMs) {
-      credentialInvalid = { model: key.slice(prefix.length), lastAt: new Date(info.lastAt).toISOString(), lastAtMs: Number(info.lastAt) };
+    // 同一账号可能同时有「空模型（刷新吊销）」与具体模型的记录：优先保留带模型名的（信息量更大），否则保留任意一条。
+    const modelOfKey = key.slice(prefix.length);
+    if (!credentialInvalid || Number(info.lastAt) > credentialInvalid.lastAtMs
+      || (Number(info.lastAt) === credentialInvalid.lastAtMs && modelOfKey && !credentialInvalid.model)) {
+      credentialInvalid = { model: modelOfKey, lastAt: new Date(info.lastAt).toISOString(), lastAtMs: Number(info.lastAt) };
     }
   }
   if (credentialInvalid) delete credentialInvalid.lastAtMs;
@@ -7982,7 +8346,7 @@ function rateLimitSummary(auth) {
   };
 }
 
-async function callUpstream(bodyString, model, conversationId, clientSignal, { skipRateLimit = false } = {}) {
+async function callUpstream(bodyString, model, conversationId, clientSignal, { skipRateLimit = false, usedAuth = null } = {}) {
   // 限流闸门（opt-in；默认关）。放在最前：超限的请求连凭据都不读、更不打上游。
   // 限流桶按调用方分（local / 各 client key）—— B2 凭据分层的一部分。
   // 11128 的兜底重试是**同一次逻辑请求**，不能再占一个许可（RPM=1 时会白等 60s）。
@@ -7994,7 +8358,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
   const upEnter = Date.now();
 
   // 凭据来源：api-key（显式覆盖）→ 桌面端 → 插件登录（auto，见 resolveAuth）。
-  let auth = await resolveAuth();
+  let auth = usedAuth || await resolveAuth();
   if (auth.source !== 'api-key' && auth.refresh && auth.expiresAt - REFRESH_SKEW_MS < Date.now()) {
     const next = await refreshAuth(auth);
     if (next) auth = next;
@@ -8105,7 +8469,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
        */
       res: syntheticUpstreamResponse(429, body),
       bodyText: body,
-      upstreamStartedAt: upEnter,
+      upstreamStartedAt: upEnter, auth,
     };
   }
 
@@ -8148,7 +8512,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
    */
   for (let i = 0; res.status === 429 && i < UPSTREAM_429_WAITS.length; i++) {
     const text = await res.text().catch(() => '');
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     /*
      * 6004 是账号级用量上限，重置时刻常在数小时后：等待计划（默认关闭，
      * 用户显式配置 `WORKBUDDY_429_WAITS` 时才生效）对它毫无意义 ——
@@ -8158,17 +8522,17 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
     let quotaParsed = null;
     try { quotaParsed = JSON.parse(text); } catch { /* 非 JSON：按文案判 */ }
     if (isUsageQuotaExhausted(quotaParsed, text)) {
-      return { res, bodyText: text, upstreamStartedAt: upEnter };
+      return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     }
     const wait = Math.min(Math.max(upstreamRetryAfterMs(res, text) ?? UPSTREAM_429_WAITS[i], 0), 90_000);
     log(`upstream 429, bridge waits ${Math.round(wait / 1000)}s then retries (${i + 1}/${UPSTREAM_429_WAITS.length})`);
     await new Promise((r) => setTimeout(r, wait));
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     res = await attemptWithStaleRetry(auth);
     // 重试后的响应若不再是 429/400/2xx，同样要在这里把体读掉（见下面的说明）
     if (res.status !== 429 && res.status !== 400 && (res.status < 200 || res.status >= 300)) {
       const t = await res.text().catch(() => '');
-      return { res, bodyText: t, upstreamStartedAt: upEnter };
+      return { res, bodyText: t, upstreamStartedAt: upEnter, auth };
     }
   }
   /*
@@ -8180,7 +8544,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
    */
   if (res.status === 429) {
     const text = await res.text().catch(() => '');
-    return { res, bodyText: text, upstreamStartedAt: upEnter };
+    return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
   }
 
   /*
@@ -8190,11 +8554,11 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
    */
   for (let i = 0; UPSTREAM_5XX_RETRY_STATUSES.has(res.status) && i < UPSTREAM_5XX_RETRIES; i += 1) {
     const text = await res.text().catch(() => '');
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     const wait = UPSTREAM_5XX_RETRY_DELAY_MS * (i + 1);
     log(`upstream ${res.status}, bridge retries in ${wait}ms (${i + 1}/${UPSTREAM_5XX_RETRIES})`);
     if (wait > 0) await sleep(wait);
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     res = await attemptWithStaleRetry(auth);
   }
 
@@ -8216,14 +8580,14 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
   const status = res.status;
   if (status !== 400 && (status < 200 || status >= 300)) {
     const text = await res.text().catch(() => '');
-    return { res, bodyText: text, upstreamStartedAt: upEnter };
+    return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
   }
 
   for (let i = 0; res.status === 400 && TRANSIENT_400_RETRY_ENABLED && i < TRANSIENT_400_DELAYS.length; i++) {
     const text = await res.text();
     let code;
     try { code = JSON.parse(text)?.code; } catch {}
-    if (code !== 11133) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (code !== 11133) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     /*
      * 确定性拒绝 → **立刻**返回，不进退避。
      *
@@ -8235,20 +8599,20 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
     const deterministic = deterministic400Reason(text);
     if (deterministic) {
       log(`deterministic 400 (11133, ${deterministic}), not retrying`);
-      return { res, bodyText: text, upstreamStartedAt: upEnter };
+      return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     }
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     log(`transient 400 (11133), retry ${i + 1}`);
     await new Promise((r) => setTimeout(r, TRANSIENT_400_DELAYS[i]));
-    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter };
+    if (clientSignal?.aborted) return { res, bodyText: text, upstreamStartedAt: upEnter, auth };
     res = await attemptWithStaleRetry(auth);
     // 重试后的响应若不再是 400/2xx，同样要在这里把体读掉（见上面的说明）
     if (res.status !== 400 && (res.status < 200 || res.status >= 300)) {
       const t = await res.text().catch(() => '');
-      return { res, bodyText: t, upstreamStartedAt: upEnter };
+      return { res, bodyText: t, upstreamStartedAt: upEnter, auth };
     }
   }
-  return { res, bodyText: null, upstreamStartedAt: upEnter };
+  return { res, bodyText: null, upstreamStartedAt: upEnter, auth };
 }
 
 /** 11128 可能出现在顶层 code，也可能被网关塞进 extError；两种都认。 */
@@ -8585,6 +8949,10 @@ function classifyUpstreamFailure({ status = 0, parsed = null, text = '', region 
   if (code === 11134) {
     return result('server', 'retry', true, false);
   }
+  if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, ` ${human} ${text || ''} `)) {
+    /* 网关边缘 HTML/OPENRESTY/APISIX 401/403：不判吊销、也不当作账号必然失效（有冷却自动回池）。 */
+    return result('gateway_auth', 'retry-later', false, false);
+  }
   if (status === 401) return result('auth', 'relogin', false, false);
   if (status === 403) return result('account', 'check-account', false, false);
   if (status === 429 || code === 6003 || code === 15001) {
@@ -8610,7 +8978,7 @@ function upstreamAuthMessage(parsed) {
  *
  * 限流许可只取一次：兜底是同一逻辑请求的延续。
  */
-async function callUpstreamWithChannelFallback(payload, model, conversationId, clientSignal) {
+async function callUpstreamWithChannelFallback(payload, model, conversationId, clientSignal, poolCtx = null) {
   const readFailure = async (attempt) => {
     const text = attempt.res.ok ? '' : (attempt.bodyText ?? await attempt.res.text().catch(() => ''));
     let parsed;
@@ -8623,48 +8991,125 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
    */
   const finalize = async (attempt) => {
     if (!attempt.res.ok) {
-      const auth = await resolveAuth().catch(() => null);
+      const auth = attempt.auth || await resolveAuth().catch(() => null);
       attempt.auth = auth;
       noteFailureStats(auth, model, attempt);
     } else {
-      /* 成功一次就说明上游已认可当前登录 → 之前记的「登录失效」立刻作废（否则切回来/重登后还挂着）。 */
+      /* 成功一次只作废本模型的「登录失效」临时标记；账号健康记录由健康存储按结论性证据管理。 */
       try {
-        const a = await resolveAuth();
+        const a = attempt.auth || await resolveAuth();
         if (credentialInvalidStats.size) {
-          const k = rateLimitKey(a, model);
-          if (credentialInvalidStats.delete(k)) saveRateStateSoon();
+          const prefix = rateLimitKey(a, '');
+          let changed = false;
+          for (const k of [...credentialInvalidStats.keys()]) if (k.startsWith(prefix)) { credentialInvalidStats.delete(k); changed = true; }
+          if (changed) saveRateStateSoon();
         }
+        credentialRevokedIdentities.delete(rateLimitKey(a, '').split('\0')[0]);
       } catch { /* 清账失败不影响响应 */ }
     }
     return attempt;
   };
 
   /*
-   * body 级 conversation_id：上游按它分前缀缓存槽（panel #169 的决定性实验）。
-   * 同时保留 header（部分客户端/风控头族需要它）。若某个上游 build 把它当
-   * 未知字段拒绝，就自动去掉并关闭本进程注入 —— 不让用户为兼容性改配置。
+   * ── 同请求内透明换号（对齐 dsh-connect-workbuddy 的核心体验）──────────────
+   * 触发：用户显式开启自动换号（poolCtx.eligible）、用的是桌面账号池凭据、且上游在
+   * 还没向客户端写任何字节时返回非 2xx（流一旦开始不会走到这里）。换到同区另一个
+   * 可用账号重试。只对账号级失败换号：限流、额度/积分耗尽、结论性登录失效、账号风控、
+   * 最终 5xx/网络失败。请求/内容/模型/渠道/排队/网关边缘拒绝不换号。绝不跨区。
    */
+  const ctx = poolCtx && poolCtx.eligible === true && Array.isArray(poolCtx.candidates) && poolCtx.candidates.length >= 1
+    ? poolCtx : null;
+  if (!ctx) {
+    // 未开启池 / 没有候选：单次调用，与原行为逐字一致（仅透传 usedAuth 以支持逐账号探测）。
+    return runWithoutPool(poolCtx && poolCtx.usedAuth ? poolCtx.usedAuth : null);
+  }
+  const region = upstreamRegion(ctx.initialAuth || {});
+  const tried = new Set([String(ctx.initialAuth?.userId || ctx.initialAuth?.uid || '')]);
+  const failures = [];
+  let attempt = await runWithoutPool(ctx.initialAuth || null);
+  const switchedFrom = String(attempt.auth?.userId || ctx.initialAuth?.userId || '');
+  for (let hop = 0; hop < 8; hop += 1) {
+    if (attempt.res.ok || clientSignal?.aborted) break;
+    const status = Number(attempt.res?.status) || 0;
+    const text = String(attempt.bodyText || '');
+    const authUsed = attempt.auth || ctx.initialAuth;
+    const verdict = classifyUpstreamFailure({ status, parsed: attempt.parsed, text, region: upstreamRegion(authUsed) });
+    let kind = status === 0 ? 'network' : verdict.kind;
+    if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
+    else if (kind === 'auth') kind = 'gateway_auth';
+    const previousUid = String(authUsed?.userId || authUsed?.uid || '');
+    failures.push({ uid: previousUid, kind, status });
+    // 每次失败立即写健康记录（live-request）：下一轮排序天然避开坏号，无需等看门狗。
+    const mapped = outcomeFromKind(kind, { verdict, model });
+    if (mapped && previousUid) {
+      recordAccountHealth(region, previousUid, { ...mapped, modelId: model, source: 'live-request', ...(text ? { message: redactSecrets(text).slice(0, 200) } : {}) }, { auth: authUsed, reason: kind });
+    }
+    const worth = ['rate_limit', 'quota', 'session_dead', 'account_restricted', 'server', 'network'].includes(kind);
+    if (!worth) break;
+    const nextAuth = await pickNextPoolAuth(ctx.candidates, tried, region, clientSignal);
+    if (!nextAuth) break;
+    tried.add(String(nextAuth.userId || nextAuth.uid || ''));
+    // 400ms 间隔（可中断）：用量上限按请求频率触发，零间隔会把每个候选都撞一遍。
+    await new Promise((/** @type {(value?: any) => void} */ resolve) => {
+      if (clientSignal?.aborted) return resolve();
+      const timer = setTimeout(resolve, numEnv('WORKBUDDY_FAILOVER_GAP_MS', 400, { min: 0, max: 10_000, integer: true }));
+      clientSignal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    if (clientSignal?.aborted) break;
+    log('pool failover retry', kind, status, previousUid.slice(0, 8), '->', String(nextAuth.userId || nextAuth.uid || '').slice(0, 8));
+    attempt = await runWithoutPool(nextAuth);
+    if (attempt.res.ok) {
+      // 成功的账号记一次 ok（清掉它之前的瞬时失败；结论性失败不因一次普通成功而清）。
+      const okUid = String(attempt.auth?.userId || attempt.auth?.uid || '');
+      if (okUid) recordAccountHealth(region, okUid, { outcome: 'ok', source: 'live-request', modelId: model }, { auth: attempt.auth, successOnly: true });
+    }
+  }
+  if (failures.length) {
+    attempt.failover = { from: switchedFrom, attempts: tried.size, failures: failures.map((f) => ({ uid: f.uid, kind: f.kind, status: f.status })) };
+    log('pool failover done', attempt.res.ok ? 'ok' : 'failed', 'attempts=' + tried.size, failures.map((f) => f.kind).join(','));
+  }
+  return attempt;
+
+  async function runWithoutPool(usedAuth) {
+    // body 级 conversation_id：上游按它分前缀缓存槽；若某个上游 build 把它当未知字段拒绝就自动去掉并关闭本进程注入。
+    const withBodyId = (p) => (conversationIdBodyEnabled && conversationId
+      ? { ...p, conversation_id: conversationId }
+      : p);
+    let first = await readFailure(
+      await callUpstream(JSON.stringify(withBodyId(payload)), model, conversationId, clientSignal, { usedAuth }),
+    );
+    if (!first.res.ok && isConversationIdFieldRejected(first.parsed, first.bodyText)) {
+      conversationIdBodyEnabled = false;
+      log('upstream rejected conversation_id body field; disabling body injection for this process');
+      first = await readFailure(
+        await callUpstream(JSON.stringify(payload), model, conversationId, clientSignal, { skipRateLimit: true, usedAuth }),
+      );
+    }
+    if (!is11128Response(first.res, first.parsed)) return finalize(first);
+    // 11128 渠道校验：沿用原救援阶梯（同账号内改写 system），与换号无关。
+    return finalize(await rescueChannel11128(first, payload, conversationId, clientSignal, model));
+  }
+}
+
+/**
+ * 11128 渠道校验的救援阶梯（仅同账号内改写 system / 退避），与透明换号无关。
+ * 只处理一个已是 11128 的 attempt；其它失败原样返回。
+ */
+async function rescueChannel11128(first, payload, conversationId, clientSignal, model) {
+  const readFailure = async (attempt) => {
+    const text = attempt.res.ok ? '' : (attempt.bodyText ?? await attempt.res.text().catch(() => ''));
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { /* 非 JSON：保留原文 */ }
+    return { ...attempt, bodyText: text, parsed, fallback: null };
+  };
+  let attempt = first;
   const withBodyId = (p) => (conversationIdBodyEnabled && conversationId
     ? { ...p, conversation_id: conversationId }
     : p);
   let payloadForUpstream = withBodyId(payload);
-  let attempt = await readFailure(
-    await callUpstream(JSON.stringify(payloadForUpstream), model, conversationId, clientSignal),
-  );
-  if (!attempt.res.ok && payloadForUpstream !== payload
-    && isConversationIdFieldRejected(attempt.parsed, attempt.bodyText)) {
-    conversationIdBodyEnabled = false;
-    log('upstream rejected conversation_id body field; disabling body injection for this process');
-    payloadForUpstream = payload;
-    attempt = await readFailure(
-      // 同一逻辑请求的兼容性重试：限流许可不能重复占（与 11128 兜底一致）
-      await callUpstream(JSON.stringify(payloadForUpstream), model, conversationId, clientSignal, { skipRateLimit: true }),
-    );
-  }
-  if (!is11128Response(attempt.res, attempt.parsed)) return finalize(attempt);
-
   let lastFallback = null;
   let tried = 0;
+  attempt.fallback = null;
   for (const candidate of channelFallbackCandidates(payloadForUpstream)) {
     if (clientSignal?.aborted) break;
     tried += 1;
@@ -8676,25 +9121,20 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
         model,
         conversationId,
         clientSignal,
-        { skipRateLimit: true },
+        { skipRateLimit: true, usedAuth: first.auth || null },
       ),
     );
     attempt.fallback = candidate.strategy;
-    if (attempt.res.ok) return finalize(attempt);
-    if (!is11128Response(attempt.res, attempt.parsed)) return finalize(attempt);
+    if (attempt.res.ok) return attempt;
+    if (!is11128Response(attempt.res, attempt.parsed)) return attempt;
   }
   log('channel fallback exhausted', attempt.res.status, String(attempt.bodyText || '').slice(0, 300));
   attempt.fallback = lastFallback;
-  /*
-   * 兜底全失败且最终仍是 11128：给调用方一个明确的「通道拒绝」信号。
-   * 这不是普通上游 4xx，重复点一次不会有不同的结果；UI 应该提示用户
-   * 停止重试并查看诊断，而不是把 11128 原样丢回去让人反复试。
-   */
   if (is11128Response(attempt.res, attempt.parsed)) {
     attempt.channelRejected = true;
     attempt.channelAttempts = 1 + tried;
   }
-  return finalize(attempt);
+  return attempt;
 }
 
 /** 一次上游尝试的账本/响应头元数据（三条协议共用）。 */
@@ -8756,6 +9196,8 @@ function upstreamFailureStatus(verdict, upStatus) {
       return Number(upStatus) === 404 ? 404 : 400;
     case 'session_dead':
     case 'auth':
+      return 502;
+    case 'gateway_auth':
       return 502;
     case 'server':
       return Number(upStatus) >= 500 ? Number(upStatus) : 502;
@@ -8838,6 +9280,7 @@ function responsesErrorCodeForVerdict(verdict, extCode) {
     case 'model_not_found': return verdict.code === 11158 ? 'model_not_allowed' : 'model_not_found';
     case 'session_dead':
     case 'auth': return 'authentication_error';
+    case 'gateway_auth': return 'upstream_gateway_auth';
     case 'parameter': return typeof extCode === 'string' && extCode ? extCode : 'invalid_request_error';
     case 'server':
     case 'network': return 'server_is_overloaded';
@@ -13609,18 +14052,26 @@ async function readLocalAccounts() {
         if (typeof value === 'string') nickname = value;
         else if (value) nickname = await openAuthField(value, 'nickname');
       } catch { /* 昵称只用于展示，解不开就不显示 */ }
+      let refresh = '';
+      try { if (raw?.auth?.refreshToken) refresh = await openAuthField(raw.auth.refreshToken, 'refreshToken'); } catch { /* 无 refreshToken 也能用 access */ }
       byUid.set(userId, {
         source: 'desktop',
         access,
+        refresh,
+        refreshExpiresAt: Number(raw?.auth?.refreshExpiresAt || 0),
+        issuedAt: Number(raw?.auth?.lastRefreshTime || 0) || Number(claims.iat || 0) * 1000 || 0,
         userId,
+        uid: userId,
+        region: regionOfDomain(domain) === 'intl' ? 'global' : 'cn',
         enterpriseId: String(claims.enterprise_id || ''),
         tenantId: String(claims.tenant_id || claims.tenant || ''),
         expiresAt: Number(raw?.auth?.expiresAt || claims.exp * 1000 || 0),
         domain,
-        endpoint: pickUpstream(domain),
+        endpoint: EXPLICIT_ENDPOINT || pickUpstream(domain),
         nickname,
         uin: String(raw?.account?.uin || ''),
         authFile: name,
+        filePath: path,
         mtimeMs: stat.mtimeMs,
       });
     }
@@ -15479,6 +15930,8 @@ async function handleRequest(req, res) {
         }),
         // 最近 10 分钟「最终返回给客户端的 429」按账号+模型计数（runtime only）
         rateLimit: rateLimitSummary(auth ? { source: auth.source, uid: auth.userId } : null),
+        // 逐账号健康结论（持久化；仅 id+结论+脱敏原因，不含令牌）。管理面信息：只给本机钥匙。
+        ...(isLocalCaller ? { accountHealth: healthStore.accounts } : {}),
         /*
          * 拥堵：**主动探测**到的当前负载（`POST /v2/chat/busy`，见 busy.mjs）。
          *
@@ -16245,6 +16698,50 @@ if (url.pathname === '/v1/quota') {
       return json(res, 200, { ok: true, names, count: Object.keys(names).length });
     }
 
+    if (url.pathname === '/v1/accounts/health') {
+      if (req.method === 'GET') {
+        const at = new Date();
+        const accounts = Object.entries(healthStore.accounts).map(([key, e]) => {
+          const [region, ...rest] = key.split(':');
+          return { key, region, uid: rest.join(':'), ...normalizeHealthEntry(e) || e, excludedBy: exclusionOf(e, Date.now()) || null, label: healthOutcomeLabel(e.outcome, false), recoversAt: recoversAtOf(e, Date.now()) === Infinity ? null : new Date(recoversAtOf(e, Date.now())).toISOString() };
+        });
+        return json(res, 200, { ok: true, at: at.toISOString(), accounts, failoverEnabled: poolFailoverEnabled() });
+      }
+      if (req.method === 'POST') {
+        const parsedBody = await readJsonBody(req, res);
+        if (!parsedBody.ok) return undefined;
+        const body = parsedBody.body || {};
+        const action = String(body.action || '');
+        if (action === 'probe') {
+          const result = await probeAccountByUid(String(body.uid || ''), { model: body.model || '', inputTokens: body.inputTokens, confirmCharged: body.confirmCharged === true });
+          const status = result.status && ![200].includes(result.status) ? 200 : 200;
+          return json(res, status, result);
+        }
+        if (action === 'reset') {
+          const key = String(body.key || ''); const uid = String(body.uid || '');
+          let changed = false;
+          for (const k of Object.keys(healthStore.accounts)) {
+            if ((key && k === key) || (uid && k.endsWith(':' + uid))) { delete healthStore.accounts[k]; changed = true; }
+          }
+          if (changed) { healthSaveTimer && clearTimeout(healthSaveTimer); healthSaveTimer = null; try { mkdirSync(RUNTIME_DATA_DIR, { recursive: true }); writeFileAtomic(healthStoreFile(), JSON.stringify({ v: 1, updatedAt: Date.now(), accounts: healthStore.accounts }), 0o600); } catch { /* ignore */ } }
+          return json(res, 200, { ok: true, changed, accounts: healthStore.accounts });
+        }
+        if (action === 'maintain') {
+          await maintainPoolCredentialsOnce();
+          return json(res, 200, { ok: true });
+        }
+        return json(res, 400, { ok: false, error: 'unknown action' });
+      }
+      return json(res, 405, { ok: false, error: 'method not allowed' });
+    }
+
+    if (url.pathname === '/v1/accounts/vault') {
+      // 诊断：凭据保险箱里有哪些账号（仅 uid/region/expiresAt；永不含令牌）。
+      const creds = await readPoolCredentials();
+      const rows = [...creds.values()].map((c) => ({ uid: c.uid, region: c.region, source: c.source, vaulted: c.vaulted === true, expiresAt: c.expiresAt ? new Date(c.expiresAt).toISOString() : '', hasRefresh: Boolean(c.refresh), refreshedAtMs: c.refreshedAtMs || 0 }));
+      return json(res, 200, { ok: true, failoverEnabled: poolFailoverEnabled(), accounts: rows });
+    }
+
     if (url.pathname === '/v1/accounts/archive') {
       if (req.method === 'GET') {
         return json(res, 200, {
@@ -16691,8 +17188,9 @@ if (url.pathname === '/v1/quota') {
          * 采样失败 / 并发时不写 `creditDelta`，`usageOf()` 就不会凭空编一个数。
          */
         const creditAuth = await resolveAuth().catch(() => null);
+        const poolCtxChat = await buildPoolCtx(creditAuth, model);
         const attempt = await withCreditDelta(creditAuth, () => (
-          callUpstreamWithChannelFallback(upstream, model, conversationId, ac.signal)
+          callUpstreamWithChannelFallback(upstream, model, conversationId, ac.signal, poolCtxChat)
         ));
         const up = attempt.res;
         const upstreamStartedAt = attempt.upstreamStartedAt;
@@ -17339,14 +17837,16 @@ if (url.pathname === '/v1/quota') {
           log(`conversation id: source=${conv.source} id=${conv.id.slice(0, 8)}…`);
         }
         const creditAuthMessages = await resolveAuth().catch(() => null);
+        const poolCtxMessages = await buildPoolCtx(creditAuthMessages, model);
         const attempt = await withCreditDelta(creditAuthMessages, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,
             conv.id,
             ac.signal,
-          )
-        ));
+            poolCtxMessages,
+      )
+    ));
         const up = attempt.res;
         const upstreamStartedAt = attempt.upstreamStartedAt;
         const text = attempt.bodyText ?? (up.ok ? '' : await up.text().catch(() => ''));
@@ -17628,14 +18128,16 @@ if (url.pathname === '/v1/quota') {
           log(`conversation id: source=${conv.source} id=${conv.id.slice(0, 8)}…`);
         }
         const creditAuthA = await resolveAuth().catch(() => null);
+        const poolCtxResponses = await buildPoolCtx(creditAuthA, model);
         const attempt = await withCreditDelta(creditAuthA, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,
             conv.id,
             ac.signal,
-          )
-        ));
+            poolCtxResponses,
+      )
+    ));
         const up = attempt.res;
         const upstreamStartedAt = attempt.upstreamStartedAt;
         const text = attempt.bodyText ?? (up.ok ? '' : await up.text().catch(() => ''));
@@ -17949,6 +18451,8 @@ server.listen(PORT, HOST, async () => {
    * 而还没有任何请求会读这些表。读失败一律当空状态 —— 它是缓存，不是真相源。
    */
   loadRateState();
+  loadAccountHealth();
+  startPoolRefreshTimer();
   // 启动即扫描存档 + 监听登录目录变化：客户端换号会原地覆盖同名登录文件，
   // 必须赶在覆盖之前把旧账号的原始字节留下来。
   startLoginArchiveGuard();
