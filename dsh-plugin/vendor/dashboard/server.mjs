@@ -94,6 +94,8 @@ import {
   readLimitHistoryFile,
   writeLimitHistoryFile,
 } from '../lib/limits.mjs';
+// 本地增强：上游提交监控（fire-and-forget，前端据此弹窗提醒新 commit）。
+import { acknowledgeUpstream, checkUpstreamNow, startUpstreamWatch, upstreamStatus } from './upstream-watch.mjs';
 
 // ── 基础工具 ────────────────────────────────────────────────────────────
 
@@ -1775,6 +1777,22 @@ const server = createServer(async (req, res) => {
      * 控制台自述版本/构建 —— 插件用它判断 8792 上的进程是不是当前代码。
      * 只读且不含任何凭据；旧版本没有这个路由（404），插件按“旧构建”处理。
      */
+    /* 本地增强：上游提交检查（只读）——返回内存里后台异步查到的结果，不联网不阻塞。 */
+    if (route === '/api/upstream-commits' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(res, 200, upstreamStatus());
+    }
+    /* 用户点「我已经更新了」：把当前上游 sha 确认为新基准，此后不再提示。 */
+    if (route === '/api/upstream-commits/ack' && req.method === 'POST') {
+      return sendJson(res, 200, acknowledgeUpstream());
+    }
+    /* 托盘「检测更新」：立即联网检查一次并返回状态（会真正干活，需面板头）。 */
+    if (route === '/api/upstream-commits/check' && req.method === 'POST') {
+      try {
+        return sendJson(res, 200, await checkUpstreamNow());
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: String(err.message || err) });
+      }
+    }
     if (route === '/api/version' && (req.method === 'GET' || req.method === 'HEAD')) {
       return sendJson(res, 200, {
         ok: true,
@@ -3356,6 +3374,8 @@ function isMainModule() {
 function startConsoleServer() {
   startIdleExitWatchdog();
   startAccountFailoverWatchdog();
+  // 本地增强：上游提交检查 fire-and-forget，不阻塞控制台启动（失败静默）。
+  startUpstreamWatch();
   /*
    * 端口被占用时必须给**人话**，不能让 Node 以裸栈崩掉。
    *
