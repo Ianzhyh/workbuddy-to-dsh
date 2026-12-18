@@ -245,7 +245,7 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 
 | 条件 | 说明 |
 |---|---|
-| Node.js | **18 或更高**（开发验证于 22.22.2）。无 npm 依赖，无需 `npm install` |
+| Node.js | **18 或更高**（开发验证于 22.22.2）。无 npm 依赖，无需 `npm install`。对话导入的会话日志读写依赖 `node:zlib` 的 zstd，需 **Node.js 22.15+**；低版本仅该功能给出明确错误，其它功能可用 |
 | WorkBuddy 桌面端 | **已安装且已登录**，进程可用（模型由它铸造的令牌驱动）；**或者**不装桌面端，用 dsh 插件里的「插件登录」完成一次浏览器授权（凭据由插件加密保管，见 [dsh-plugin/README](dsh-plugin/README.md)） |
 | DeepSeek Harness | 可选。只有要接入 dsh 时才需要；桥本身对任意 OpenAI 客户端都可用 |
 | 操作系统 | **Windows**（已验证）。macOS / Linux 的路径与调用逻辑已实现、也在 CI 矩阵里跑过单测；macOS 已有社区用户实机跑到模型列表，但**凭据解密未官方实测** |

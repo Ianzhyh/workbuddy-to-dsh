@@ -15,7 +15,7 @@ import { writeFileSync } from 'node:fs';
 import { cleanLegacyRoutes, detectLegacyRoutes } from './legacy.mjs';
 import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
-import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from './workbuddy-import.mjs';
+import { detectClients, groupByClientAndUser, listWorkBuddySessionsAsync, runImportRequest } from './workbuddy-import.mjs';
 import { readAccountNicknames } from './workbuddy-accounts.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
@@ -92,6 +92,8 @@ export function createRouteTable(deps) {
   setAutoSwitch = async () => { throw new Error('auto-switch editing is unavailable'); },
   /** 对话导入请求入口（`/workbuddy/import` POST；测试可注入）。 */
   importRequest = runImportRequest,
+  /** 会话盘点（GET `/workbuddy/import`；默认走 off-thread 异步扫描，测试可注入）。 */
+  listSessions = listWorkBuddySessionsAsync,
   readDefaultModel = () => null,
     saveDefaultModel = async () => { throw new Error('default model editing is unavailable'); },
     /** 用量上限快照：哪个账号的哪个模型触顶了（见 /workbuddy/limits）。 */
@@ -100,6 +102,13 @@ export function createRouteTable(deps) {
 
   /** 写操作的准入检查。 */
   const guard = (req) => req.headers['x-workbuddy-panel'] === '1';
+
+  /*
+   * 导入单飞槽位与进度：同一时刻只允许一个导入/整理任务；连接断开时中止；
+   * 前端轮询 GET /workbuddy/import?progress=1 读取这里的进度快照。
+   */
+  let importBusy = false;
+  let importProgress = { running: false, action: '', done: 0, total: 0, current: '', startedAt: 0, finishedAt: 0 };
 
   /**
    * 日志行脱敏 —— 令牌可能就写在日志里。
@@ -1125,17 +1134,40 @@ export function createRouteTable(deps) {
      * GET  /workbuddy/import           盘点（标题 / 消息数 / cwd / 是否已导入）
      * POST /workbuddy/import           执行导入，body: {sessionIds?, cwd?, force?, dryRun?}
      *
-     * 只读保护靠 readOnly()（和别的写路由一致）：只读模式下不允许 POST。
+     * 该路由可触发导入、force 覆盖与 merge 删除/隔离目录，必须与同文件其他写路由
+     * 同口径：GET/POST 都要求面板头 `x-workbuddy-panel: 1`（挡同机网页的简单请求），
+     * POST 还要求 `Content-Type: application/json`。
      */
     {
       kind: 'exact',
       path: '/workbuddy/import',
       async handler(req, res) {
         try {
+          if (!guard(req)) return sendJson(res, 403, { ok: false, error: 'missing x-workbuddy-panel header' });
           if (req.method === 'GET') {
             const url = new URL(req.url, 'http://127.0.0.1');
+            if (url.searchParams.get('progress') === '1') {
+              return sendJson(res, 200, { ok: true, progress: importProgress });
+            }
             const clientId = url.searchParams.get('client') || '';
-            const list = listWorkBuddySessions({ clientId: clientId || undefined });
+            /* 盘点在 worker 中解析；客户端断开时通过 AbortSignal 提前结束（响应已发完则忽略）。 */
+            const scanController = new AbortController();
+            const onScanClose = () => { if (!res.writableEnded) scanController.abort(); };
+            if (typeof res.on === 'function') res.on('close', onScanClose);
+            let list;
+            try {
+              list = await listSessions(
+                { clientId: clientId || undefined },
+                { signal: scanController.signal },
+              );
+            } catch (error) {
+              if (scanController.signal.aborted) return;
+              throw error;
+            } finally {
+              if (typeof res.off === 'function') res.off('close', onScanClose);
+              else if (typeof res.removeListener === 'function') res.removeListener('close', onScanClose);
+            }
+            if (res.writableEnded) return;
 
             /*
              * 账号昵称从**桥**取，不从登录文件直接读。
@@ -1177,6 +1209,13 @@ export function createRouteTable(deps) {
 
           if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
 
+          const contentType = String(req.headers['content-type'] || '').toLowerCase();
+          if (!contentType.startsWith('application/json')) {
+            return sendJson(res, 415, { ok: false, error: 'content-type must be application/json' });
+          }
+          if (importBusy) {
+            return sendJson(res, 409, { ok: false, busy: true, error: '已有导入任务在运行，请稍后再试' });
+          }
           const body = await readJsonBody(req);
 
           /*
@@ -1188,9 +1227,48 @@ export function createRouteTable(deps) {
            * 面板「导入此账号 / 导入此客户端」于是会变成全量导入。集中到共享入口
            * 后两条 HTTP 路由（插件 + 控制台）不会再各写一份而漂移。
            */
-          const payload = await importRequest(body);
-          log(`对话导入 ${body?.dryRun ? '(dry-run) ' : ''}${payload.action || 'import'} 导入 ${payload.imported ?? 0} / 跳过 ${payload.skipped ?? 0} / 失败 ${payload.failed ?? 0}`);
-          return sendJson(res, 200, payload);
+          importBusy = true;
+          const controller = new AbortController();
+          importProgress = {
+            running: true,
+            action: String(body?.action || 'import'),
+            done: 0,
+            total: 0,
+            current: '',
+            startedAt: Date.now(),
+            finishedAt: 0,
+          };
+          let disconnected = false;
+          const onClose = () => {
+            if (!res.writableEnded) {
+              disconnected = true;
+              controller.abort();
+            }
+          };
+          if (typeof res.on === 'function') res.on('close', onClose);
+          try {
+            const payload = await importRequest(body, {
+              signal: controller.signal,
+              onProgress: (p) => {
+                if (p && typeof p === 'object') {
+                  importProgress = {
+                    ...importProgress,
+                    done: Number(p.done) || 0,
+                    total: Number(p.total) || 0,
+                    current: String(p.item?.title || p.item?.sessionId || ''),
+                  };
+                }
+              },
+            });
+            log(`对话导入 ${body?.dryRun ? '(dry-run) ' : ''}${payload.action || 'import'} 导入 ${payload.imported ?? 0} / 跳过 ${payload.skipped ?? 0} / 失败 ${payload.failed ?? 0}`);
+            if (disconnected) return;
+            return sendJson(res, 200, payload);
+          } finally {
+            importBusy = false;
+            importProgress = { ...importProgress, running: false, finishedAt: Date.now(), current: '' };
+            if (typeof res.off === 'function') res.off('close', onClose);
+            else if (typeof res.removeListener === 'function') res.removeListener('close', onClose);
+          }
         } catch (error) {
           log('对话导入失败', error);
           return sendJson(res, 500, { ok: false, error: String(error?.message || error) });

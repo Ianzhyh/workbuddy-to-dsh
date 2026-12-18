@@ -77,7 +77,7 @@ import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../lib/account-health.mjs';
 import { inspectDesktopEditions, prepareDesktopSafeSwitch } from '../lib/desktop-safe-switch.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
-import { detectClients, groupByClientAndUser, listWorkBuddySessions, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
+import { detectClients, groupByClientAndUser, listWorkBuddySessionsAsync, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
 /*
  * 用量上限（跨账号）—— **与 dsh 插件共用一份规则**。
@@ -2009,7 +2009,7 @@ const server = createServer(async (req, res) => {
      * 逻辑复用 dsh-plugin/lib/workbuddy-import.mjs，不重复实现。
      */
     if (route === '/api/import' && req.method === 'GET') {
-      const list = listWorkBuddySessions();
+      const list = await listWorkBuddySessionsAsync();
 
       /*
        * 账号昵称：优先问桥（它解密了 AtRest 信封），拿不到再读登录文件。
@@ -2059,7 +2059,7 @@ const server = createServer(async (req, res) => {
        * cwd/force/minMsgs/dryRun，并处理 action:'merge'（合并重复会话目录）。
        */
       try {
-        sendJson(res, 200, runImportRequest(body));
+        sendJson(res, 200, await runImportRequest(body));
       } catch (error) {
         sendJson(res, 500, { ok: false, error: String(error?.message || error) });
       }

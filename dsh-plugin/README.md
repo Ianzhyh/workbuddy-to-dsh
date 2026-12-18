@@ -178,7 +178,7 @@ npm run release:check      # = vendor:check + 单测 + 独立分发演练（发�
 
 ### 依赖
 
-- Node.js 18+
+- Node.js 18+（对话导入的 zstd 日志读写需要 Node.js 22.15+；低版本仅在导入时给出明确错误）
 - 桥与控制台脚本：仓库里的 `bridge/workbuddy-bridge.mjs`、`dashboard/server.mjs`，
   或插件自带的 `vendor/` 副本（插件通过 `projectRoot` 找它们）
 - WorkBuddy 桌面端已安装并登录，**或者**使用插件内登录（见下）

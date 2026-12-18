@@ -19,6 +19,115 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **重构：拆分 `workbuddy-import.mjs` 单体（T-14 / 审查 IMP-14）**：
+  - 原 2316 行、45 个导出的大文件改为 **106 行兼容门面**（`dsh-plugin/lib/workbuddy-import.mjs`，公共导出集合与类型逐项不变，所有调用方零改动），实现按职责拆入 `dsh-plugin/lib/import/` 下 12 个模块：
+    `paths`（DSH 路径与 cwd 编码）、`limits`（上限/截断）、`zstd`（多帧读写/惰性加载）、`sources`（客户端源）、`readers`（解析调度）、`events`（配对修复/事件构建/自检）、`workspace`（`workspace.json` 挂载）、`backup`（备份/轮转/恢复）、`scan`（索引/缓存/盘点/分组）、`merge`（重复目录归并）、`import-run`（筛选/材料准备/两条导入循环）、`request`（HTTP 请求映射）；依赖单向无环，子模块不得反向 import 门面，内部符号不经门面暴露。
+  - 逻辑零改动：60 个函数与关键常量逐字比对（仅 `export` 关键字与 import 差异）；真实数据全量 dry-run 关键计数与拆分前一致；带真实 DSH 环境流程测试 12/12、真机探针（合并目录/孤立工具/遗留目录 force）通过。
+  - 分发链路：`vendor.mjs` 新增 `dsh-plugin/lib/import` 目录条目并同步 `vendor/`（53 文件，含 12 个模块）；根包 `files` 的 `dsh-plugin/lib` 目录自动覆盖，`check:pack` 递归校验通过；`verify:standalone` / `verify:github` 演练通过。
+  - 测试：新增 `dsh-plugin/tests/import-modules.test.mjs`（门面导出契约/模块布局与体量守卫/依赖无环与分层）；`workbuddy-import.test.mjs` 的 zstd 静态断言改为扫描门面与全部子模块；`test:plugin` **423 项 / 414 通过 / 0 失败 / 9 跳过**；`npm run release:check` 全绿（lib 328 / bridge 444 / plugin 414）。方案与验收记录见 `docs/import-split-plan-2026-12-18.md`。
+- **对话导入全量盘点异步化：扫描移出主线程、导入链路异步化（T-09 / 审查 IMP-09）**：
+  - 新增 off-thread 扫描 worker：`dsh-plugin/lib/import/parse-worker.mjs`（对缓存未命中源文件执行 `parseByKind` 并返回摘要；单文件异常返回 `summary:null` 不退出）与 `worker-client.mjs`（单例懒启动、`execArgv:[]`、按需 `ref/unref` 不阻止进程退出、每请求 `AbortSignal`、error/exit 标记不可用并拒绝在途请求、`getScanWorkerStatus`/`resetScanWorker`/测试注入工厂）。
+  - `scan.mjs` 抽出共享 `planScan`/`buildScanRow`/缓存读写与 LRU 淘汰；新增 `listWorkBuddySessionsAsync(scanOpts, {signal, onProgress, useWorker})`：缓存仍归主进程（`clear/prune/size` 语义不变），未命中文件交 worker 解析，worker 失败时本次扫描剩余文件退回进程内异步读 + 同一解析器；同步 `listWorkBuddySessions` 保持兼容。
+  - 导入链路异步化：`import-run.mjs` 新增 `selectImportListAsync`/异步材料读取（`fs/promises.readFile` + `parseRawByKind`）/`importSessionsAsync`（经 `importSessionsWithWriter` + 手写 writer 复用同一循环），`importSessionsWithWriter` 每会话 `await setImmediate` 让出事件循环；`runImportRequest` 两条分支均走异步链路；路由 GET、控制台、`workbuddy_import` 工具与 CLI 全部切换异步 API（路由 GET 连接断开时通过 AbortSignal 取消扫描）。
+  - 门面新增公共导出 `listWorkBuddySessionsAsync`、`importSessionsAsync`（共 47 个）；`readers.mjs` 抽出 `parseRawByKind`/`parseWorkBuddyRaw` 供同步/worker/异步回退共用。
+  - 验证：真实数据 480 会话冷扫描，同步主线程最大间隔 **8503 ms**（心跳 0 次）→ 异步 **95 ms**（心跳 572 次，耗时 8.5s→8.7s），列表快照 `deepEqual`、缓存条数一致；Electron 打包 Node 24.22 下异步 6.3s / 最大间隔 109 ms；新增 `import-async.test.mjs` 8 例（同步/异步结果 deepEqual、缓存、取消、worker 降级、30,000 行大文件解析心跳、异步导入一致性与 yield 等）；路由测试 5/5；`test:plugin` **433 项 / 424 通过 / 0 失败 / 9 跳过**；DSH 环境 flow 12/12；真机探针通过；`release:check` 全绿（lib 328 / bridge 444 / plugin 424；vendor 55 文件）。方案与验收记录见 `docs/import-async-plan-2026-12-18.md`。
+
+### Fixed
+
+- **对话导入：修复未配对工具调用/结果导致整条会话导入失败（审查 IMP-01）**：
+  - 源会话被中断/rewind 后常见「调用没有结果、结果没有调用、重复 callId、结果跨 turn」；
+    DSH v4 会在回读时抛 `step/end leaves unresolved tool call …` 或 `tool/result … has no advertised tool lifecycle`，
+    原生路径整条失败，手写回退路径则会把违规日志当成功写出。
+  - 新增 `repairToolPairing()`（`toDshEventsWithReport()` 返回 `repair` 统计）：孤立结果丢弃；只在同一 turn 段内按出现顺序配对；
+    重复 `callId` 改名为 `<id>__dupN`；无结果的调用在同一 step 内补 `isError: true` 的占位结果；转换后用内置生命周期自检兜底，
+    不通过直接报错。结果与 item 带 `repaired` / `repair: {orphanResults, syntheticResults, duplicateCalls}`，面板显示「已修复 N 处工具配对」。
+  - 验证：真机探针两类夹具由 `failed:1` 变为 `imported:1, failed:0`；本机 480 条源会话全量 dry-run **0 失败**，
+    52 条会话共修复 463 处（此前其中未配对者会整条失败）。新增单测/流程/原生假服务用例；`test:plugin` 全过。
+- **对话导入：不再写入 `permission/preset` / `sandbox/mode` / `approval/policy`（审查 IMP-02）**：
+  - 旧实现固定写 `danger-full-access` + `approval/policy: never`，续聊时可能以完全权限、无需审批执行工具；
+    官方导入器不写这些事件。现由 DSH 按当前用户设置投影权限；同步更新事件示例文档与断言。
+- **对话导入：`force` 覆盖先暂存后写入、失败可回滚（审查 IMP-03）**：
+  - 覆盖前检查活跃会话（`sessions.get` / `agents.get`），正在打开/运行则拒绝且不动文件；
+  - 对**每个**同 id 会话目录（含多个遗留目录键）逐份备份，再把旧目录 rename 到 `sessionsDir` 外的暂存区；
+    `create`/`append`/回读全部成功后才删除暂存目录，任一步失败则清理新目录并把旧目录移回原位，
+    错误信息带「旧会话已恢复」与备份路径，失败 item 仍返回 `backup`/`backups` 并计入 `backups`；
+  - 手写回退路径同样先备份全部同 id 目录、写成功后再清理遗留目录；新增活跃拒绝/失败回滚/双目录备份用例；
+    真机 `native-legacy-force-probe.mjs`：`imported:1, backups:1, LEGACY_GONE:true, list current, openRead 7`。
+- **对话导入：重写「整理重复目录」，不再制造 DSH 判损坏的会话（审查 IMP-04）**：
+  - `sameSessionDir` / 分组键不再折叠连续 `-`（与原生 `projectKey` 一致）；目标优先选对会话 `header.cwd` 规范编码的目录；
+  - 移动前校验目录名 == `encodeSegment(header.id)` 且目标 == `mangleCwd(header.cwd)`，不满足的会话 `skip-invalid` 并保留现场；
+  - 同 id 冲突不再改名 `<id>-merged`，改为把重复副本隔离到 `~/.dsh/import-backups/merge/<时间戳>/…`（`quarantined`）；
+  - 真机 `review-merge-probe.mjs`：同 id 场景合并后 `list()` 只返回 1 条、不同 id 场景返回 2 条，均不再抛身份校验错误；
+    面板的整理确认/结果文案同步显示隔离/跳过数量。
+- **对话导入：`/workbuddy/import` 补齐面板头守卫与 Content-Type 校验（审查 IMP-05）**：
+  - GET/POST 无 `x-workbuddy-panel: 1` 一律 403；POST 非 `application/json` 返回 415（此前可被同机网页的简单请求触发导入/覆盖/整理）；
+  - 新增路由测试覆盖无头 GET/POST 403 与 `text/plain` 415；文档更新导入路由与写入语义。
+- **对话导入第二批补强（审查 IMP-06 ~ IMP-20）**：
+  - **入口一致（IMP-06）**：控制台/CLI 手写路径写入成功后通过 `workspace.json` 回退挂工作区，item 返回 `native:false`/`attached`/`workspacePath?`/`attachReason?`；与原生路径共用 `prepareImportMaterial`。
+  - **`DSH_HOME`（IMP-07）**：会话根/备份根改为惰性解析 `DSH_HOME`（`resolveDshHome`/`dshSessionsDir`/`dshBackupDir`），盘点/备份/merge/CLI/native 全部统一。
+  - **并发/进度/取消/确认（IMP-08）**：导入单飞锁（并发 409 busy）、`GET /workbuddy/import?progress=1` 进度快照、客户端断开 `AbortSignal` 中止、前端轮询进度、批量 `force` 二次确认。
+  - **资源上限（IMP-09，部分）**：单文本/推理/参数/结果超过 262144 字符截断并计数（`truncated`），单次最多 1000 条会话（`truncatedSessions`）；全量同步扫描异步化留作后续专项。
+  - **解析保真（IMP-10）**：Qoder 按 `active-leaf` 沿 `parentUuid` 只导活动分支、`thinking`→`reasoning`、保留 `is_error`；Codex 保留 `custom_tool_call(_output)`、`reasoning` 摘要、`compacted.message` 摘要与 `is_error`；WorkBuddy 保留 `isError`。
+  - **Node 兼容（IMP-11）**：zstd 改为惰性 require，Node 18/20 仅在使用导入读写时报可读错误（需 Node ≥22.15），不再启动即崩；README 注明。
+  - **API/结构整理（IMP-12/13）**：`runImportRequest` 统一为 async；抽取共享导入准备/限额/备份/失败项 helper。
+  - **zstd 分帧（IMP-15）**：新增 `splitZstdFrames` 按帧结构切分并跳过 skippable frame（不再 magic 扫描）；扫描缓存（IMP-16）加 4000 条 LRU 与清理；标题回退跳过注入/中断文本并引用真实消息 seq、时区取本机（IMP-17）。
+  - **备份多版本与恢复（IMP-18）**：旧 `.bak` 轮转归档保留最近 5 份；新增 `action:'restore-backup'`（按 `key` / `backupPath`，越界拒绝）、CLI `--restore-backup` 与面板失败明细「恢复备份」按钮。
+  - **CLI/文档（IMP-19）**：`--cwd` 与 `--project` 同义、新增 `--help`；同步更新导入说明、审查清单与 `docs/import-remediation-todo-2026-12-18.md`。
+  - 测试：`test:plugin` 419 项 → 410 通过 / 0 失败 / 9 跳过；新增 DSH_HOME、并发/进度/取消、截断、解析夹具、惰性 zstd、zstd 分帧、缓存、标题/时区、备份恢复、手写挂载等用例。
+- **插件「对话导入」在 DSH 0.3.0 上失败/导入后看不到**（实测对照 DSH 自带
+  `@deepseek-ai/dsh-deepseek-chat-import` 与社区 `double-coding-lab/dsh-session-import`）：
+  - **走原生服务写入**（新增 `dsh-plugin/lib/native-import.mjs`）：`sessionPersistence.create(header)` →
+    `append(events)` → `flush()` → `close()` → `open(id,'read')` 回读校验（写入/读回条数不符记失败）。
+    不再手写 `session.v4.jsonl.zstd`；官方与社区实现都走持久层，由 DSH 自己校验与生成日志，
+    免疫格式随版本漂移（0.3.0 曾因手写日志的 `cwd:""` / 缺消息来源与 `stream` / 目录键不符等被原生
+    后端判损坏而静默丢弃）。服务不可用（独立控制台 / CLI / 旧宿主）时自动回退原手写路径。
+  - **挂载工作区**：导入后通过 `workspaceRegistry`（`resolveByPath`/`create` → `entity.attachSession`）
+    把会话挂进 cwd 对应的工作区，服务不可用才回退改 `~/.dsh/storages/workspace.json`。
+    DSH 侧边栏按工作区注册表分组，原实现只写日志文件、不挂工作区，导入的会话不出现在任何项目下
+    （`workspace.json` 里没有该 sessionId）。
+  - **预热投影缓存**：`sessionProjectionCache`（`warm` / `sessions.prepare`+`cache.write` / `coldSnapshot`），
+    否则冷侧边栏里的导入会话标题是「未命名」。
+  - **导入后免重启**：客户端导入成功调用宿主 `sessions.refresh()`；`needRestart:false` 时不再提示
+    「重启 dsh 后可见」（回退手写路径与控制台仍提示重启）。
+  - **前端超时**：导入页盘点 180 秒、执行导入 15 分钟（原沿用默认 20 秒；本机 480 个会话 /
+    约 1 GB 源数据，冷盘点约 10 秒、批量导入远超 20 秒，界面会误报「导入失败：请求超时」而服务端仍在写）。
+  - **盘点缓存**：`listWorkBuddySessions` 按源文件 `mtime + size` 缓存摘要，本机实测第二次盘点
+    由约 10 秒降到约 52 毫秒；导入时仍重新解析目标文件。
+  - `vendor.mjs` 排除控制台运行时状态 `.upstream-state.json`，不再污染 vendor 快照。
+  - **遗留项目目录键导致的 `already exists`**：`exists` 判定改为与 DSH `findLog(id)` 同判据——
+    会话 id 全局唯一，遍历 `~/.dsh/sessions/*/<encodeSegment(id)>/session*.jsonl*`，不再只看按
+    cwd 算出的规范路径。旧导入器写在历史目录键下的同 id 会话（实测 `--E-饥饿鲨--` 而规范键是
+    `--E-~9965~997F~9CA8--`，且 header `cwd:""`）现在盘点即认作已导入、未 `force` 时正常跳过；
+    `force` 时备份**真实存储**的那个文件并清掉所有同 id 目录（含重复遗留目录），再走原生服务重建。
+    此前界面显示「未导入」、点导入却报 `写入会话失败：session "…" already exists`。
+  - **多轮会话 `step` 编号错误导致读回失败/坏会话**：`turn/start` 时 `step` 重置为 1
+    （DSH v4 relationships 校验 `step/start does not match the open turn and next step`）；
+    此前用全局 step 计数，单轮能过、多轮导入写入后回读校验失败（会话文件已落盘却未挂工作区，
+    侧边栏出现「未分组 / 未命名 / 历史加载失败」的坏会话）。现在读回校验失败会清掉本次新建的
+    会话目录，不再留坏文件。
+  - **导入后工作区出现但里面没有会话（列表不刷新）**：客户端在插件 `apply` 时过早
+    `ctx.get('sessions')` 取样（该服务由 `dsh-api-session-controller` 用 `reflect.provide` 稍后注册）
+    拿到 undefined 后刷新成了空操作；改为导入/整理成功后按需取 `sessions` 并 `refresh()`，取不到则
+    每 250ms 重试（最多 10 秒）。此前 host 侧其实已挂进工作区（`workspace.json` 有 sessionId、
+    投影缓存已写、`openRead` 通过），只是侧边栏客户端缓存没重拉。
+  - **无标题源会话用首条用户消息做 fallback 标题**（≤80 UTF-8 字节，`source:fallback`，
+    `messageSeqs:[首条用户消息 seq]`），不再全部显示「未命名」；无用户消息不写标题。
+  - **挂载失败不再让整条导入记失败**：会话已写入后挂载/预热失败只作为警告（`attachReason` /
+    `warmReason` 随 item 返回，面板提示「N 条未挂入工作区：原因」）；在线 `workspaceRegistry`
+    挂载与 `workspace.json` 文件回退失败都不再抛出。
+  - 测试：新增 `dsh-plugin/tests/native-import.test.mjs`（8 例，覆盖原生写入顺序/回读/投影预热/
+    工作区在线挂载与 workspace.json 回退/无服务回退手写/force 备份重建/扫描缓存）；
+    并用打包版 DSH 0.3.0-rc.2 的真实 `JsonlSessionPersistence` 验证 `create→append→read→list/openRead`
+    全链路通过（临时会话根，未触碰真实 `~/.dsh`）。
+
+### Docs
+
+- 新增 `docs/import-review-2026-12-18.md`：对话导入功能（代码、流程、配置）全面审查问题清单，
+  按严重度列出 5 项高、6 项中、9 项低问题，附代码位置、实测证据、影响、改进建议、验收标准与修复顺序；
+  `docs/import-workbuddy.md` 顶部增加指向链接。
+
 ## [1.25.0] - 2026-12-17
 
 ### Added

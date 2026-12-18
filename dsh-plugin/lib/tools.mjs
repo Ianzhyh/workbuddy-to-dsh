@@ -11,8 +11,8 @@ import { formatBytes, saveMediaFile } from './media-file.mjs';
 import { basename, isAbsolute, join } from 'node:path';
 import {
   WB_PROJECTS,
-  importSessions,
-  listWorkBuddySessions,
+  importSessionsAsync,
+  listWorkBuddySessionsAsync,
   mergeDuplicateSessionDirs,
 } from './workbuddy-import.mjs';
 
@@ -1238,7 +1238,7 @@ export function createTools(deps) {
       const minMsgs = Number.isFinite(Number(args?.minMsgs)) ? Number(args.minMsgs) : 1;
 
       if (action === 'list') {
-        const list = listWorkBuddySessions({ minMsgs });
+        const list = await listWorkBuddySessionsAsync({ minMsgs });
         if (!list.length) {
           return '没有找到 WorkBuddy 会话。确认本机装过 WorkBuddy 并且有历史对话'
             + `（数据目录：${WB_PROJECTS}）。`;
@@ -1269,7 +1269,7 @@ export function createTools(deps) {
       }
 
       if (action === 'import') {
-        const result = importSessions({
+        const result = await importSessionsAsync({
           keys,
           sessionIds,
           clientId: args?.clientId ? String(args.clientId) : undefined,

@@ -3808,6 +3808,15 @@ body.dark .wb-root,
      * 用默认 20s 会出现“前端已超时、服务端其实已经写好了配置”的撕裂状态。
      */
     const LONG_REQUEST_TIMEOUT_MS = 90_000;
+    /*
+     * 对话导入的超时预算：
+     *   - 盘点要扫描本机 4 个客户端的全部 jsonl（实测 480 个文件 / 约 1 GB，
+     *     首次 8~16 秒），默认 20 秒在冷盘或大机器上会误报「读取失败：请求超时」；
+     *   - 真正导入（按账号/客户端/全选）要逐条转换并写入，可能跑几十秒到几分钟。
+     *     前端若 20 秒就判失败，服务端还在继续写 —— 界面说「导入失败」，磁盘却写完了。
+     */
+    const IMPORT_SCAN_TIMEOUT_MS = 180_000;
+    const IMPORT_RUN_TIMEOUT_MS = 15 * 60_000;
     const requestSignal = (timeoutMs = REQUEST_TIMEOUT_MS) => (
       typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
         ? AbortSignal.timeout(timeoutMs)
@@ -3868,7 +3877,7 @@ body.dark .wb-root,
         const res = await fetch(path, {
           cache: 'no-store',
           headers: PANEL_GET_HEADERS,
-          signal: requestSignal(),
+          signal: requestSignal(opts.timeoutMs),
         });
         const text = await res.text();
         let data;
@@ -7588,6 +7597,36 @@ body.dark .wb-root,
 
 // ─────────────────────── 对话导入面板 ───────────────────────
     /*
+     * 导入/整理成功后刷新宿主侧边栏的会话列表。
+     *
+     * `sessions` 服务由 `dsh-api-session-controller` 用 `rootCtx.reflect.provide('sessions', …)`
+     * 挂上（和 sidebarRightTabs 一样，不保证早于本插件 apply 就绪）。之前只在 apply 时
+     * `ctx.get('sessions')` 采样一次 —— 拿到 undefined 就永久空转：工作区出现了，但里面的
+     * 会话列表不刷新，看起来像「只出现了文件夹、没有对话」（2026-12-18 实测）。
+     * 所以改为**调用时再取**，取不到就每 250ms 重试（最多 10 秒）。
+     */
+    let clientCtx = null;
+    function refreshHostSessionList() {
+      const attempt = () => {
+        let sessions;
+        try {
+          sessions = clientCtx && typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : undefined;
+        } catch (e) { sessions = undefined; }
+        if (!sessions) {
+          try { sessions = clientCtx ? clientCtx.sessions : undefined; } catch (e) { sessions = undefined; }
+        }
+        if (!sessions || typeof sessions.refresh !== 'function') return false;
+        try { Promise.resolve(sessions.refresh()).catch(() => {}); } catch (e) { /* ignore */ }
+        return true;
+      };
+      if (attempt()) return;
+      let tries = 0;
+      const timer = setInterval(() => {
+        tries += 1;
+        if (attempt() || tries >= 40) clearInterval(timer);
+      }, 250);
+    }
+    /*
      * 独立的「导入」页签。
      *
      * ## 三级折叠
@@ -7617,7 +7656,7 @@ body.dark .wb-root,
       const load = async () => {
         setLoading(true);
         setError('');
-        const res = await getJson('/workbuddy/import');
+        const res = await getJson('/workbuddy/import', { timeoutMs: IMPORT_SCAN_TIMEOUT_MS });
         setLoading(false);
         if (res.data?.ok) setData(res.data);
         else setError((en ? 'Failed to read: ' : '读取失败：') + (res.data?.error || res.status));
@@ -7661,36 +7700,102 @@ body.dark .wb-root,
       };
 
       const runImport = async (opts) => {
-        setBusy('import');
-        setMsg('');
-        setFailures([]);
         const body = { ...opts };
         if (force) body.force = true;
-        const res = await postJson('/workbuddy/import', body);
+        if (body.force) {
+          const targetCount = Array.isArray(opts.keys)
+            ? opts.keys.length
+            : allSessions.filter((s) => (!opts.clientId || s.clientId === opts.clientId)
+              && (!opts.userId || s.userId === opts.userId)
+              && (!opts.cwd || s.cwd === opts.cwd)).length;
+          const ask = en
+            ? `Overwrite ${targetCount} existing chat(s)? Current logs will be replaced by a fresh import (follow-up messages added in dsh may be lost). Old files are backed up first. Continue?`
+            : `将覆盖 ${targetCount} 条已存在会话：会用源记录重新导入并替换当前日志（在 DSH 里续聊的内容可能丢失），旧文件会先备份。继续？`;
+          if (!window.confirm(ask)) return;
+        }
+        setBusy('import');
+        setMsg(en ? 'Importing…' : '导入中…');
+        setFailures([]);
+        let pollBusy = false;
+        const timer = setInterval(async () => {
+          if (pollBusy) return;
+          pollBusy = true;
+          try {
+            const pr = await getJson('/workbuddy/import?progress=1', { timeoutMs: 5000 });
+            const pg = pr.data?.progress;
+            if (pg?.running) {
+              setMsg(en
+                ? `Importing… ${pg.done || 0}/${pg.total || 0}${pg.current ? ` · ${pg.current}` : ''}`
+                : `导入中… ${pg.done || 0}/${pg.total || 0}${pg.current ? ` · ${pg.current}` : ''}`);
+            }
+          } catch (e) { /* 进度轮询失败不影响导入本身 */ } finally {
+            pollBusy = false;
+          }
+        }, 800);
+        let res;
+        try {
+          res = await postJson('/workbuddy/import', body, undefined, { timeoutMs: IMPORT_RUN_TIMEOUT_MS });
+        } finally {
+          clearInterval(timer);
+        }
         setBusy('');
         if (res.data?.ok) {
           const d = res.data;
+          const items = Array.isArray(d.items) ? d.items : [];
+          const ungrouped = items.filter((it) => it && it.status === 'imported' && it.attached === false);
           setMsg(
             (en ? 'Imported ' : '已导入 ') + (d.imported ?? 0)
             + (en ? ', skipped ' : '，跳过 ') + (d.skipped ?? 0)
             + (en ? ', failed ' : '，失败 ') + (d.failed ?? 0)
+            + (d.repaired ? (en ? ', repaired ' : '，已修复 ') + d.repaired + (en ? ' tool pairing(s)' : ' 处工具配对') : '')
             + (d.backups ? (en ? ', backed up ' : '，已备份 ') + d.backups : '')
             + (en ? '. ' : '。')
-            + (d.needRestart ? (en ? 'Restart dsh to see them.' : '重启 dsh 后可见。') : ''),
+            + (d.needRestart
+              ? (en ? 'Restart dsh to see them.' : '重启 dsh 后可见。')
+              : ((d.imported ?? 0) > 0
+                ? (d.native === false
+                  ? (en ? ' Restart dsh to see them.' : '重启 dsh 后可见。')
+                  : (en ? ' Added to the sidebar.' : '已加入侧边栏。'))
+                : ''))
+            + (ungrouped.length
+              ? (en
+                ? ` ${ungrouped.length} not added to a workspace: ${ungrouped[0].attachReason || 'unknown reason'}.`
+                : ` ${ungrouped.length} 条未挂入工作区：${ungrouped[0].attachReason || '未知原因'}。`)
+              : ''),
           );
           setFailures(
             (Array.isArray(d.items) ? d.items : [])
               .filter((it) => it && it.status === 'failed')
               .map((it) => ({
                 key: `${it.clientId || ''}:${it.sessionId || ''}:${it.error || ''}`,
+                sessionKey: it.clientId && it.sessionId ? `${it.clientId}:${it.sessionId}` : '',
                 label: it.title || it.sessionId || '',
                 error: it.error || (en ? 'unknown error' : '未知错误'),
               })),
           );
           setPicked(new Set());
           void load();
+          if ((d.imported ?? 0) > 0) refreshHostSessionList();
         } else {
           setMsg((en ? 'Import failed: ' : '导入失败：') + (res.data?.error || res.status));
+        }
+      };
+
+      const restoreBackupFor = async (f) => {
+        if (!f?.sessionKey) return;
+        setBusy('restore');
+        try {
+          const res = await postJson('/workbuddy/import', { action: 'restore-backup', key: f.sessionKey }, undefined, { timeoutMs: 30_000 });
+          if (res.data?.ok) {
+            setMsg(en
+              ? `Backup restored to ${res.data.target || ''} (restart dsh to see it).`
+              : `已从备份恢复到 ${res.data.target || ''}（重启 dsh 后生效）。`);
+            void load();
+          } else {
+            setMsg((en ? 'Restore failed: ' : '恢复失败：') + (res.data?.error || res.status));
+          }
+        } finally {
+          setBusy('');
         }
       };
 
@@ -7699,7 +7804,7 @@ body.dark .wb-root,
         setBusy('merge');
         setMsg('');
         setFailures([]);
-        const dryRes = await postJson('/workbuddy/import', { action: 'merge', dryRun: true });
+        const dryRes = await postJson('/workbuddy/import', { action: 'merge', dryRun: true }, undefined, { timeoutMs: IMPORT_SCAN_TIMEOUT_MS });
         if (!dryRes.data?.ok) {
           setBusy('');
           setMsg((en ? 'Merge failed: ' : '整理失败：') + (dryRes.data?.error || dryRes.status));
@@ -7712,22 +7817,23 @@ body.dark .wb-root,
           return;
         }
         const ask = en
-          ? `Found ${groups.length} duplicate directory group(s): ${dryRes.data.moved || 0} chat(s) will be moved, ${dryRes.data.renamed || 0} renamed, ${dryRes.data.removed || 0} empty dir(s) removed. Continue?`
-          : `发现 ${groups.length} 组重复目录：将移动 ${dryRes.data.moved || 0} 个会话、重命名 ${dryRes.data.renamed || 0} 个重名会话、删除 ${dryRes.data.removed || 0} 个空目录。继续？`;
+          ? `Found ${groups.length} duplicate directory group(s): ${dryRes.data.moved || 0} chat(s) will be moved, ${dryRes.data.quarantined || 0} duplicate chat(s) moved to backups, ${dryRes.data.removed || 0} empty dir(s) removed${dryRes.data.skipped ? `, ${dryRes.data.skipped} skipped` : ''}. Continue?`
+          : `发现 ${groups.length} 组重复目录：将移动 ${dryRes.data.moved || 0} 个会话、把 ${dryRes.data.quarantined || 0} 个重名会话移到备份目录、删除 ${dryRes.data.removed || 0} 个空目录${dryRes.data.skipped ? `、跳过 ${dryRes.data.skipped} 个` : ''}。继续？`;
         if (!window.confirm(ask)) {
           setBusy('');
           return;
         }
-        const done = await postJson('/workbuddy/import', { action: 'merge' });
+        const done = await postJson('/workbuddy/import', { action: 'merge' }, undefined, { timeoutMs: IMPORT_RUN_TIMEOUT_MS });
         setBusy('');
         if (done.data?.ok) {
           setMsg(
             (en
-              ? `Merged ${groups.length} group(s) · moved ${done.data.moved || 0} · renamed ${done.data.renamed || 0} · removed ${done.data.removed || 0}`
-              : `已合并 ${groups.length} 组 · 移动 ${done.data.moved || 0} · 重命名 ${done.data.renamed || 0} · 删除空目录 ${done.data.removed || 0}`)
+              ? `Merged ${groups.length} group(s) · moved ${done.data.moved || 0} · quarantined ${done.data.quarantined || 0} · removed ${done.data.removed || 0}${done.data.skipped ? ` · skipped ${done.data.skipped}` : ''}`
+              : `已合并 ${groups.length} 组 · 移动 ${done.data.moved || 0} · 隔离重复 ${done.data.quarantined || 0} · 删除空目录 ${done.data.removed || 0}${done.data.skipped ? ` · 跳过 ${done.data.skipped}` : ''}`)
             + (done.data.needRestart ? (en ? ' — restart dsh to see them' : ' — 重启 dsh 后可见') : ''),
           );
           void load();
+          if ((done.data.moved || 0) + (done.data.quarantined || 0) > 0) refreshHostSessionList();
         } else {
           setMsg((en ? 'Merge failed: ' : '整理失败：') + (done.data?.error || done.status));
         }
@@ -7963,7 +8069,11 @@ body.dark .wb-root,
               h('div', null,
                 h('div', null, `${en ? 'Failure details' : '失败明细'} (${failures.length})`),
                 h('ul', { style: { margin: '4px 0 0', paddingLeft: '18px' } },
-                  ...failures.slice(0, 20).map((f) => h('li', { key: f.key }, `${f.label} — ${f.error}`))),
+                  ...failures.slice(0, 20).map((f) => h('li', { key: f.key },
+                    `${f.label} — ${f.error}`,
+                    f.sessionKey
+                      ? h(Btn, { onClick: () => { void restoreBackupFor(f); } }, en ? 'Restore backup' : '恢复备份')
+                      : null))),
                 failures.length > 20
                   ? h('div', null, `${en ? 'and' : '还有'} ${failures.length - 20} ${en ? 'more' : '条'}`)
                   : null))
@@ -13966,6 +14076,8 @@ const probeOne = async (id) => {
         try { console.error('dsh-plugin-workbuddy: slots service unavailable, panel not registered'); } catch (e) { /* ignore */ }
         return;
       }
+      /* 保存客户端上下文，供导入成功后按需取 `sessions` 服务刷新侧边栏（见 refreshHostSessionList）。 */
+      clientCtx = ctx;
       ctx.effect(() => {
         const disposeStyles = insertStyles();
         const disposeSlot = slots.inject('settings.section', () => slots.register({

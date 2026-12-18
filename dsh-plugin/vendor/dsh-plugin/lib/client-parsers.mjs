@@ -4,8 +4,8 @@
  * 三个客户端的事件形状完全不同：
  *
  *   WorkBuddy  {type:'message', role, content:[{type:'input_text'|'output_text'}]}
- *   Qoder      {type:'user'|'assistant', message:{role, content:[{type:'text'|'tool_use'}]}}
- *   Codex      {type:'response_item', payload:{type:'message', role, content:[…]}}
+ *   Qoder      {type:'user'|'assistant', message:{role, content:[{type:'text'|'thinking'|'tool_use'}]}}
+ *   Codex      {type:'response_item', payload:{type:'message'|'custom_tool_call'|…}}
  *
  * 但转成 `readWorkBuddySession` 那种 `{kind, text, time}` 列表之后，
  * 下游（`toDshEvents`）就完全一样了 —— 这是这次能复用整套管道的关键。
@@ -18,7 +18,7 @@ export function contentToText(content) {
   return content
     .map((c) => {
       if (!c) return '';
-      /* text / input_text / output_text 都是纯文本；tool_use / tool_result 跳过 */
+      /* text / input_text / output_text 都是纯文本；tool_use / tool_result / thinking 单独处理 */
       if (c.type === 'text' || c.type === 'input_text' || c.type === 'output_text') {
         return String(c.text || c.content || '');
       }
@@ -29,19 +29,30 @@ export function contentToText(content) {
     .join('\n');
 }
 
+function parseTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
 /**
- * Qoder：`{type:'user'|'assistant', message:{role, content[]}, uuid, timestamp(ISO), cwd, sessionId}`
+ * Qoder：`{type:'user'|'assistant', message:{role, content[]}, uuid, parentUuid, timestamp, cwd, sessionId}`
  *
  * 结构比 WorkBuddy 多嵌套一层（消息在 `message` 里），其余很像。
+ * 分支：Qoder 每次 rewind 会在同一文件里保留多条分支，`active-leaf` 记录当前活动叶节点。
+ * 存在可解析的最后一个 `active-leaf.leafUuid` 时，沿 `parentUuid` 回溯重建**活动分支**
+ * （避免把废弃分支拼进同一会话造成重复/错序）；否则回退线性顺序。
+ * `thinking` 块映射为 assistant 的 `reasoning`；`tool_result.is_error` 保留为 `isError`。
  *
  * @param {string} raw 文件全文
  * @returns {{title: string, cwd: string, msgs: Array<object>}}
  */
 export function parseQoderSession(raw) {
-  const msgs = [];
   let cwd = '';
   let title = '';
-  const toolNames = new Map(); // tool_use id → name（tool_result 里要对上）
+  const timeline = [];
+  const nodes = new Map(); // uuid → timeline 项（同一对象引用）
+  let lastLeaf = '';
 
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -57,18 +68,71 @@ export function parseQoderSession(raw) {
       if (o.title || o.customTitle) title = String(o.title || o.customTitle);
       continue;
     }
-    /* 有些版本把标题藏在 workspace 元信息里，先不管 */
-
+    if (o.type === 'active-leaf') {
+      if (o.leafUuid) lastLeaf = String(o.leafUuid);
+      continue;
+    }
     if (o.type !== 'user' && o.type !== 'assistant') continue;
 
+    const item = { raw: o };
+    timeline.push(item);
+    if (o.uuid) nodes.set(String(o.uuid), item);
+  }
+
+  /* 活动分支剪枝：最后一个 active-leaf 能解析时，沿 parentUuid 回溯成根→叶顺序。 */
+  let ordered = timeline;
+  if (lastLeaf && nodes.has(lastLeaf)) {
+    const chain = [];
+    const seen = new Set();
+    let cursor = lastLeaf;
+    while (cursor && nodes.has(cursor) && !seen.has(cursor)) {
+      seen.add(cursor);
+      const item = nodes.get(cursor);
+      chain.push(item);
+      cursor = item.raw.parentUuid ? String(item.raw.parentUuid) : '';
+    }
+    if (chain.length) ordered = chain.reverse();
+  }
+
+  const msgs = [];
+  const toolNames = new Map(); // tool_use id → name
+  let pendingReasoning = '';
+  let lastTime = Date.now();
+
+  for (const { raw: o } of ordered) {
     const msg = o.message || {};
     const content = msg.content;
-    const time = o.timestamp ? Date.parse(o.timestamp) || Date.now() : Date.now();
+    const time = parseTime(o.timestamp);
+    lastTime = time;
+
+    const assistantForTime = () => {
+      const last = msgs[msgs.length - 1];
+      if (last && last.kind === 'assistant' && last.time === time) return last;
+      const next = { kind: 'assistant', text: '', time };
+      if (pendingReasoning) {
+        next.reasoning = pendingReasoning;
+        pendingReasoning = '';
+      }
+      msgs.push(next);
+      return next;
+    };
 
     if (Array.isArray(content)) {
       for (const c of content) {
         if (!c) continue;
+        if (c.type === 'thinking') {
+          const think = String(c.thinking ?? c.text ?? '');
+          if (!think) continue;
+          const last = msgs[msgs.length - 1];
+          if (o.type === 'assistant' && last && last.kind === 'assistant' && last.time === time) {
+            last.reasoning = last.reasoning ? `${last.reasoning}\n${think}` : think;
+          } else {
+            pendingReasoning = pendingReasoning ? `${pendingReasoning}\n${think}` : think;
+          }
+          continue;
+        }
         if (c.type === 'tool_use') {
+          if (o.type === 'assistant' && pendingReasoning) assistantForTime();
           toolNames.set(String(c.id || ''), String(c.name || 'tool'));
           msgs.push({
             kind: 'tool_call',
@@ -84,35 +148,91 @@ export function parseQoderSession(raw) {
             kind: 'tool_result',
             callId: String(c.tool_use_id || c.id || ''),
             text: contentToText(c.content) || String(c.text || ''),
+            isError: Boolean(c.is_error ?? c.isError),
             time,
           });
           continue;
         }
         const text = contentToText([c]);
         if (!text) continue;
-        if (o.type === 'user') msgs.push({ kind: 'user', text, time });
-        else {
-          /* assistant 的多个 text 块合成一条 */
-          const last = msgs[msgs.length - 1];
-          if (last && last.kind === 'assistant' && last.time === time) last.text += `\n${text}`;
-          else msgs.push({ kind: 'assistant', text, time });
+        if (o.type === 'user') {
+          msgs.push({ kind: 'user', text, time });
+        } else {
+          /* assistant 的多个 text 块合成一条，reasoning 挂在同一条上 */
+          const target = assistantForTime();
+          target.text = target.text ? `${target.text}\n${text}` : text;
         }
       }
     } else {
       const text = contentToText(content);
-      if (text) msgs.push({ kind: o.type === 'user' ? 'user' : 'assistant', text, time });
+      if (text) {
+        if (o.type === 'user') {
+          msgs.push({ kind: 'user', text, time });
+        } else {
+          const target = assistantForTime();
+          target.text = target.text ? `${target.text}\n${text}` : text;
+        }
+      }
     }
+  }
+  if (pendingReasoning) {
+    msgs.push({ kind: 'assistant', text: '', reasoning: pendingReasoning, time: lastTime });
   }
 
   return { title, cwd, msgs };
 }
 
+/** 从 Codex reasoning item 的 summary / content 中提取可读文本（没有则空串）。 */
+function codexReasoningText(payload) {
+  const parts = [];
+  const collect = (value) => {
+    if (typeof value === 'string') {
+      if (value.trim()) parts.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collect(item);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      if (typeof value.text === 'string') collect(value.text);
+      else if (typeof value.summary === 'string') collect(value.summary);
+    }
+  };
+  collect(payload?.summary);
+  collect(payload?.content);
+  if (typeof payload?.text === 'string') collect(payload.text);
+  return parts.join('\n').trim();
+}
+
+/** 从 Codex tool output / 自定义工具输出中提取文本。 */
+function codexOutputText(output) {
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    const text = contentToText(output);
+    if (text) return text;
+  }
+  if (output && typeof output === 'object') {
+    if (typeof output.content === 'string') return output.content;
+    if (typeof output.output === 'string') return output.output;
+    if (typeof output.text === 'string') return output.text;
+  }
+  try {
+    return JSON.stringify(output ?? '');
+  } catch {
+    return String(output ?? '');
+  }
+}
+
 /**
- * Codex：`{timestamp(ISO), type:'response_item'|'event_msg'|…, payload:{…}}`
+ * Codex：`{timestamp(ISO), type:'response_item'|'event_msg'|'compacted'|…, payload:{…}}`
  *
  * 真正是对话的是 `response_item` 里 `payload.type === 'message'` 的那些，
  * `role` 为 user / assistant / developer / system。
  * `developer` / `system` 是注入的上下文（app-context、AGENTS.md），**不要导**。
+ * 工具：`function_call(_output)`、`local_shell_call` 与 freeform 的
+ * `custom_tool_call(_output)` 都保留；`reasoning` 的摘要文本映射为 reasoning；
+ * 顶层 `compacted` 只保留非空的压缩摘要（不重复导入 replacement_history）。
  *
  * @param {string} raw
  * @returns {{title: string, cwd: string, msgs: Array<object>}}
@@ -131,20 +251,29 @@ export function parseCodexSession(raw) {
       continue;
     }
 
-    if (o.type === 'session_meta') {
-      const p = o.payload || {};
-      if (p.cwd && !cwd) cwd = p.cwd;
-      continue;
-    }
-    if (o.type === 'turn_context') {
+    if (o.type === 'session_meta' || o.type === 'turn_context') {
       const p = o.payload || {};
       if (p.cwd && !cwd) cwd = p.cwd;
       continue;
     }
 
+    /* 上下文压缩：payload.message 非空时保留摘要；replacement_history 是旧消息重排，不能重复导入 */
+    if (o.type === 'compacted') {
+      const p = o.payload || {};
+      const summary = typeof p.message === 'string' ? p.message.trim() : '';
+      if (summary) {
+        msgs.push({
+          kind: 'assistant',
+          text: `[上下文压缩摘要]\n${summary}`,
+          time: parseTime(o.timestamp),
+        });
+      }
+      continue;
+    }
+
     if (o.type === 'response_item') {
       const p = o.payload || {};
-      const time = Date.parse(o.timestamp) || Date.now();
+      const time = parseTime(o.timestamp);
 
       if (p.type === 'message') {
         const role = String(p.role || '');
@@ -153,6 +282,11 @@ export function parseCodexSession(raw) {
         const text = contentToText(p.content);
         if (!text) continue;
         msgs.push({ kind: role === 'user' ? 'user' : 'assistant', text, time });
+        continue;
+      }
+      if (p.type === 'reasoning') {
+        const summary = codexReasoningText(p);
+        if (summary) msgs.push({ kind: 'assistant', text: '', reasoning: summary, time });
         continue;
       }
       if (p.type === 'function_call' || p.type === 'local_shell_call') {
@@ -165,11 +299,22 @@ export function parseCodexSession(raw) {
         });
         continue;
       }
-      if (p.type === 'function_call_output') {
+      if (p.type === 'custom_tool_call') {
+        msgs.push({
+          kind: 'tool_call',
+          callId: String(p.call_id || p.id || ''),
+          name: String(p.name || 'custom_tool'),
+          args: typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? {}),
+          time,
+        });
+        continue;
+      }
+      if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
         msgs.push({
           kind: 'tool_result',
           callId: String(p.call_id || ''),
-          text: typeof p.output === 'string' ? p.output : contentToText(p.output),
+          text: codexOutputText(p.output),
+          isError: Boolean(p.is_error ?? p.isError),
           time,
         });
         continue;

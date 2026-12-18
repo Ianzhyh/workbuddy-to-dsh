@@ -61,6 +61,7 @@ import { WorkBuddyAdapter } from './adapter.mjs';
 import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
+import { runNativeImportRequest } from './native-import.mjs';
 import {
   configureWorkBuddyWebSearch,
   decideWebSearchAutoSetup,
@@ -2852,6 +2853,12 @@ export function apply(ctx, rawConfig = {}) {
         paths: dshPaths,
         provider: config.provider,
         log,
+        /*
+         * 对话导入：宿主内优先用 DSH 原生服务写入（sessionPersistence 落盘 +
+         * workspaceRegistry 挂载 + 投影缓存预热），避免手写日志在 0.3.0 上
+         * 不合规、导入后不进侧边栏需要重启。服务不可用时自动回退手写文件。
+         */
+        importRequest: (body, opts = {}) => runNativeImportRequest(ctx, body, { log, ...opts }),
         /*
  * 自动换号：读当前阈值、写回 .env 并立刻生效。
  *

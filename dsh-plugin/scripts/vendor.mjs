@@ -35,10 +35,13 @@ const ENTRIES = [
   ['lib', 'lib'],
   /*
    * 控制台（dashboard/server.mjs）直接复用插件的导入/昵称模块：
-   * 它们位于 `dsh-plugin/lib/`，不在根 `lib/` 里。不随 vendor 带上这三个文件的话，
+   * 它们位于 `dsh-plugin/lib/`，不在根 `lib/` 里。不随 vendor 带上这几个文件的话，
    * 独立包的 `vendor/dashboard/server.mjs` 一启动就 MODULE_NOT_FOUND（verify:standalone 会拦住）。
+   * `workbuddy-import.mjs` 是公共门面，实现按职责拆在 `dsh-plugin/lib/import/`
+   * （T-14），所以该目录也要整目录随 vendor 同步，否则门面 import 会断。
    */
   ['dsh-plugin/lib/workbuddy-import.mjs', 'dsh-plugin/lib/workbuddy-import.mjs'],
+  ['dsh-plugin/lib/import', 'dsh-plugin/lib/import'],
   ['dsh-plugin/lib/workbuddy-accounts.mjs', 'dsh-plugin/lib/workbuddy-accounts.mjs'],
   ['dsh-plugin/lib/client-parsers.mjs', 'dsh-plugin/lib/client-parsers.mjs'],
   ['LICENSE', 'LICENSE'],
@@ -63,6 +66,7 @@ const SKIP = [
   // 跟着进来的）。同时排除一切测试/构建产物命名模式。
   /\.(test|spec)\.(mjs|js|cjs|ts)$/i,
   /^\.state\.json$/i,
+  /^\.upstream-state\.json$/i,  // 控制台运行时状态（上游检查时间戳），不进分发包
   /^\.env$/i,           // 使用者自己的配置（发 .env.example 就够）
   /^node_modules$/,
   /^\.backup$/,

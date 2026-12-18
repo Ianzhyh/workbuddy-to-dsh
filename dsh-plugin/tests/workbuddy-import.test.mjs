@@ -30,13 +30,20 @@ const mod = await import(
 
 /* ── cwd 编码 ── */
 
-test('mangleCwd：盘符 / 反斜杠 / 空格 / 空值', () => {
+test('mangleCwd：盘符 / 反斜杠 / 空格 / 空值对齐原生 projectKey', () => {
   assert.equal(mod.mangleCwd('E:\\workbuddy-to-dsh'), '--E-workbuddy-to-dsh--');
   assert.equal(mod.mangleCwd('D:\\java'), '--D-java--');
   /* 空格编码成 ~0020（真实目录 --D-AI~0020City-- 就是这样） */
   assert.equal(mod.mangleCwd('D:\\AI City'), '--D-AI~0020City--');
-  assert.equal(mod.mangleCwd(''), '--unknown--');
-  assert.equal(mod.mangleCwd(null), '--unknown--');
+  assert.equal(mod.mangleCwd(''), '_no-cwd');
+  assert.equal(mod.mangleCwd(null), '_no-cwd');
+  assert.equal(mod.mangleCwd('relative\\dir'), '_no-cwd');
+  assert.equal(mod.mangleCwd('D:\\长征路线图'), '--D-~957F~5F81~8DEF~7EBF~56FE--');
+  assert.equal(mod.mangleCwd('D:\\AI (x)'), '--D-AI~0020~0028x~0029--');
+  /* 路径里原有的 ~ 和连续连字符都是数据，不是可吞掉的装饰。 */
+  assert.equal(mod.mangleCwd('D:\\目录\\~tilde'), '--D-~76EE~5F55-~007Etilde--');
+  assert.equal(mod.mangleCwd('E:\\a--b'), '--E-a--b--');
+  assert.equal(mod.mangleCwd('E:\\'), '--E---');
 });
 
 test('mangleCwd：正斜杠与反斜杠得到同一个目录名', () => {
@@ -136,11 +143,11 @@ test('toDshEvents：seq 从 0 连续、turn/step 成对、首事件是 session',
     { kind: 'user', text: '第二个问题', time: 4000 },
     { kind: 'assistant', text: '第二个回答', time: 5000 },
   ];
-  const events = mod.toDshEvents({ title: '测试会话', msgs }, 'sess-1', 1000);
+  const events = mod.toDshEvents({ title: '测试会话', msgs }, 'session-sess-1', 1000);
 
   assert.equal(events[0].type, 'session');
   assert.equal(events[0].version, 4);
-  assert.equal(events[0].id, 'sess-1');
+  assert.equal(events[0].id, 'session-sess-1');
 
   /* seq 从 0 连续 */
   for (let i = 1; i < events.length; i += 1) {
@@ -179,6 +186,160 @@ test('toDshEvents：assistant 的 reasoning 进 content 块', () => {
   const am = events.find((e) => e.type === 'assistant/message');
   const kinds = am.data.message.content.map((c) => c.type);
   assert.deepEqual(kinds, ['reasoning', 'text']);
+});
+
+test('toDshEvents：cwd 是绝对路径才写入，否则省略字段（不再写空字符串）', () => {
+  const absolute = mod.toDshEvents({ title: '', cwd: 'D:/项目 一', msgs: [] }, 'session-a', 1);
+  assert.equal(absolute[0].cwd, 'D:\\项目 一');
+  for (const cwd of ['', '   ', 'relative/path', null]) {
+    const events = mod.toDshEvents({ title: '', cwd, msgs: [] }, 'session-a', 1);
+    assert.equal(Object.hasOwn(events[0], 'cwd'), false, `cwd=${JSON.stringify(cwd)} 必须省略字段`);
+    assert.equal(mod.mangleCwd(events[0].cwd), '_no-cwd');
+  }
+});
+
+test('toDshEvents：assistant 有 id/source/stream，工具调用有可关联的完整生命周期', () => {
+  const msgs = [
+    { kind: 'user', text: 'Q', time: 1000 },
+    { kind: 'assistant', text: 'A', reasoning: '思考', time: 2000 },
+    { kind: 'tool_call', callId: 'c1', name: 'pwsh', args: '{}', time: 2500 },
+    { kind: 'tool_result', callId: 'c1', text: '结果', time: 3000 },
+    { kind: 'assistant', text: '答案', time: 4000 },
+  ];
+  const events = mod.toDshEvents({ title: 'T', cwd: 'E:\\Demo', msgs }, 'session-a', 1000);
+  const assistant = events.filter((e) => e.type === 'assistant/message');
+  assert.equal(assistant.length, 2, '工具结果之后的新 assistant 消息必须是独立事件');
+  assert.equal(assistant[0].data.step, assistant[1].data.step, '同一 turn 的工具调用和结果仍属于同一 step');
+  const am = assistant[0];
+  assert.equal(am.data.stream.length, 0);
+  assert.equal(am.data.message.source.kind, 'model');
+  for (const key of ['provider', 'model']) assert.ok(am.data.message.source[key], `必须携带 ${key}`);
+  assert.ok(am.data.message.id);
+  assert.ok(events.filter((e) => e.type === 'user/message' || e.type === 'assistant/message' || e.type === 'tool/result')
+    .every((e) => e.surfaceOp === 'append' && (e.type === 'user/message' ? e.data.id : e.data.message.id)));
+  const call = events.find((e) => e.type === 'tool/call');
+  const result = events.find((e) => e.type === 'tool/result');
+  assert.deepEqual(result.sourceEventSeqs, [call.seq]);
+  assert.equal(result.surfaceOp, 'append');
+  assert.equal(result.data.message.isError, false);
+  assert.equal(typeof result.data.message.isError, 'boolean', 'isError 是可选布尔字段；旧格式的 {} 字符串参数不再透传');
+  const block = am.data.message.content.find((b) => b.type === 'tool-call');
+  assert.equal(block.id, call.data.callId);
+  assert.equal(block.name, call.data.name);
+  assert.equal(block.arguments, call.data.arguments);
+  const end = events.find((e) => e.type === 'turn/end');
+  assert.deepEqual(end.data, { turn: 1, reason: { kind: 'completed' } });
+  /* assistant/message.source 是历史来源；不能额外伪造指向未注册路由的待生效模型选择。 */
+  assert.equal(events.some((e) => e.type === 'model/selection'), false);
+});
+
+test('toDshEvents：不再写权限三事件（权限沿用 DSH 当前设置）', () => {
+  const events = mod.toDshEvents({
+    title: 'T',
+    cwd: 'E:\\Demo',
+    msgs: [{ kind: 'user', text: 'Q', time: 1000 }, { kind: 'assistant', text: 'A', time: 2000 }],
+  }, 'session-perm', 1000);
+  for (const forbidden of ['permission/preset', 'sandbox/mode', 'approval/policy']) {
+    assert.equal(events.some((e) => e.type === forbidden), false, `不应写 ${forbidden}`);
+  }
+  assert.equal(events[1].type, 'turn/start');
+  assert.equal(events[1].seq, 0);
+});
+
+test('toDshEvents：孤立工具结果丢弃、无结果的调用补占位错误结果并计数', () => {
+  const msgs = [
+    { kind: 'user', text: 'Q', time: 1000 },
+    { kind: 'assistant', text: 'A', time: 2000 },
+    { kind: 'tool_result', callId: 'ghost', text: '孤儿结果', time: 2500 },
+    { kind: 'tool_call', callId: 'c1', name: 'pwsh', args: '{"x":1}', time: 3000 },
+    { kind: 'assistant', text: '后续', time: 3500 },
+  ];
+  const { events, repair } = mod.toDshEventsWithReport({ title: 'T', cwd: 'E:\\Demo', msgs }, 'session-fix', 1000);
+  assert.deepEqual(repair, { orphanResults: 1, syntheticResults: 1, duplicateCalls: 0 });
+  const tools = events.filter((e) => e.type === 'tool/call' || e.type === 'tool/result');
+  assert.deepEqual(tools.map((e) => e.type), ['tool/call', 'tool/result']);
+  assert.equal(tools[0].data.callId, 'c1');
+  assert.equal(tools[1].data.message.toolCallId, 'c1');
+  assert.equal(tools[1].data.message.isError, true);
+  assert.deepEqual(tools[1].sourceEventSeqs, [tools[0].seq]);
+  assert.equal(tools[0].data.step, tools[1].data.step);
+  assert.equal(tools[0].data.turn, tools[1].data.turn);
+  assert.equal(events.some((e) => e.type === 'tool/result' && e.data.message.toolCallId === 'ghost'), false, '孤儿结果不能写入');
+  const resultIndex = events.indexOf(tools[1]);
+  assert.equal(events[resultIndex + 1].type, 'assistant/message', '占位结果必须在下一个 assistant 消息前闭合');
+  assert.equal(events[resultIndex + 1].data.message.content[0].text, '后续');
+});
+
+test('toDshEvents：重复 callId 被改名，结果按出现顺序配对', () => {
+  const msgs = [
+    { kind: 'user', text: 'Q', time: 1000 },
+    { kind: 'tool_call', callId: 'dup', name: 'read', args: '{"n":1}', time: 2000 },
+    { kind: 'tool_call', callId: 'dup', name: 'read', args: '{"n":2}', time: 2100 },
+    { kind: 'tool_result', callId: 'dup', text: 'r1', time: 2200 },
+    { kind: 'tool_result', callId: 'dup', text: 'r2', time: 2300 },
+  ];
+  const { events, repair } = mod.toDshEventsWithReport({ title: '', msgs }, 'session-dup', 1000);
+  assert.deepEqual(repair, { orphanResults: 0, syntheticResults: 0, duplicateCalls: 1 });
+  const calls = events.filter((e) => e.type === 'tool/call');
+  const results = events.filter((e) => e.type === 'tool/result');
+  assert.deepEqual(calls.map((c) => c.data.callId), ['dup', 'dup__dup1']);
+  assert.deepEqual(results.map((r) => r.data.message.toolCallId), ['dup', 'dup__dup1']);
+  const am = events.find((e) => e.type === 'assistant/message');
+  assert.deepEqual(
+    am.data.message.content.filter((b) => b.type === 'tool-call').map((b) => b.id),
+    ['dup', 'dup__dup1'],
+    'assistant 正文声明的 callId 也必须唯一',
+  );
+  assert.deepEqual(results.map((r) => r.sourceEventSeqs), [[calls[0].seq], [calls[1].seq]]);
+  assert.deepEqual(results.map((r) => r.data.message.content[0].text), ['r1', 'r2']);
+  assert.deepEqual(calls.map((c) => JSON.parse(c.data.arguments).n), [1, 2]);
+});
+
+test('toDshEvents：跨 turn 的结果不被错误配对（前 turn 调用补占位、后 turn 结果丢弃）', () => {
+  const msgs = [
+    { kind: 'user', text: 'Q1', time: 1000 },
+    { kind: 'tool_call', callId: 'c1', name: 'pwsh', args: '{}', time: 2000 },
+    { kind: 'user', text: 'Q2', time: 3000 },
+    { kind: 'tool_result', callId: 'c1', text: '迟到的结果', time: 3500 },
+    { kind: 'assistant', text: 'A2', time: 4000 },
+  ];
+  const { events, repair } = mod.toDshEventsWithReport({ title: '', msgs }, 'session-cross', 1000);
+  assert.deepEqual(repair, { orphanResults: 1, syntheticResults: 1, duplicateCalls: 0 });
+  const calls = events.filter((e) => e.type === 'tool/call');
+  const results = events.filter((e) => e.type === 'tool/result');
+  assert.equal(calls.length, 1);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].data.turn, 1);
+  assert.equal(results[0].data.message.isError, true);
+  assert.deepEqual(events.filter((e) => e.type === 'turn/start').map((e) => e.data.turn), [1, 2]);
+});
+
+test('toDshEvents：缺少 callId 的调用与结果按空串配对（不误报孤儿）', () => {
+  const msgs = [
+    { kind: 'user', text: 'Q', time: 1000 },
+    { kind: 'tool_call', callId: '', name: 'read', args: '{}', time: 2000 },
+    { kind: 'tool_result', callId: '', text: 'ok', time: 3000 },
+  ];
+  const { events, repair } = mod.toDshEventsWithReport({ title: '', msgs }, 'session-noid', 1000);
+  assert.deepEqual(repair, { orphanResults: 0, syntheticResults: 0, duplicateCalls: 0 });
+  const call = events.find((e) => e.type === 'tool/call');
+  const result = events.find((e) => e.type === 'tool/result');
+  assert.match(call.data.callId, /^call_import_\d+$/);
+  assert.equal(result.data.message.toolCallId, call.data.callId);
+  assert.equal(result.data.message.isError, false);
+});
+
+test('encodeSegment / canonicalSessionId：编码边界、命名策略与身份分离', () => {
+  assert.equal(mod.encodeSegment('.'), '~002E');
+  assert.equal(mod.encodeSegment('..'), '~002E~002E');
+  assert.throws(() => mod.encodeSegment(''));
+  assert.equal(mod.encodeSegment('session-a~b 中'), 'session-a~007Eb~0020~4E2D');
+  assert.equal(mod.canonicalSessionId('abc'), 'session-abc');
+  assert.equal(mod.canonicalSessionId('session-abc'), 'session-abc');
+  /* DSH 本身允许裸 UUID；导入器的新会话命名约定不应被误当作原生存储规则。 */
+  const bare = mod.toDshEvents({ title: '', msgs: [{ kind: 'user', text: 'Q', time: 1 }] }, 'abc', 1);
+  assert.equal(bare[0].id, 'abc');
+  assert.equal(mod.encodeSegment(bare[0].id), 'abc');
 });
 
 /* ── 多帧 zstd（最关键的那个坑） ── */
@@ -239,6 +400,7 @@ test('sameSessionDir：能识别指向同一路径的两种目录名', () => {
   assert.equal(mod.sameSessionDir('--E-workbuddy-to-dsh--', '--e-workbuddy-to-dsh--'), true);
   assert.equal(mod.sameSessionDir('--D-AI~0020City--', '--D-AI City--'), true, '~0020 应还原成空格再比');
   assert.equal(mod.sameSessionDir('--E-workbuddy-to-dsh--', '--E-other--'), false);
+  assert.equal(mod.sameSessionDir('--E-a--b--', '--E-a-b--'), false, '不能折叠字面连字符（projectKey 保留连续 -）');
 });
 
 /* ── 合并重复目录 ── */
@@ -427,6 +589,200 @@ test('解析器产物能被 toDshEvents 直接吃下（管道复用）', () => {
   const events = mod.toDshEvents({ title: 't', msgs: r.msgs }, 'sess-q', 1000);
   assert.equal(events[0].type, 'session');
   assert.ok(events.some((e) => e.type === 'user/message'), '应产出 user/message');
+});
+
+test('toDshEvents：保留 isError、跳过注入标题文本、时区取本机、超长文本截断计数', () => {
+  const long = 'x'.repeat(200);
+  const { events: evs, limits } = mod.toDshEventsWithReport({
+    title: '',
+    cwd: 'E:\\Demo',
+    msgs: [
+      { kind: 'user', text: 'A goal has been set for this session', time: 1000 },
+      { kind: 'user', text: '[Request interrupted by user]', time: 1500 },
+      { kind: 'user', text: '真实问题', time: 2000 },
+      { kind: 'assistant', text: long, reasoning: long, time: 3000 },
+      { kind: 'tool_call', callId: 'c1', name: 'read', args: long, time: 3100 },
+      { kind: 'tool_result', callId: 'c1', text: long, isError: true, time: 3200 },
+    ],
+  }, 'session-x', 1000, { maxTextChars: 60 });
+  const title = evs.find((e) => e.type === 'session/title');
+  assert.equal(title.data.title, '真实问题', '标题回退应跳过注入/中断标记文本');
+  const ums = evs.filter((e) => e.type === 'user/message');
+  assert.equal(title.data.messageSeqs[0], ums[2].seq, '标题应引用实际选中的那条用户消息');
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (tz) assert.equal(ums[0].data.source.clientTimeZone, tz, 'clientTimeZone 应使用本机时区');
+  const result = evs.find((e) => e.type === 'tool/result');
+  assert.equal(result.data.message.isError, true, '源 isError 必须保留');
+  assert.ok(limits.truncated >= 4, `截断计数应 >= 4，实际 ${limits.truncated}`);
+  const asst = evs.find((e) => e.type === 'assistant/message');
+  const toolCall = evs.find((e) => e.type === 'tool/call');
+  for (const text of [
+    asst.data.message.content[0].text,
+    asst.data.message.content[1].text,
+    toolCall.data.arguments,
+    result.data.message.content[0].text,
+  ]) {
+    assert.ok(text.length <= 60, `截断后长度必须不超过上限，实际 ${text.length}`);
+    assert.ok(text.includes('已截断'), '截断文本应带标记');
+  }
+  assert.equal(
+    asst.data.message.content.find((b) => b.type === 'tool-call').arguments,
+    toolCall.data.arguments,
+    'assistant 正文的 tool-call 参数必须与 tool/call 一致（即使被截断）',
+  );
+});
+
+test('splitZstdFrames：按帧结构切分，跳过 skippable frame 且不受载荷内 magic 字节影响', async () => {
+  const { zstdCompressSync } = await import('node:zlib');
+  const f1 = zstdCompressSync(Buffer.from('{"a":1}\n'));
+  const f2 = zstdCompressSync(Buffer.from('{"b":2}\n'));
+  const skippable = Buffer.alloc(8 + 5);
+  skippable.writeUInt32LE(0x184d2a50, 0);
+  skippable.writeUInt32LE(5, 4);
+  skippable.write('HELLO', 8);
+  const buf = Buffer.concat([skippable, f1, f2]);
+  const { frames, error } = mod.splitZstdFrames(buf);
+  assert.equal(error, undefined);
+  assert.deepEqual(frames.map((f) => f.kind), ['skippable', 'zstd', 'zstd']);
+  assert.equal(frames[0].end, skippable.length);
+  assert.equal(frames[1].start, skippable.length);
+  assert.equal(frames[2].end, buf.length);
+
+  const dir = mkdtempSync(join(tmpdir(), 'wb-zstd-split-'));
+  try {
+    const p = join(dir, 'f.zst');
+    writeFileSync(p, buf);
+    assert.deepEqual(mod.readZstdFrames(p), [{ a: 1 }, { b: 2 }], 'skippable 应跳过、两帧都应解出');
+    writeFileSync(p, 'not zstd');
+    assert.deepEqual(mod.readZstdFrames(p), [], '非 zstd 文件应返回空数组而不是抛错');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('zstd 惰性加载：门面与全部 import 子模块都不静态导入 zstd 导出（避免 Node 18/20 启动即崩）', () => {
+  const libDir = join(ROOT, 'lib');
+  const importDir = join(libDir, 'import');
+  const files = [
+    join(libDir, 'workbuddy-import.mjs'),
+    ...readdirSync(importDir).filter((f) => f.endsWith('.mjs')).map((f) => join(importDir, f)),
+  ];
+  let lazy = 0;
+  for (const file of files) {
+    const src = readFileSync(file, 'utf8');
+    assert.equal(
+      /import\s*\{[^}]*zstd(?:Compress|Decompress)Sync[^}]*\}\s*from\s*['"]node:zlib['"]/.test(src),
+      false,
+      `${file} 不得静态导入 node:zlib 的 zstd 导出`,
+    );
+    if (src.includes('requireCjs(\'node:zlib\')') || src.includes('requireCjs("node:zlib")')) lazy += 1;
+  }
+  assert.equal(lazy, 1, '应恰有一处通过惰性 require 取 zlib（import/zstd.mjs）');
+});
+
+test('扫描缓存：prune 清理已删除的源文件，clear 后归零', () => {
+  const fx = mkdtempSync(join(tmpdir(), 'wb-cache-'));
+  try {
+    const wb = join(fx, 'proj-a');
+    mkdirSync(wb, { recursive: true });
+    const mk = (name) => writeFileSync(join(wb, `${name}.jsonl`), [
+      { type: 'session-meta', cwd: 'E:\\Demo' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Q' }], timestamp: 1000 },
+    ].map((x) => JSON.stringify(x)).join('\n'));
+    mk('c1');
+    mk('c2');
+    const sources = [{ id: 'workbuddy', name: 'WorkBuddy', nameEn: 'WorkBuddy', kind: 'workbuddy', projects: fx, db: '' }];
+    mod.clearImportScanCache();
+    assert.equal(mod.listWorkBuddySessions({ sources }).length, 2);
+    assert.equal(mod.importScanCacheSize(), 2);
+    rmSync(join(wb, 'c1.jsonl'));
+    assert.equal(mod.pruneImportScanCache(), 1, '已删除文件对应的缓存项应被清理');
+    assert.equal(mod.importScanCacheSize(), 1);
+    mod.clearImportScanCache();
+    assert.equal(mod.importScanCacheSize(), 0);
+  } finally {
+    rmSync(fx, { recursive: true, force: true });
+  }
+});
+
+test('DSH_HOME：会话根/备份根惰性解析，盘点与 force 备份默认使用它', () => {
+  const old = process.env.DSH_HOME;
+  const home = mkdtempSync(join(tmpdir(), 'wb-dshhome-'));
+  const srcRoot = mkdtempSync(join(tmpdir(), 'wb-dshhome-src-'));
+  try {
+    const sessionsRoot = join(home, 'sessions');
+    const target = join(sessionsRoot, '--E-Demo--', 'session-s1', 'session.v4.jsonl.zstd');
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, 'OLD-BYTES');
+    const proj = join(srcRoot, 'proj-a');
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(proj, 's1.jsonl'), `${[
+      { type: 'session-meta', cwd: 'E:\\Demo' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Q' }], timestamp: 1000 },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'A' }], timestamp: 2000 },
+    ].map((x) => JSON.stringify(x)).join('\n')}\n`);
+    const sources = [{ id: 'workbuddy', name: 'WorkBuddy', nameEn: 'WorkBuddy', kind: 'workbuddy', projects: srcRoot, db: '' }];
+    process.env.DSH_HOME = home;
+    assert.equal(mod.dshSessionsDir(), sessionsRoot);
+    assert.equal(mod.dshBackupDir(), join(home, 'import-backups'));
+    const list = mod.listWorkBuddySessions({ sources });
+    assert.equal(list[0].exists, true, '盘点/存在性判断必须跟随 DSH_HOME');
+    const res = mod.importSessions({ keys: ['workbuddy:s1'], force: true, sources });
+    assert.equal(res.imported, 1, JSON.stringify(res.items));
+    assert.equal(res.backups, 1);
+    assert.ok(res.items[0].backup.startsWith(join(home, 'import-backups')), res.items[0].backup);
+    assert.equal(readFileSync(res.items[0].backup, 'utf8'), 'OLD-BYTES');
+  } finally {
+    if (old === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = old;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(srcRoot, { recursive: true, force: true });
+  }
+});
+
+test('parseQoderSession：按 active-leaf 剪枝活动分支，thinking 变 reasoning，is_error 保留', () => {
+  const rows = [
+    { type: 'user', uuid: 'u1', timestamp: '2026-01-01T00:00:00Z', cwd: 'E:\\x', message: { role: 'user', content: [{ type: 'text', text: 'Q1' }] } },
+    { type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', content: [
+      { type: 'thinking', thinking: '先想想' },
+      { type: 'text', text: 'A1' },
+      { type: 'tool_use', id: 'c1', name: 'Grep', input: { pattern: 'x' } },
+    ] } },
+    { type: 'user', uuid: 'u2', parentUuid: 'a1', timestamp: '2026-01-01T00:00:02Z', message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'c1', is_error: true, content: '工具失败' },
+    ] } },
+    { type: 'assistant', uuid: 'a2', parentUuid: 'u2', timestamp: '2026-01-01T00:00:03Z', message: { role: 'assistant', content: [{ type: 'text', text: '活动结尾' }] } },
+    { type: 'assistant', uuid: 'a_bad', parentUuid: 'a1', timestamp: '2026-01-01T00:00:04Z', message: { role: 'assistant', content: [{ type: 'text', text: '废弃分支' }] } },
+    { type: 'active-leaf', leafUuid: 'a2', timestamp: 1 },
+  ];
+  const r = parsers.parseQoderSession(rows.map((x) => JSON.stringify(x)).join('\n'));
+  assert.equal(r.cwd, 'E:\\x');
+  assert.deepEqual(r.msgs.map((m) => m.kind), ['user', 'assistant', 'tool_call', 'tool_result', 'assistant']);
+  const a1 = r.msgs[1];
+  assert.equal(a1.text, 'A1');
+  assert.equal(a1.reasoning, '先想想', 'thinking 块应映射为 reasoning');
+  assert.equal(r.msgs[3].isError, true, 'tool_result.is_error 应保留为 isError');
+  assert.equal(r.msgs[4].text, '活动结尾');
+  assert.ok(!JSON.stringify(r.msgs).includes('废弃分支'), '废弃分支不能进入解析结果');
+});
+
+test('parseCodexSession：保留 custom_tool_call(_output)、compacted 摘要与 is_error', () => {
+  const rows = [
+    { type: 'session_meta', payload: { cwd: 'D:\\proj' } },
+    { type: 'response_item', timestamp: '2026-01-01T00:00:01Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Q' }] } },
+    { type: 'response_item', timestamp: '2026-01-01T00:00:02Z', payload: { type: 'custom_tool_call', call_id: 'c1', name: 'apply_patch', input: '*** Begin Patch' } },
+    { type: 'response_item', timestamp: '2026-01-01T00:00:03Z', payload: { type: 'custom_tool_call_output', call_id: 'c1', output: 'Exit code: 0' } },
+    { type: 'compacted', timestamp: '2026-01-01T00:00:04Z', payload: { message: '压缩摘要内容', replacement_history: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: '不应重复的旧消息' }] }] } },
+    { type: 'response_item', timestamp: '2026-01-01T00:00:05Z', payload: { type: 'custom_tool_call', call_id: 'c2', name: 'patch', input: 'raw input' } },
+    { type: 'response_item', timestamp: '2026-01-01T00:00:06Z', payload: { type: 'custom_tool_call_output', call_id: 'c2', output: '失败', is_error: true } },
+  ];
+  const r = parsers.parseCodexSession(rows.map((x) => JSON.stringify(x)).join('\n'));
+  assert.deepEqual(r.msgs.map((m) => m.kind), ['user', 'tool_call', 'tool_result', 'assistant', 'tool_call', 'tool_result']);
+  assert.equal(r.msgs[1].name, 'apply_patch');
+  assert.equal(r.msgs[1].args, '*** Begin Patch', 'freeform 工具 input 必须保留');
+  assert.equal(r.msgs[2].text, 'Exit code: 0');
+  assert.match(r.msgs[3].text, /压缩摘要内容/);
+  assert.ok(!JSON.stringify(r.msgs).includes('不应重复的旧消息'), 'replacement_history 不能重复导入');
+  assert.equal(r.msgs[5].isError, true);
 });
 
 /* ── 账号昵称 ── */
