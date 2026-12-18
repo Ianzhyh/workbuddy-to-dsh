@@ -407,7 +407,8 @@ async function runPass(variant, port, cdpPort) {
     await sleep(650);
     await q(`window.confirm = () => true`);
     const clickedSwitch = await q(`(() => {
-      const btn = [...document.querySelectorAll('#root .wb-btn')].find((x) => /^(Switch|切换)$/.test(x.textContent.trim()));
+      // 同账号有健康插件凭据时主操作是「热切换 / Hot-switch」（不重启桥）；纯桌面账号才是「切换 / Switch」。
+      const btn = [...document.querySelectorAll('#root .wb-btn')].find((x) => /^(Switch|切换|Hot-switch|热切换)$/.test(x.textContent.trim()));
       if (!btn) return false;
       btn.click(); return true;
     })()`);
