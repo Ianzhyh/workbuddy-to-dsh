@@ -500,6 +500,11 @@ export const config = {
     get tokenHarden() { return tokenHardenResult; },
     upstreamTimeoutMs: numEnv('WORKBUDDY_TIMEOUT_MS', 0, { min: 0 }),
     /**
+     * 单请求内透明换号的次数上限（`hop`，不含首次请求）。
+     * 0 = 只发一次不换号；默认 2 = 最多 3 次尝试。只在开启账号池换号时生效。
+     */
+    failoverMaxHops: numEnv('WORKBUDDY_FAILOVER_MAX_HOPS', 2, { min: 0, max: 4, integer: true }),
+    /**
      * 积分余额的缓存时长（毫秒）。
      *
      * 积分要打上游计费网关，控制台每 20 秒轮询一次总览 —— 不加缓存等于每 20 秒
@@ -713,6 +718,7 @@ export function bridgeEnv(overrides = {}) {
     WORKBUDDY_RATE_LIMIT_RPM: String(config.bridge.rateLimitRpm),
     WORKBUDDY_RATE_LIMIT_MIN_INTERVAL_MS: String(config.bridge.rateLimitMinIntervalMs),
     WORKBUDDY_RATE_LIMIT_MODE: config.bridge.rateLimitMode,
+    WORKBUDDY_FAILOVER_MAX_HOPS: String(config.bridge.failoverMaxHops),
     WORKBUDDY_ACTIVE_ALERT_MS: String(config.bridge.activeAlertMs),
     // 空值不注入：让桥自己按「未配置」处理（等价于默认 curated），
     // 避免 `.env` 里写了个空行就把桥侧判据喂成空串。

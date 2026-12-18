@@ -58,6 +58,8 @@ export const CONFIG_SCHEMA = Object.freeze({
   },
   WORKBUDDY_CREDENTIAL_FAILOVER: { kind: 'enum', values: ['off', 'same-account', 'any'], fallback: 'same-account', lowercase: true, note: '凭据接管策略' },
   WORKBUDDY_ACCOUNT_FAILOVER_AFTER: { kind: 'number', min: 0, max: Infinity, integer: true, fallback: 0, note: 'Web 控制台限流自动切号阈值' },
+  WORKBUDDY_FAILOVER_MAX_HOPS: { kind: 'number', min: 0, max: 4, integer: true, fallback: 2, note: '单请求最多换号次数（0=不换号）' },
+  WORKBUDDY_FAILOVER_GAP_MS: { kind: 'number', min: 0, max: 10000, integer: true, fallback: 400, note: '换号间隔（毫秒）' },
   WORKBUDDY_RATE_LIMIT_WINDOW_MS: { kind: 'number', min: 1000, max: Infinity, integer: true, fallback: 600000, note: '限流统计窗口（毫秒）' },
   WORKBUDDY_CATALOG_RETRY_MS: { kind: 'number', min: 0, max: Infinity, integer: true, fallback: 30000, note: '目录抓取失败后的重试间隔' },
   WORKBUDDY_LOGIN_REGION: { kind: 'enum', values: ['cn', 'global'], fallback: 'cn', lowercase: true, note: '登录区域' },

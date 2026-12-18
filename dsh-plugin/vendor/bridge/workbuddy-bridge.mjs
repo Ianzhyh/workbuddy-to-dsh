@@ -9107,6 +9107,18 @@ function upstreamAuthMessage(parsed) {
 }
 
 /**
+ * 单请求内透明换号：只救「上游明确证明未处理、未扣费」的失败。
+ * 限流（429/6004）、额度/积分耗尽（402/14018）、会话失效（12153）、账号风控（11140）。
+ * 5xx 与网络中断可能已到达模型并计费，换号会重复扣费 → 不换；
+ * gateway_auth（边缘跳拒绝）/ account / channel / model_busy / queue / client 换号无效 → 不换。
+ * 注：classifyUpstreamFailure 不产出 credential_rejected（12153 走 session_dead），
+ * 若将来新增该 kind 再按设计矩阵补进来。
+ */
+const SWITCH_WORTHY = new Set(['rate_limit', 'quota', 'session_dead', 'account_restricted']);
+/** 换号次数响应头：只写尝试次数（含首次），不暴露账号 / uid / 错误正文。 */
+const FAILOVER_HEADER = 'X-WorkBuddy-Failover';
+
+/**
  * 三条协议共用的上游调用：11128 时按“删品牌行 → 删首段 → 中性 system”渐进
  * 重试，并把成功/最后尝试的兜底策略带回去，供响应头与账本记录。
  *
@@ -9148,8 +9160,9 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
    * ── 同请求内透明换号（对齐 dsh-connect-workbuddy 的核心体验）──────────────
    * 触发：用户显式开启自动换号（poolCtx.eligible）、用的是桌面账号池凭据、且上游在
    * 还没向客户端写任何字节时返回非 2xx（流一旦开始不会走到这里）。换到同区另一个
-   * 可用账号重试。只对账号级失败换号：限流、额度/积分耗尽、结论性登录失效、账号风控、
-   * 最终 5xx/网络失败。请求/内容/模型/渠道/排队/网关边缘拒绝不换号。绝不跨区。
+   * 可用账号重试。只对「上游明确证明未处理、未扣费」的失败换号：限流、额度/积分耗尽、
+   * 会话失效、账号风控（见 SWITCH_WORTHY）。5xx 与网络中断可能已计费，不换号；
+   * 请求/内容/模型/渠道/排队/网关边缘拒绝也不换号。绝不跨区。
    */
   const ctx = poolCtx && poolCtx.eligible === true
     && (typeof poolCtx.getCandidates === 'function' || (Array.isArray(poolCtx.candidates) && poolCtx.candidates.length >= 1))
@@ -9164,7 +9177,9 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
   let attempt = await runWithoutPool(ctx.initialAuth || null);
   const switchedFrom = String(attempt.auth?.userId || ctx.initialAuth?.userId || '');
   let candidates = Array.isArray(ctx.candidates) ? ctx.candidates : null;
-  for (let hop = 0; hop < 8; hop += 1) {
+  // `hop` 是换号次数（不是总尝试数）：0 → 只发 1 次；默认 2 → 最多 3 次尝试。
+  const maxHops = numEnv('WORKBUDDY_FAILOVER_MAX_HOPS', 2, { min: 0, max: 4, integer: true });
+  for (let hop = 0; hop < maxHops; hop += 1) {
     if (attempt.res.ok || clientSignal?.aborted) break;
     const status = Number(attempt.res?.status) || 0;
     const text = String(attempt.bodyText || '');
@@ -9180,8 +9195,7 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
     if (mapped && previousUid) {
       recordAccountHealth(region, previousUid, { ...mapped, modelId: model, source: 'live-request', ...(text ? { message: redactSecrets(text).slice(0, 200) } : {}) }, { auth: authUsed, reason: kind });
     }
-    const worth = ['rate_limit', 'quota', 'session_dead', 'account_restricted', 'server', 'network'].includes(kind);
-    if (!worth) break;
+    if (!SWITCH_WORTHY.has(kind)) break;
     if (candidates === null) {
       candidates = typeof ctx.getCandidates === 'function' ? (await ctx.getCandidates().catch(() => [])) : [];
     }
@@ -15074,10 +15088,15 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
     log('quota summary unavailable; summing credits packages only', shortError(e?.message || e, 160));
   }
 
-  /** 单位是否属于积分。字段缺失（旧网关 / 测试桩）按积分处理，兼容旧数据。 */
+  /**
+   * 单位是否属于积分。字段缺失（旧网关 / 测试桩）时用子产品码兜底排除资源点包；
+   * 两个判别字段都缺失才保持旧的兼容行为（按积分处理）。
+   */
   const isCreditUnit = (a) => {
     const unit = String(a?.CapacityUnit ?? a?.OriginUnit ?? '').trim().toLowerCase();
-    return !unit || unit === 'credits' || unit === 'credit';
+    if (unit) return unit === 'credits' || unit === 'credit';
+    const sub = String(a?.SubProductCode ?? a?.subProductCode ?? '').trim().toLowerCase();
+    return sub !== 'resource_points';
   };
 
   let total = 0;
@@ -15104,6 +15123,7 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
       ? precise('CycleCapacitySizePrecise', num('CycleCapacitySize'))
       : precise('CapacitySizePrecise', num('CapacitySize'));
     const unit = String(a.CapacityUnit ?? a.OriginUnit ?? '').trim().toLowerCase();
+    const sub = String(a.SubProductCode ?? a.subProductCode ?? '').trim().toLowerCase();
     const entry = {
       name: a.PackageName || '(unnamed)',
       remain: roundCredits(remain),
@@ -15111,7 +15131,8 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
       monthly,
       expiresAt: a.ExpiredTime || a.CycleEndTime || undefined,
       packageCode: String(a.PackageCode || ''),
-      unit: unit || 'credits',
+      // 被 SubProductCode 排除的包单位为空：不能兜底成 credits（自相矛盾）。
+      unit: unit || sub || 'credits',
     };
     if (!isCreditUnit(a)) {
       nonCreditPackages.push(entry);
@@ -17403,6 +17424,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           // 日志里绝不能出现上游凭据（见 redactSecrets 的注释）
           log('upstream error', up.status, redactSecrets(text).slice(0, 300));
@@ -18058,6 +18080,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           const authFailure = upstreamAuthFailure(up, parsed);
           const channelRejected = attempt.channelRejected === true;
@@ -18349,6 +18372,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           log('upstream error (responses)', up.status, redactSecrets(text).slice(0, 300));
           const authFailure = upstreamAuthFailure(up, parsed);

@@ -2111,6 +2111,67 @@ test('/v1/quota：摘要接口不可用时只按 credits 包求和（绝不退�
   }
 });
 
+test('/v1/quota：单位缺失时按 SubProductCode=resource_points 排除资源点包；两字段都缺仍按积分', { timeout: 90_000 }, async () => {
+  /*
+   * 上游部分账号/网关返回的资源点包不带 CapacityUnit / OriginUnit，只带
+   * SubProductCode: 'resource_points'。旧实现 `!unit → 积分` 会把 15000 资源点
+   * 算进余额 → 余额虚高。三种形态：
+   *   ① 单位缺失 + SubProductCode=resource_points → 排除（且 unit 不能标成 credits）
+   *   ② 单位=point（无子产品码）                 → 旧行为排除
+   *   ③ 两个判别字段都缺                         → 保持旧兼容，按积分计入
+   */
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v2/billing/meter/get-user-resource') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        code: 0,
+        data: {
+          Response: {
+            Data: {
+              Accounts: [
+                { PackageName: '资源点兜底包', CapacityType: 1, SubProductCode: 'resource_points', CapacitySize: 15000, CapacityRemain: 15000 },
+                { PackageName: '资源点显式point', CapacityType: 1, CapacityUnit: 'point', CapacitySize: 8000, CapacityRemain: 8000 },
+                { PackageName: '无字段旧包', CapacityType: 1, CapacitySize: 300, CapacityRemain: 300 },
+                { PackageName: '积分包', CapacityType: 4, CapacityUnit: 'credits', CycleCapacitySize: 500, CycleCapacityRemain: 477 },
+              ],
+            },
+          },
+        },
+      }));
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const quotaDir = mkdtempSync(join(tmpdir(), 'wb-quota-subproduct-'));
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_BILLING_BASE: `http://127.0.0.1:${upstream.address().port}`,
+      WORKBUDDY_QUOTA_SNAPSHOT_MS: '0',
+      WORKBUDDY_QUOTA_HISTORY_FILE: join(quotaDir, 'quota-history.jsonl'),
+    },
+    { auth: authFileFor('quota-subproduct') },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/quota', { headers: auth, signal: AbortSignal.timeout(15000) });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.total, 777, '477 + 300；两个资源点包（15000 / 8000）都不能算进来');
+    assert.deepEqual(body.packages.map((p) => p.name).sort(), ['无字段旧包', '积分包'].sort());
+    assert.equal(body.nonCreditPackages?.length, 2, '资源点兜底包与显式 point 包都应单独归类');
+    const byName = new Map((body.nonCreditPackages || []).map((p) => [p.name, p]));
+    assert.equal(byName.get('资源点兜底包')?.unit, 'resource_points', '被 SubProductCode 排除的包不能把 unit 标成 credits');
+    assert.equal(byName.get('资源点兜底包')?.remain, 15000);
+    assert.equal(byName.get('资源点显式point')?.unit, 'point');
+  } finally {
+    await bridge.stop();
+    upstream.close();
+    rmSync(quotaDir, { recursive: true, force: true });
+  }
+});
+
 test('/v1/quota：插件登录的企业号从 JWT 的 enterprise_id 兜底', { timeout: 120_000 }, async () => {
   /*
    * 插件登录原先只认 /v2/plugin/login/account 返回的可选 enterpriseId；

@@ -66,6 +66,7 @@ async function startUpstream(accountForToken, { refreshMode = 'revoked', validRe
         if (beh === '401-json-12153') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 12153, msg: '12153: Offline user session not found' })); }
         if (beh === '429-6004') { res.writeHead(429, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 6004, msg: 'usage exceeds frequency limit, will reset at 2026-12-18 10:00:00' })); }
         if (beh === '500') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":"boom"}'); }
+        if (beh === 'destroy') { req.socket.destroy(); return; }
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
         res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}\n\n');
@@ -125,7 +126,8 @@ function isolatedEnv(home, upstreamBase, extra = {}) {
     'WORKBUDDY_AUTH_DIR', 'WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AUTH_FILE_FOLLOW', 'WORKBUDDY_AUTH_FOLLOW_UID', 'WORKBUDDY_DATA_DIR',
     'WORKBUDDY_CREDENTIAL_DIR', 'WORKBUDDY_CREDENTIAL_KEY', 'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_CREDENTIAL_SOURCE',
     'WORKBUDDY_RATE_LIMIT_WINDOW_MS', 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 'WORKBUDDY_AUTO_CHECKIN', 'WORKBUDDY_ACCOUNT_ARCHIVE',
-    'WORKBUDDY_ACCOUNT_VAULT_REFRESH', 'WORKBUDDY_FAILOVER_GAP_MS', 'WORKBUDDY_SKIP_MODEL_PREFLIGHT', 'WORKBUDDY_FORCE_COLOR',
+    'WORKBUDDY_ACCOUNT_VAULT_REFRESH', 'WORKBUDDY_FAILOVER_GAP_MS', 'WORKBUDDY_FAILOVER_MAX_HOPS', 'WORKBUDDY_SKIP_MODEL_PREFLIGHT', 'WORKBUDDY_FORCE_COLOR',
+    'WORKBUDDY_5XX_RETRY', 'WORKBUDDY_5XX_RETRY_DELAY_MS', 'WORKBUDDY_TRANSPORT_RETRY_MS',
     'WORKBUDDY_BILLING_BASE',
   ]) delete inherited[k];
   return {
@@ -210,6 +212,7 @@ test('透明换号：主账号遇到 429/6004 → 同请求内换到同区第二
     assert.ok(upstream.chatSeen.length >= 2, `应至少两次上游尝试，实际 ${JSON.stringify(upstream.chatSeen.map(x => x.who))}`);
     assert.equal(upstream.chatSeen[0].who, 'a1', '先打主账号');
     assert.equal(upstream.chatSeen[1].who, 'a2', '换到同区第二账号（不能先跨区选国际版）');
+    assert.equal(r.headers.get('x-workbuddy-failover'), '2', '换号后响应头应如实写尝试次数（含首次）');
     const hs = await healthStoreOf(bridge.baseUrl);
     const a1Key = accountHealthKey('cn', 'uid-aaaa-1111');
     const a1 = hs.accounts.find((x) => x.key === a1Key);
@@ -518,4 +521,86 @@ test('插件来源（source=plugin）同区透明换号：主插件账号 429/60
     await upstream.close();
     try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
   }
+});
+
+test('5xx 不换号：主账号 500 → 原样返回，候选账号不收到请求', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-500-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '500', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0', WORKBUDDY_5XX_RETRY: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const txt = await r.text();
+    assert.notEqual(r.status, 200, `500 必须原样失败；实际 ${r.status}: ${txt.slice(0, 200)}`);
+    assert.equal(upstream.chatSeen.length, 1, `5xx 可能已计费，不得换号；实际尝试 ${JSON.stringify(upstream.chatSeen.map((x) => x.who))}`);
+    assert.equal(upstream.chatSeen[0].who, 'a1');
+    assert.equal(r.headers.get('x-workbuddy-failover'), null, '未换号不应带换号头');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('网络中断不换号：连接被掐断 → 只在原账号重试，不换到候选账号', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-net-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: 'destroy', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0', WORKBUDDY_TRANSPORT_RETRY_MS: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const txt = await r.text();
+    assert.notEqual(r.status, 200, `断网必须原样失败；实际 ${r.status}: ${txt.slice(0, 200)}`);
+    assert.ok(upstream.chatSeen.length >= 1, '主账号至少被请求过一次');
+    assert.ok(upstream.chatSeen.every((x) => x.who === 'a1'), `网络中断可能已计费，不得换号；实际尝试 ${JSON.stringify(upstream.chatSeen.map((x) => x.who))}`);
+    assert.equal(r.headers.get('x-workbuddy-failover'), null, '未换号不应带换号头');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('MAX_HOPS=0：即使 429 也只发 1 次请求，不换号', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-hop0-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '429-6004', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0', WORKBUDDY_FAILOVER_MAX_HOPS: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const txt = await r.text();
+    assert.notEqual(r.status, 200, `MAX_HOPS=0 不应换号成功；实际 ${r.status}: ${txt.slice(0, 200)}`);
+    assert.equal(upstream.chatSeen.length, 1, `MAX_HOPS=0 只允许 1 次上游请求；实际 ${JSON.stringify(upstream.chatSeen.map((x) => x.who))}`);
+    assert.equal(r.headers.get('x-workbuddy-failover'), null);
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('MAX_HOPS=1：两账号都 429 时共 2 次尝试（hop 是换号次数，不是总尝试数）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-hop1-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '429-6004', a2: '429-6004', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0', WORKBUDDY_FAILOVER_MAX_HOPS: '1',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const txt = await r.text();
+    assert.notEqual(r.status, 200, `两账号都 429 不应成功；实际 ${r.status}: ${txt.slice(0, 200)}`);
+    assert.deepEqual(upstream.chatSeen.map((x) => x.who), ['a1', 'a2'], 'MAX_HOPS=1 只允许换 1 次号（共 2 次尝试）');
+    assert.equal(r.headers.get('x-workbuddy-failover'), '2');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });

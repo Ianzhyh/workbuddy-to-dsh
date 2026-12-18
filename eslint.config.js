@@ -21,6 +21,7 @@ export default [
       '.optimize/**',
       '.backup/**',
       '.workbuddy/**',
+      'output/**',
       'docs/**',
     ],
   },

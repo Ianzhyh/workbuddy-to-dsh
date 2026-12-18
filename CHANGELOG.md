@@ -21,6 +21,14 @@
 
 ### Changed
 
+- **成本安全换号：5xx / 网络失败不再自动换号，换号上限默认 2 跳（差距收敛 P0-1）**：
+  - `callUpstreamWithChannelFallback` 的可换号集合（`SWITCH_WORTHY`）收敛为「上游明确证明未处理、未扣费」的失败：`rate_limit`（429/6004）、`quota`（402/14018）、`session_dead`（12153）、`account_restricted`（11140）；`server`（5xx）与 `network`（断连/超时）可能已计费，不再换号重试（避免重复消耗积分与磨损账号池）；`gateway_auth` / `channel` / `model_busy` / `queue` / `client` 维持不换号。
+  - 换号上限从固定 8 跳改为 `WORKBUDDY_FAILOVER_MAX_HOPS`（默认 2 = 最多 3 次尝试，范围 0–4，0 = 只发一次）；同步 `config.mjs`（`bridge.failoverMaxHops` + `bridgeEnv()` 注入）、`lib/config-schema.mjs`（顺带登记既有 `WORKBUDDY_FAILOVER_GAP_MS`）与配置单测。
+  - 发生换号时响应头新增 `X-WorkBuddy-Failover: <尝试次数>`（三条协议出口；只写次数，不含账号 / uid / 正文）。
+  - 测试：`bridge/pool-failover.test.mjs` 新增 4 例（5xx 不换号、断网不换号、`MAX_HOPS=0`、`MAX_HOPS=1` 共 2 次尝试）并给 429 用例追加换号头断言；13/13 通过。
+- **积分口径：单位缺失时按 `SubProductCode=resource_points` 兜底排除资源点包（差距收敛 P0-2）**：
+  - `fetchQuota` 的 `isCreditUnit` 改为三态：有单位按 credits/credit 判定；单位缺失时看子产品码，`resource_points` 排除并进 `nonCreditPackages`（`unit` 如实记子产品码，不再兜底成 `credits`）；两个判别字段都缺仍按积分（旧兼容）。
+  - 测试：`bridge/bridge.test.mjs` 新增「单位缺失 + SubProductCode=resource_points / 显式 point / 两字段全缺」三形态用例。
 - **重构：拆分 `workbuddy-import.mjs` 单体（T-14 / 审查 IMP-14）**：
   - 原 2316 行、45 个导出的大文件改为 **106 行兼容门面**（`dsh-plugin/lib/workbuddy-import.mjs`，公共导出集合与类型逐项不变，所有调用方零改动），实现按职责拆入 `dsh-plugin/lib/import/` 下 12 个模块：
     `paths`（DSH 路径与 cwd 编码）、`limits`（上限/截断）、`zstd`（多帧读写/惰性加载）、`sources`（客户端源）、`readers`（解析调度）、`events`（配对修复/事件构建/自检）、`workspace`（`workspace.json` 挂载）、`backup`（备份/轮转/恢复）、`scan`（索引/缓存/盘点/分组）、`merge`（重复目录归并）、`import-run`（筛选/材料准备/两条导入循环）、`request`（HTTP 请求映射）；依赖单向无环，子模块不得反向 import 门面，内部符号不经门面暴露。
