@@ -13,12 +13,28 @@
  * Called by tools/tray-manager.ps1 via the same Node.exe that runs the bridge.
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const URL = 'http://127.0.0.1:8792/';
+/**
+ * 控制台地址：优先进程环境变量，其次 `.env` 的 DASHBOARD_PORT，最后默认 8792。
+ * 旧实现到处写死 8792 —— 用户改了 DASHBOARD_PORT 后托盘「打开控制台」和
+ * 「检查更新」全部打到空端口上。
+ */
+function resolveDashboardPort() {
+  const fromEnv = Number(process.env.DASHBOARD_PORT);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.trunc(fromEnv);
+  try {
+    const text = readFileSync(join(ROOT, '.env'), 'utf8');
+    const m = /^\s*(?:export\s+)?DASHBOARD_PORT\s*=\s*['"]?(\d+)/m.exec(text);
+    if (m) return Number(m[1]);
+  } catch { /* 没有 .env：用默认 */ }
+  return 8792;
+}
+const DASHBOARD_PORT = resolveDashboardPort();
+const URL = `http://127.0.0.1:${DASHBOARD_PORT}/`;
 const action = process.argv[2];
 
 function chromeCandidates() {
@@ -67,7 +83,7 @@ if (action === 'open') {
   // Uses the panel header so the server's needsPanel gate lets POST through.
   (async () => {
     try {
-      const res = await fetch('http://127.0.0.1:8792/api/upstream-commits/check', {
+      const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/check`, {
         method: 'POST',
         headers: { 'x-workbuddy-panel': '1' },
         signal: AbortSignal.timeout(30000),

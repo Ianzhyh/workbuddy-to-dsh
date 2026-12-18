@@ -59,14 +59,26 @@ export function rotateLogIfNeeded(file, maxBytes = LOG_MAX_BYTES) {
       return { rotated: true, from: file, to, error: '' };
     } catch (error) {
       lastError = String(error?.message || error);
-      // 目标存在且被占用：先删掉旧的再试一次（删不掉就继续往后找）
-      try {
-        if (existsSync(to)) {
-          rmSync(to, { force: true });
-          renameSync(file, to);
-          return { rotated: true, from: file, to, error: '' };
-        }
-      } catch { /* 这个序号也不行，换下一个 */ }
+      /*
+       * 目标存在（可能被占用）：**不能先 rmSync 再 rename** —— rename 仍可能失败
+       * （源文件被占用 / 权限不足），旧备份已经被删掉，循环到每个序号都把 `.1`…`.9`
+       * 的备份逐个删光，最后什么都没滚成。
+       * 改成：先把旧备份改名到临时位（可回滚），再试 rename；失败就把旧备份改回来。
+       */
+      if (existsSync(to)) {
+        const tmp = `${to}.rotating-${process.pid}-${Date.now()}`;
+        try {
+          renameSync(to, tmp);
+          try {
+            renameSync(file, to);
+            try { rmSync(tmp, { force: true }); } catch { /* 临时名留着也无害 */ }
+            return { rotated: true, from: file, to, error: '' };
+          } catch (e2) {
+            lastError = String(e2?.message || e2);
+            try { renameSync(tmp, to); } catch { /* 还原失败：旧备份仍在 tmp，未丢 */ }
+          }
+        } catch { /* 旧备份挪不动（被占用）：不删它，换下一个序号 */ }
+      }
     }
   }
   return { ...none, error: lastError };

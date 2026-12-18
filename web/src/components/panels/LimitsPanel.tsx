@@ -56,8 +56,9 @@ export const LimitsPanel: React.FC = () => {
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await loadLimits({ refresh: true });
-      setMsg(t('已刷新用量上限', 'Usage limits refreshed'), 'good');
+      const ok = await loadLimits({ refresh: true });
+      if (ok) setMsg(t('已刷新用量上限', 'Usage limits refreshed'), 'good');
+      else setMsg(t('刷新用量上限失败', 'Failed to refresh usage limits'), 'err');
     } finally {
       setRefreshing(false);
     }

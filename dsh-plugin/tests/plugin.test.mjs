@@ -1133,6 +1133,31 @@ test('默认值：限流自动切号默认关闭，显式配置才生效', () =>
   assert.equal(resolveConfig({ accountFailoverAfter: 'abc' }).accountFailoverAfter, 0);
 });
 
+test('自动换号阈值：显式配置 > .env > 默认 0（.env 里写了必须读得到）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-failover-env-'));
+  try {
+    writeFileSync(join(dir, '.env'), 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER=3\n', 'utf8');
+    // 临时目录必须被认成项目根（有桥脚本）：否则 detectProjectRoot 回落到仓库根，
+    // 读到的就是仓库自己的 .env 而不是这里写的 3。
+    mkdirSync(join(dir, 'bridge'), { recursive: true });
+    writeFileSync(join(dir, 'bridge', 'workbuddy-bridge.mjs'), '// stub\n', 'utf8');
+    const { ctx } = fakeCtx();
+    const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    assert.equal(fromEnv.state.config.accountFailoverAfter, 3,
+      '.env 里写了阈值必须被采纳（旧实现被 DEFAULTS 的 0 挡住，永远是 0）');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_ACCOUNT_FAILOVER_AFTER, '3', '阈值要注入给桥');
+
+    const { ctx: ctx2 } = fakeCtx();
+    const explicit = apply(ctx2, { projectRoot: dir, accountFailoverAfter: 5, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    assert.equal(explicit.state.config.accountFailoverAfter, 5, '显式配置优先于 .env');
+    assert.equal(explicit.supervisor.env.WORKBUDDY_ACCOUNT_FAILOVER_AFTER, '5');
+
+    const { ctx: ctx3 } = fakeCtx();
+    const zero = apply(ctx3, { projectRoot: dir, accountFailoverAfter: 0, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    assert.equal(zero.state.config.accountFailoverAfter, 0, '显式 0 必须压过 .env');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('限流自动切号：跳过当前 / 隐藏 / 不可用账号，按列表循环选下一个', () => {
   const accounts = [
     { name: 'a.info', active: true, usable: true, userId: 'u1' },

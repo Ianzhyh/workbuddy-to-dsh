@@ -80,7 +80,9 @@ async function main() {
   }
   const DRY = !flag('--write');
   const FORCE = flag('--force');
-  const LIMIT = Number(opt('--limit', 'Infinity')) || Infinity;
+  /* `--limit 0` 必须是 0 条，不能因为 `Number('0') || Infinity` 变成全量导入 */
+  const limitNum = Number(opt('--limit', 'Infinity'));
+  const LIMIT = Number.isFinite(limitNum) ? limitNum : Infinity;
   const PROJECT_FILTER = opt('--project', '') || opt('--cwd', '');
   const ONLY_IDS = new Set(opt('--ids', '').split(',').map((s) => s.trim()).filter(Boolean));
   const MIN_MSGS = Number(opt('--min-msgs', '1'));

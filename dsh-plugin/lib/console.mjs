@@ -189,7 +189,9 @@ export class ConsoleSupervisor {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(new Error('timeout')), 2500);
     const onAbort = () => ac.abort(signal?.reason);
-    signal?.addEventListener('abort', onAbort, { once: true });
+    // 已 abort 的 signal 不会再触发 abort 事件：必须立即中止（否则白等完整的 2.5 秒）
+    if (signal?.aborted) ac.abort(signal.reason);
+    else signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const res = await fetch(`${this.url}/api/version`, { signal: ac.signal, headers: { accept: 'application/json' } });
       if (!res.ok) return null;
@@ -227,7 +229,8 @@ export class ConsoleSupervisor {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(new Error('timeout')), 3000);
       const onAbort = () => ac.abort(signal?.reason);
-      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) ac.abort(signal.reason);
+      else signal?.addEventListener('abort', onAbort, { once: true });
       let text = '';
       try {
         const res = await fetch(`${this.url}/`, { signal: ac.signal, headers: { accept: 'text/html' } });

@@ -907,7 +907,13 @@ function mergeByPaths(text, patch) {
       ? null
       : (before === null ? { __wbNull: true } : before);
     restore.planned[path] = value;
-    if (JSON.stringify(before) === JSON.stringify(value)) continue; // 幂等：没变就不报改动
+    /*
+     * 幂等比较：`value===null` 表示"这个键本不该存在"（撤销时删掉），
+     * 原文件里本来就缺这个键（before===undefined）时它**没有改动**。
+     * 旧实现只比 JSON.stringify → undefined vs null 不等 → 每次 plan 都报改动、
+     * 每次 apply 都重写文件+新建备份（且可能凭空造一个空 env 容器）。
+     */
+    if ((before === undefined && value === null) || JSON.stringify(before) === JSON.stringify(value)) continue; // 幂等：没变就不报改动
     /*
      * 记下沿途缺失的容器。不记的话撤销只能删叶子（`provider.workbuddy`），
      * 而我们造出来的空壳 `"provider": {}` 会留下来 —— 看着无害，
@@ -936,6 +942,11 @@ function mergeByPaths(text, patch) {
     restore,
     reformats,
     skipped,
+    /*
+     * 带注释的 JSONC：解析前注释被剥掉，重写时不会回来。这属于"会重排格式"
+     * 之外的另一件事，单独标出来让界面明确告知（不能只说"重新格式化"）。
+     */
+    commentsDropped: parsed.hadComments === true,
   };
 }
 
@@ -1459,7 +1470,7 @@ function planWithCatalog(client, text, ctx) {
  * 推出来的联合类型里没有 `error` / `reformats` 这两个**可选**字段，
  * 调用方一判 `r.error` 就是一片 TS2339（`npm run check:types` 会红）。
  *
- * @returns {{ error?: string, text?: string, changes?: any[], restore?: any, reformats?: boolean, skipped?: string[], hadComments?: boolean }}
+ * @returns {{ error?: string, text?: string, changes?: any[], restore?: any, reformats?: boolean, skipped?: string[], commentsDropped?: boolean }}
  */
 function planMerge(client, text, ctx) {
   if (client.format === 'toml') return mergeCodex(text, ctx);
@@ -1546,6 +1557,8 @@ export function planClient(id, ctx, opts = {}) {
     preview: r.text,
     /** 写入会重排该文件的排版（只可能出现在 JSON 那条路上），界面要明说 */
     reformats: r.reformats === true,
+    /** 原文件是带注释的 JSONC：写入后注释不会保留（界面必须明说） */
+    commentsDropped: r.commentsDropped === true,
     /**
      * 「已接入」= 有记录 **且** 文件现在确实指向桥。切回原始模型之后
      * 文件不再指向桥，这时不该再显示「已接入」（那会让用户以为还在走桥）。
@@ -2149,6 +2162,7 @@ function applyClientLocked(id, ctx, opts = {}) {
   return {
     ok: true, changed: true, id: client.id, label: client.label, path,
     changes: r.changes, hardened, backup, verify: check, reformats: r.reformats === true,
+    commentsDropped: r.commentsDropped === true,
     models: (ctx2.models || []).map((m) => m.id),
     catalog: catalogWritten,
     catalogSkipped: r.catalogSkipped || null,

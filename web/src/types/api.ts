@@ -444,6 +444,8 @@ export interface UsageModelRow {
 
 export interface UsageBucket {
   day?: string;
+  /** 小时桶键（`YYYY-MM-DD HH`，本地时区）——桥 `/v1/usage?hours=1` 的字段名 */
+  key?: string;
   hour?: string;
   label?: string;
   calls: number;
@@ -662,6 +664,8 @@ export interface ConnectClientPlan {
   applied?: boolean;
   appliedAt?: string | null;
   reformats?: boolean;
+  /** 原文件是带注释的 JSONC：写入后注释不会保留 */
+  commentsDropped?: boolean;
   mode?: 'bridge' | 'native' | string;
   recordedMode?: string | null;
   canSwitchBack?: boolean;
@@ -699,8 +703,9 @@ export interface ConnectResponse {
 
 export interface ConnectVerifyResult {
   ok: boolean;
-  written?: { ok: boolean; issues?: string[]; detail?: string };
-  auth?: { ok: boolean; status?: number; error?: string; detail?: string } | null;
+  /** 后端 verifyWritten / verifyAgainstBridge 失败时返回 `{ok:false, reason}` */
+  written?: { ok: boolean; reason?: string; issues?: string[]; detail?: string };
+  auth?: { ok: boolean; reason?: string; status?: number; error?: string; detail?: string } | null;
   error?: string;
 }
 

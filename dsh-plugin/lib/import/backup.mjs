@@ -4,9 +4,9 @@
  * 备份写在会话根之外的 `import-backups/`（镜像会话目录结构），避免被合并目录扫描误认为项目目录。
  */
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { dshSessionsDir, encodeSegment } from './paths.mjs';
+import { canonicalSessionId, dshSessionsDir, encodeSegment } from './paths.mjs';
 
 /** 会话日志文件名判据（v4 及历史版本 / 压缩与非压缩）。 */
 const SESSION_LOG_RE = /^session(\.v\d+)?\.jsonl(\.zstd)?$/;
@@ -31,10 +31,24 @@ export function sessionFilesInDir(dir) {
  * @returns {Array<string>}
  */
 export function collectSessionDirs(sessionsDir, sessionId, candidateFiles = []) {
-  const dirs = new Set();
+  /*
+   * 按**物理目录**去重：Windows / macOS 上旧目录 `--e-demo--` 与规范路径 `--E-Demo--`
+   * 可能是同一个目录，按字符串 Set 会加两次 → 原生 force 暂存时第二次 rename 报
+   * ENOENT 整项失败、备份重复计数并触发无意义轮转。
+   */
+  const dirs = new Map(); // realpath（按平台折叠大小写）→ 首次见到的路径
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+  const keyOf = (dir) => {
+    let key = dir;
+    try { key = realpathSync.native ? realpathSync.native(dir) : realpathSync(dir); } catch { /* 不存在：用原路径 */ }
+    return foldCase ? key.toLowerCase() : key;
+  };
   const addDir = (dir) => {
     try {
-      if (dir && existsSync(dir) && statSync(dir).isDirectory()) dirs.add(dir);
+      if (dir && existsSync(dir) && statSync(dir).isDirectory()) {
+        const key = keyOf(dir);
+        if (!dirs.has(key)) dirs.set(key, dir);
+      }
     } catch { /* 单个目录不可读不影响其余 */ }
   };
   for (const candidate of candidateFiles) {
@@ -44,7 +58,7 @@ export function collectSessionDirs(sessionsDir, sessionId, candidateFiles = []) 
   try {
     idDir = encodeSegment(String(sessionId || ''));
   } catch {
-    return [...dirs];
+    return [...dirs.values()];
   }
   try {
     for (const proj of readdirSync(sessionsDir, { withFileTypes: true })) {
@@ -52,7 +66,7 @@ export function collectSessionDirs(sessionsDir, sessionId, candidateFiles = []) 
       addDir(join(sessionsDir, proj.name, idDir));
     }
   } catch { /* 会话根不可读 */ }
-  return [...dirs];
+  return [...dirs.values()];
 }
 
 /** 计算某会话的备份路径（最新 .bak 与归档列表），并做越界检查。 */
@@ -119,6 +133,52 @@ export function restoreBackupFile({ backupFile, sessionsDir = dshSessionsDir(), 
 
 /** 每个会话保留的历史备份归档份数（不含最新的 `.bak`）。 */
 export const BACKUP_ARCHIVE_LIMIT = 5;
+
+/**
+ * 按会话 id 在备份根里找这份会话最新的备份（不依赖当前会话目录还在、路径没变）。
+ *
+ * 用于 force 覆盖**遗留项目目录**后的「按 key 恢复」：旧目录已被清理，按当前
+ * 扫描出的 existingFile/targetFile（均为规范路径）反推备份会得到「没找到备份」；
+ * 备份其实按原目录结构镜像在 `import-backups/<原项目目录>/<id片段>/<日志>.bak`。
+ * 源会话本身被删掉时同样能靠它找回。
+ *
+ * @returns {{ targetFile: string, backupFile: string } | null}
+ */
+export function findLatestSessionBackup(sessionId, { sessionsDir = dshSessionsDir(), backupDir } = {}) {
+  const root = resolve(backupDir || join(dirname(sessionsDir), 'import-backups'));
+  let idSeg = '';
+  try { idSeg = encodeSegment(canonicalSessionId(String(sessionId || ''))); } catch { return null; }
+  if (!idSeg) return null;
+  let projects = [];
+  try {
+    projects = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory());
+  } catch {
+    return null;
+  }
+  let best = null;
+  const consider = (targetFile, backupFile) => {
+    let at = 0;
+    try { at = statSync(backupFile).mtimeMs; } catch { return; }
+    // `.bak` 是最新备份；归档也参与比较（时间戳更旧，自然排在后面）
+    if (!best || at > best.at) best = { at, targetFile, backupFile };
+  };
+  for (const proj of projects) {
+    const dir = join(root, proj.name, idSeg);
+    for (const logPath of sessionFilesInDir(dir)) {
+      const logName = basename(logPath);
+      const targetFile = join(sessionsDir, proj.name, idSeg, logName);
+      consider(targetFile, logPath);
+      let archived = [];
+      try {
+        archived = readdirSync(dir)
+          .filter((f) => f.startsWith(`${logName}.bak`))
+          .map((f) => join(dir, f));
+      } catch { /* 读不到目录 */ }
+      for (const file of archived) consider(targetFile, file);
+    }
+  }
+  return best ? { targetFile: best.targetFile, backupFile: best.backupFile } : null;
+}
 
 /** 把已有的 `.bak` 轮转为带时间戳的归档，并只保留最近 BACKUP_ARCHIVE_LIMIT 份。 */
 function rotateExistingBackup(bak) {

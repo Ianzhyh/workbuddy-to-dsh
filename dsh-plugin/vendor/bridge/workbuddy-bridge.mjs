@@ -689,8 +689,12 @@ function parseModelsDefault(raw) {
   if (!text) return { mode: 'curated' };
   if (text === 'all' || text === 'full') return { mode: 'all' };
   if (text === 'curated') return { mode: 'curated' };
-  const n = Number(text);
-  if (Number.isFinite(n) && n > 0) return { mode: 'limit', limit: Math.trunc(n) };
+  /*
+   * 只认严格正整数串（与 lib/config-schema.mjs 的判据 `^[1-9]\d*$` 完全一致）：
+   * 旧实现用 Number() 接受 `10.0` / `8.9` / `1e1`，而诊断页按 schema 判它们非法
+   * 并提示「实际按 curated」—— 两边结论相反。
+   */
+  if (/^[1-9]\d*$/.test(text)) return { mode: 'limit', limit: Number(text) };
   return { mode: 'curated', invalid: String(raw) };
 }
 
@@ -1393,12 +1397,13 @@ function wbScan() {
   if (process.platform !== 'win32') return [];
   const found = [];
   const seen = new Set();
-  const budget = { dirs: WB_SCAN_MAX_DIRS };
   const push = (p) => { if (p && !seen.has(p)) { seen.add(p); found.push(p); } };
 
   for (let c = 67; c <= 90; c += 1) { // C: … Z:
     const drive = `${String.fromCharCode(c)}:\\`;
     if (!existsSync(drive)) continue;
+    // 名字通道也每盘独立预算（与结构通道 / lib/find-workbuddy.mjs 同口径）
+    const budget = { dirs: WB_SCAN_MAX_DIRS };
     /*
      * 先走结构通道：不依赖目录名/exe 名，最不容易被客户端改版打穿。
      * **每盘独立预算** —— 共用一份时，实测本机 C 盘 28 + D 盘 83 个一级目录
@@ -2543,7 +2548,14 @@ async function readStoredAuth() {
     if (fileChanged) {
       memoryAuth = null;
       authFileCache = null;
-    } else if (Date.now() < memoryAuth.expiresAt - REFRESH_SKEW_MS) {
+    } else {
+      /*
+       * 文件没变：memoryAuth 就是这份登录文件当前最新的凭据（刷新成功后换上的
+       * access + 上游轮换后的 refresh token）。**即使临近/超过过期也返回它** ——
+       * 调用方（callUpstream 等）会拿这份最新 refresh token 去续期；旧实现临期时
+       * 落回 authFileCache（刷新前的旧 auth / 旧 refresh token），上游轮换过
+       * refresh token 的话下一次刷新必 401 → 账号被误记为 credential-rejected。
+       */
       return memoryAuth;
     }
   }
@@ -2661,29 +2673,34 @@ async function readStoredAuth() {
       }
     }
   } catch { /* 保险箱读不到/损坏：沿用桌面文件 */ }
-  authFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, auth: effective };
-  /*
-   * 「重新登录后红标不消」修复：读到一份**比失败结论更新签发**的桌面凭据
-   * （用户重新登录 / 客户端续期），旧的 credential-rejected 结论立即作废。
-   * 只认更晚签发的凭据；同账号旧快照（签发时间早于失败时刻）不会误清新结论。
-   */
-  try {
-    const hRegion = upstreamRegion(result) === 'intl' ? 'global' : 'cn';
-    const hKey = accountHealthKey(hRegion, effective.userId || '');
-    if (shouldClearHealthForNewCredential(healthStore.accounts[hKey], effective.issuedAt)) {
-      delete healthStore.accounts[hKey];
-      saveAccountHealthSoon();
-      log('account health cleared: newer credential', hRegion, String(effective.userId || '').slice(0, 8), effective.vaulted ? 'vault' : 'desktop');
-    }
-  } catch { /* 健康清理失败不影响鉴权 */ }
   /*
    * 桌面文件里的令牌可能**已经过期**（桌面端几小时没开、没自己续期），
    * 而桥在某次续期时拿到过一份有效的新令牌 —— 只是它当初只留在内存里。
    * 重启后内存清空，这里就用缓存的续期结果顶上，避免"重启就要重登"。
    *
    * 只在**文件里的确实过期**时才用缓存：桌面端自己续期过说明它才是权威。
+   * ⚠️ 必须先把优选结果算出来，再写 authFileCache —— 旧实现缓存的是优选前的
+   * `effective`，第二次 readStoredAuth 命中缓存就退回过期文件令牌（桌面刷新缓存
+   * 只对第一次读取生效）。
    */
-  return preferFreshDesktopAuth(effective);
+  /** @type {any} */
+  const finalAuth = await preferFreshDesktopAuth(effective);
+  authFileCache = { mtimeMs: stat.mtimeMs, size: stat.size, auth: finalAuth };
+  /*
+   * 「重新登录后红标不消」修复：读到一份**比失败结论更新签发**的桌面凭据
+   * （用户重新登录 / 客户端续期），旧的 credential-rejected 结论立即作废。
+   * 只认更晚签发的凭据；同账号旧快照（签发时间早于失败时刻）不会误清新结论。
+   */
+  try {
+    const hRegion = upstreamRegion(finalAuth) === 'intl' ? 'global' : 'cn';
+    const hKey = accountHealthKey(hRegion, finalAuth.userId || '');
+    if (shouldClearHealthForNewCredential(healthStore.accounts[hKey], finalAuth.issuedAt)) {
+      delete healthStore.accounts[hKey];
+      saveAccountHealthSoon();
+      log('account health cleared: newer credential', hRegion, String(finalAuth.userId || '').slice(0, 8), finalAuth.vaulted ? 'vault' : 'desktop');
+    }
+  } catch { /* 健康清理失败不影响鉴权 */ }
+  return finalAuth;
 }
 
 function decodeJwt(token) {
@@ -2747,6 +2764,50 @@ const CREDENTIAL_DIR = (() => {
   const raw = String(process.env.WORKBUDDY_CREDENTIAL_DIR || '').trim();
   if (raw) return isAbsolute(raw) ? raw : join(process.cwd(), raw);
   return join(RUNTIME_DATA_DIR, 'credentials');
+})();
+
+/*
+ * 凭据目录默认跟随 `WORKBUDDY_DATA_DIR`（`<数据目录>/credentials`）之后：
+ * 设了自定义数据目录但没单独设凭据目录的老用户，旧凭据还在
+ * `~/.workbuddy-bridge/credentials`。首次启动时若新目录还没有任何凭据、旧目录存在，
+ * 就把旧的加密凭据文件复制过去（只复制不删除；旧文件留作回滚）。
+ * 只在 CREDENTIAL_DIR 就是默认推导路径时才搬；显式指到别处的目录不动。
+ *
+ * 两个闸门（否则会误伤）：
+ *   1. 数据目录必须已有桥自己的运行痕迹（state / 账本 / 日志…）：全新目录（测试用的
+ *      临时目录、刚建的空数据目录）不该把本机 `~/.workbuddy-bridge/credentials`
+ *      里的真实凭据复制进去；
+ *   2. 显式 `WORKBUDDY_AUTH_FILE` 钉住了桌面登录文件时不搬 `source.json`：
+ *      旧目录里的来源偏好（可能是 plugin）会盖过调用方显式指定的登录文件。
+ */
+(function migrateLegacyCredentialDir() {
+  try {
+    if (CREDENTIAL_DIR !== join(RUNTIME_DATA_DIR, 'credentials')) return;
+    const legacy = join(homedir(), '.workbuddy-bridge', 'credentials');
+    if (legacy === CREDENTIAL_DIR || !existsSync(legacy)) return;
+    const dataLooksUsed = ['state.json', 'usage.jsonl', 'account-health.json', 'quota-history.jsonl', 'bridge.log', 'models-default.json']
+      .some((f) => existsSync(join(RUNTIME_DATA_DIR, f)));
+    if (!dataLooksUsed) return;
+    const hasStored = (dir) => {
+      try {
+        return readdirSync(dir).some((f) => f.endsWith('.cred') || f === 'store.key' || f === 'active.json' || f === 'source.json');
+      } catch { return false; }
+    };
+    if (hasStored(CREDENTIAL_DIR)) return;
+    const explicitAuthFile = String(process.env.WORKBUDDY_AUTH_FILE || '').trim();
+    mkdirSync(CREDENTIAL_DIR, { recursive: true, mode: 0o700 });
+    for (const f of readdirSync(legacy)) {
+      if (!/\.(cred|json|key)$/.test(f)) continue;
+      if (f === 'source.json' && explicitAuthFile) continue;
+      const src = join(legacy, f);
+      const dst = join(CREDENTIAL_DIR, f);
+      try {
+        if (existsSync(dst) || !statSync(src).isFile()) continue;
+        copyFileSync(src, dst);
+        chmodSync(dst, 0o600);
+      } catch { /* 单个文件复制失败不影响其余 */ }
+    }
+  } catch { /* 迁移失败不影响启动 */ }
 })();
 
 /** DPAPI 失败后的进程内回退原因（空串 = 未回退）。 */
@@ -3098,7 +3159,30 @@ async function loadOrCreateCredentialKey() {
     }
     const key = randomBytes(32);
     const blob = await dpapiProtect(key);
-    writeFileAtomic(file, blob, 0o600);
+    /*
+     * DPAPI 分支同样要**排他创建**（与 file 模式的 writeCredentialKeyExclusive 对齐）：
+     * 两个进程同时首次启动时，各自 randomBytes 后直接覆盖写 —— 后写者胜，
+     * 先写者用不同 key 封装的 .cred 对胜者永远解不开（重启后也就丢了）。
+     * 用 wx 独占建：建输了就回读赢家的密钥。
+     */
+    let dpapiCreated = false;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, blob, { flag: 'wx', mode: 0o600 });
+      dpapiCreated = true;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+    }
+    if (!dpapiCreated) {
+      const st = statSync(file);
+      const print = `${st.mtimeMs}:${st.size}`;
+      const winnerBlob = readFileSync(file, 'utf8').trim();
+      try { credentialKey = await dpapiUnprotect(winnerBlob); }
+      catch (e) { throw new Error(`credential key cannot be opened on this machine/user: ${e.message}`, { cause: e }); }
+      credentialKeyPrint = print;
+      credentialKeySource = 'dpapi';
+      return credentialKey;
+    }
     credentialKey = key;
     credentialKeySource = 'dpapi';
     const st = statSync(file);
@@ -3236,14 +3320,19 @@ function readActiveUid() {
   } catch { return ''; }
 }
 
-/** 写入一条插件凭据；返回 `{stored:'dpapi'|'file'|'memory', degraded?:true, reason?}`。 */
-async function savePluginCredential(cred) {
+/**
+ * 写入一条插件凭据；返回 `{stored:'dpapi'|'file'|'memory', degraded?:true, reason?}`。
+ *
+ * `activate:false` 只更新该 uid 的凭据文件、**不改 active.json 指针**：池里别的账号
+ * 后台续期时不能顺手把当前生效的插件账号换掉（那是登录/手动切换才有的语义）。
+ */
+async function savePluginCredential(cred, { activate = true } = {}) {
   const uid = String(cred.uid || '').trim();
   if (!uid) throw new Error('credential has no uid');
   const record = { ...cred, uid, updatedAt: new Date().toISOString() };
   if (credentialStoreMode() === 'memory') {
     memoryCredentials.set(uid, record);
-    memoryActiveUid = uid;
+    if (activate) memoryActiveUid = uid;
     invalidatePluginAuthCache();
     return { stored: 'memory' };
   }
@@ -3251,7 +3340,7 @@ async function savePluginCredential(cred) {
     return await withCredentialLock(async () => {
       ensureCredentialDir();
       writeFileAtomic(credentialFileFor(uid), await sealCredential(record), 0o600);
-      writeActiveUid(uid);
+      if (activate) writeActiveUid(uid);
       invalidatePluginAuthCache();
       return { stored: credentialStoreMode() };
     });
@@ -3491,6 +3580,14 @@ function archiveFileHash(path) {
 }
 
 /**
+ * 读 JSON 文件并容忍 UTF-8 BOM（Windows 记事本 / 脚本另存常带 BOM，
+ * JSON.parse 遇到 BOM 直接抛错）。存档 meta.json 可能被用户/脚本改过，读取侧统一走这里。
+ */
+function readJsonFileTolerant(file) {
+  return JSON.parse(String(readFileSync(file, 'utf8')).replace(/^\uFEFF/u, ''));
+}
+
+/**
  * 写存档元数据（合并语义）。
  *
  * **身份字段的空值不许覆盖已有值** —— 这条是实测踩出来的：重建流程先读 meta
@@ -3506,7 +3603,7 @@ function writeArchiveMeta(key, patch) {
   const metaPath = join(dir, 'meta.json');
   /** @type {Record<string, any>} */
   let prev = {};
-  try { prev = JSON.parse(readFileSync(metaPath, 'utf8')); } catch { /* 首次 */ }
+  try { prev = readJsonFileTolerant(metaPath); } catch { /* 首次 */ }
   const { file, replaceFiles, ...rest } = patch;
   const files = new Set(Array.isArray(prev.files) ? prev.files : []);
   // 同一账号只保留一份存档：replaceFiles 时清掉旧的 files 列表，只留本次这份
@@ -3574,7 +3671,7 @@ function consolidateArchiveDirs() {
     } catch { continue; }
     if (names.length <= 1) continue;
     let meta = {};
-    try { meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')); } catch { /* 缺元数据 */ }
+    try { meta = readJsonFileTolerant(join(dir, 'meta.json')); } catch { /* 缺元数据 */ }
     let keeper = '';
     let keeperM = -1;
     for (const name of names) {
@@ -3618,7 +3715,7 @@ function archiveOneLoginFile(entry) {
   const keyDir = join(ACCOUNT_ARCHIVE_DIR, key);
   const target = join(keyDir, file);
   let prevMeta = {};
-  try { prevMeta = JSON.parse(readFileSync(join(keyDir, 'meta.json'), 'utf8')); } catch { /* 首次 */ }
+  try { prevMeta = readJsonFileTolerant(join(keyDir, 'meta.json')); } catch { /* 首次 */ }
   let existingFiles = [];
   try { existingFiles = readdirSync(keyDir).filter((f) => f.endsWith('.info')); } catch { /* 首次 */ }
   let sourceMtimeMs = 0;
@@ -3983,7 +4080,7 @@ function listArchivedAccounts() {
     const dir = join(ACCOUNT_ARCHIVE_DIR, key);
     try { if (!statSync(dir).isDirectory()) continue; } catch { continue; }
     let meta = {};
-    try { meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')); } catch { /* 缺元数据 */ }
+    try { meta = readJsonFileTolerant(join(dir, 'meta.json')); } catch { /* 缺元数据 */ }
     const files = readdirSync(dir).filter((f) => f.endsWith('.info'));
     if (!files.length) continue;
     const expiresAt = Number(meta.expiresAt) || 0;
@@ -4066,7 +4163,7 @@ async function rebuildLoginFileFromCredential(uid) {
    */
   const archivedUin = (() => {
     try {
-      const meta = JSON.parse(readFileSync(join(ACCOUNT_ARCHIVE_DIR, archiveKeyOf(uid), 'meta.json'), 'utf8'));
+      const meta = readJsonFileTolerant(join(ACCOUNT_ARCHIVE_DIR, archiveKeyOf(uid), 'meta.json'));
       return String(meta.uin || '');
     } catch { return ''; }
   })();
@@ -4286,18 +4383,22 @@ function restorePick(id, dir, pick, opts = {}) {
    * 同名就重试几次等下一毫秒，仍撞名则直接沿用已恢复的那一份。
    */
   const auto = opts.auto === true;
+  /*
+   * 自动恢复去重必须**按账号**（opts.key）：同一轮里要恢复两个账号时，
+   * 旧实现只记一个全局 autoRestoreLastPath —— 第二个账号命中第一个账号的快照路径
+   * 被当成「复用」，实际没复制文件、还把它的 uid 配到别人的快照上。
+   */
+  const autoKey = String(opts.key || id || '');
   const target = join(authDir, name);
   if (auto) {
-    const existing = newestAutoRestoredInDir(authDir, prefix);
+    const existing = newestAutoRestoredInDir(authDir, prefix, autoKey);
     if (existing) return { ok: true, path: existing, name: basename(existing), reused: true, auto: true };
-  }
-  if (existsSync(target)) {
-    if (auto) return { ok: true, path: target, name, reused: true, auto: true };
   }
   let finalName = name;
   let finalTarget = target;
-  if (existsSync(target) && !auto) {
-    // 手动恢复同毫秒冲突：换一个带随机后缀的名字，不覆盖任何已有文件。
+  if (existsSync(target)) {
+    // 同名已存在（同秒/同进程并发、另一个账号也在这秒恢复、或手动恢复撞名）：
+    // 加随机后缀，绝不覆盖/复用别人的文件。
     finalName = name.replace(/\.info$/u, `.${randomBytes(3).toString('hex')}.info`);
     finalTarget = join(authDir, finalName);
   }
@@ -4309,6 +4410,7 @@ function restorePick(id, dir, pick, opts = {}) {
   if (auto) {
     autoRestoreLastPath = finalTarget;
     autoRestoreLastWriteAt = Date.now();
+    autoRestoreLastKey = autoKey;
   }
   writeArchiveMeta(id, { restoredAt: new Date().toISOString() });
   log('archived login file restored', `${id} ${pick} -> ${finalName}${auto ? ' (auto)' : ''}`);
@@ -4316,17 +4418,19 @@ function restorePick(id, dir, pick, opts = {}) {
 }
 
 /** 本进程刚为自动恢复写下的、仍然存在的快照（用于防抖去重，绝不碰用户/手动恢复的文件）。 */
-function newestAutoRestoredInDir(dir, prefix) {
+function newestAutoRestoredInDir(dir, prefix, key = '') {
   const age = Date.now() - (autoRestoreLastWriteAt || 0);
   const path = autoRestoreLastPath || '';
   if (!path || age < 0 || age > 5_000) return '';
+  if (key && autoRestoreLastKey !== key) return '';
   if (dirname(path).toLowerCase() !== String(dir || '').toLowerCase()) return '';
   if (!basename(path).startsWith(`${prefix}.`) || !existsSync(path)) return '';
   return path;
 }
-/** 本进程最近一次自动恢复写下的快照路径与时刻（防抖用）。 */
+/** 本进程最近一次自动恢复写下的快照路径/账号与时刻（防抖用）。 */
 let autoRestoreLastPath = '';
 let autoRestoreLastWriteAt = 0;
+let autoRestoreLastKey = '';
 
 /* ── 凭证消失自动恢复：登录目录里的账号没了 → 从存档自动放回新快照 ───────── */
 
@@ -4351,7 +4455,16 @@ async function collectPresentLoginEntries() {
    * 测试 / 便携部署显式设置了 WORKBUDDY_AUTH_DIR 时仍只扫那一个隔离目录。
    */
   const explicitDir = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
-  const scanDirs = explicitDir && isAbsolute(explicitDir) ? loginScanDirs() : AUTH_DIRS;
+  const explicitFile = String(process.env.WORKBUDDY_AUTH_FILE || '').trim();
+  /*
+   * 与 loginScanDirs 同判据：显式设置了 WORKBUDDY_AUTH_DIR **或**
+   * WORKBUDDY_AUTH_FILE（固定文件部署）时都只扫那一个隔离目录。
+   * 旧实现只认 AUTH_DIR，显式固定文件时仍去扫描真实系统目录 —— 把系统里的
+   * 账号当作 present，固定目录里的账号永远被判「缺失」→ 隔 10 分钟就多恢复一份。
+   */
+  const scanDirs = ((explicitDir && isAbsolute(explicitDir)) || (explicitFile && isAbsolute(explicitFile)))
+    ? loginScanDirs()
+    : AUTH_DIRS;
   for (const dir of scanDirs) {
     let names = [];
     try { names = readdirSync(dir).filter((n) => n.endsWith('.info')); } catch { continue; }
@@ -4391,7 +4504,16 @@ async function collectPresentLoginEntries() {
  */
 async function autoRestoreMissingCredentials(reason = 'sweep', opts = {}) {
   if (!loginArchiveAutoEnabled()) return [];
-  if (autoRestorePending) return autoRestorePending;
+  if (autoRestorePending) {
+    if (opts.forceSwitch !== true) return autoRestorePending;
+    /*
+     * forceSwitch（readStoredAuth 刚证明当前登录文件读不出来）不能被一个在途的
+     * 普通 sweep 吞掉：那个 sweep 可能把坏文件当成「这个号还在」而不恢复不切换。
+     * 等它结束后自己再跑一轮（force 语义完整生效）。
+     */
+    try { await autoRestorePending; } catch { /* 在途失败不影响本轮 */ }
+    if (autoRestorePending) return autoRestorePending;
+  }
   const run = (async () => {
     await new Promise((r) => setImmediate(r));
     const archived = listArchivedAccounts();
@@ -4451,7 +4573,7 @@ async function autoRestoreMissingCredentials(reason = 'sweep', opts = {}) {
       const dir = join(ACCOUNT_ARCHIVE_DIR, target.key);
       const pick = target.latest || '';
       if (!pick) continue;
-      const res = restorePick(target.key, dir, pick, { auto: true, ...(targetDir ? { dir: targetDir } : {}) });
+      const res = restorePick(target.key, dir, pick, { auto: true, key: target.key, ...(targetDir ? { dir: targetDir } : {}) });
       autoRestoreRecent.set(target.key, Date.now());
       if (res.ok && res.path) {
         restored.push({ key: target.key, uid: target.uid, path: res.path, name: res.name || basename(res.path), reused: res.reused === true });
@@ -4464,6 +4586,12 @@ async function autoRestoreMissingCredentials(reason = 'sweep', opts = {}) {
     if (restored.length) {
       const currentUid = String(memoryAuth?.userId || authFileCache?.auth?.userId || '');
       const currentUsable = (() => {
+        /*
+         * forceSwitch=true 表示调用方（readStoredAuth）刚刚**证明了**当前登录文件
+         * 读不出来（JSON 坏 / 无 accessToken）。旧实现只看 `size > 0` 就当可用，
+         * 于是恢复成功也不切 AUTH_PATH（还读回坏文件继续抛错）。
+         */
+        if (opts.forceSwitch === true) return false;
         try {
           const st = statSync(AUTH_PATH);
           return st.size > 0;
@@ -5411,13 +5539,22 @@ async function doRefreshPluginAuth(auth) {
     ...(auth.domain ? { 'X-Domain': auth.domain } : {}),
     ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
   };
-  const { res, text, parsed } = await loginJson(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
+  const { res, parsed } = await loginJson(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
     method: 'POST', headers, body: '{}', timeoutMs: 15000,
   });
   const inner = parsed?.data?.data ?? parsed?.data;
-  if (!res.ok || !inner?.accessToken) {
-    const reason = String(parsed?.msg || parsed?.message || text || '').trim();
-    log('plugin refresh failed', res.status, shortError(reason, 200));
+  // 协议层 code 非 0 视为失败（即使响应里夹带 data.accessToken 也不认）
+  const protoCode = parsed && typeof parsed === 'object' && typeof parsed.code === 'number' ? parsed.code : 0;
+  if (!res.ok || !inner?.accessToken || protoCode !== 0) {
+    /*
+     * 只取协议层 code / msg，**绝不带响应体原文**：失败条件含 `!res.ok`，
+     * 非 2xx 响应体仍可能带着 data.accessToken —— 原文会进 bridge.log 与
+     * account-health.json（/v1/accounts/health 还能读出来）。与桌面刷新分支同口径。
+     */
+    const reason = parsed && typeof parsed === 'object'
+      ? `${parsed.code ?? ''} ${parsed.msg || parsed.message || ''}`.trim()
+      : '';
+    log('plugin refresh failed', res.status, shortError(reason || '(no protocol message)', 200));
     if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
       recordAccountHealth(region, auth?.uid || auth?.userId || '', {
         outcome: 'credential-rejected',
@@ -5737,33 +5874,76 @@ function applyBridgedToolNamesToOpenAIPayload(payload) {
       };
     });
   }
+  /*
+   * `tool_choice: {type:'function', function:{name:'<长名>'}}` 也要同步别名：
+   * tools[] 已改名而 tool_choice 还指向原名 → 上游认为引用了未声明的工具（400）。
+   * Anthropic / Responses 两条路径都做了同名映射，这里漏了。
+   */
+  const tc = next.tool_choice;
+  if (tc && typeof tc === 'object' && tc.function && typeof tc.function.name === 'string' && tc.function.name) {
+    const alias = aliasBridgedToolName(tc.function.name, map);
+    if (alias !== tc.function.name) next.tool_choice = { ...tc, function: { ...tc.function, name: alias } };
+  }
   return { payload: next, map };
 }
 
-/** OpenAI 流式响应：把上游回显的短工具名还原成客户端原始名字。 */
-function restoreBridgedToolNamesInSseBlock(block, map) {
-  if (!map || !map.size) return block;
-  const lines = block.split('\n');
-  const dataIdx = lines.findIndex((line) => line.startsWith('data:'));
-  if (dataIdx < 0) return block;
-  const raw = lines[dataIdx].slice(5).trim();
-  if (!raw || raw === '[DONE]') return block;
-  let j;
-  try { j = JSON.parse(raw); } catch { return block; }
-  let changed = false;
-  for (const choice of Array.isArray(j?.choices) ? j.choices : []) {
-    const calls = choice?.delta?.tool_calls || choice?.message?.tool_calls;
-    if (!Array.isArray(calls)) continue;
-    for (const call of calls) {
-      const name = call?.function?.name;
-      if (typeof name !== 'string' || !map.has(name)) continue;
-      call.function = { ...call.function, name: map.get(name) };
-      changed = true;
+/**
+ * OpenAI `/v1/chat/completions` 流式：还原被上游**分片**下发的桥接工具名。
+ *
+ * 上游会把 `function.name` 拆成多个 delta（如 `"wb_mcp__"` + `"xxx_hash"`）；
+ * 每个分片都不等于完整别名，逐块精确匹配 map 永远不命中，客户端最终拿到的是
+ * `wb_…_hash` 而不是原始 MCP 工具名（非流式与 Anthropic/Responses 路径都正常）。
+ * 这里按 tool index 累积分片：当前累积串是某个别名的前缀就先扣住 name 不发，
+ * 拼完整后一次性发出还原后的原名；一旦确定不是别名前缀就按原样（累积串）放出。
+ */
+function createBridgedToolNameRestorer(map) {
+  if (!map || !map.size) return (block) => block;
+  const keys = [...map.keys()];
+  const states = new Map(); // `${choice}:${toolIndex}` → { acc, done }
+  return (block) => {
+    if (typeof block !== 'string' || !block.includes('data:')) return block;
+    const lines = block.split('\n');
+    const dataIdx = lines.findIndex((line) => line.startsWith('data:'));
+    if (dataIdx < 0) return block;
+    const raw = lines[dataIdx].slice(5).trim();
+    if (!raw || raw === '[DONE]') return block;
+    let j;
+    try { j = JSON.parse(raw); } catch { return block; }
+    let changed = false;
+    const choices = Array.isArray(j?.choices) ? j.choices : [];
+    for (let ci = 0; ci < choices.length; ci += 1) {
+      const choice = choices[ci];
+      const calls = choice?.delta?.tool_calls || choice?.message?.tool_calls;
+      if (!Array.isArray(calls)) continue;
+      for (const call of calls) {
+        const piece = call?.function?.name;
+        if (typeof piece !== 'string' || !piece) continue;
+        const toolIdx = typeof call.index === 'number' ? call.index : 0;
+        const key = `${choice?.index ?? ci}:${toolIdx}`;
+        let st = states.get(key);
+        if (!st) { st = { acc: '', done: false }; states.set(key, st); }
+        if (st.done) continue; // 已还原/已确定非别名：后续分片照常透传
+        st.acc += piece;
+        if (map.has(st.acc)) {
+          call.function = { ...call.function, name: map.get(st.acc) };
+          st.done = true;
+          changed = true;
+        } else if (keys.some((k) => k.startsWith(st.acc))) {
+          // 仍是某个别名的前缀：扣住 name（id/type/index 照发，客户端按 delta 拼接）
+          delete call.function.name;
+          changed = true;
+        } else {
+          // 不是别名前缀：把累积串一次性放出来（此前若扣过前缀碎片，这里补齐）
+          if (st.acc !== piece) call.function = { ...call.function, name: st.acc };
+          st.done = true;
+          changed = true;
+        }
+      }
     }
-  }
-  if (!changed) return block;
-  lines[dataIdx] = `data: ${JSON.stringify(j)}`;
-  return lines.join('\n');
+    if (!changed) return block;
+    lines[dataIdx] = `data: ${JSON.stringify(j)}`;
+    return lines.join('\n');
+  };
 }
 
 /** OpenAI 非流式响应：同样还原工具名。 */
@@ -7769,6 +7949,20 @@ async function readPoolCredentials({ forceRefresh = false } = {}) {
 }
 
 /**
+ * 候选出池判定（按模型）：`model-busy` 只是**某个模型**忙，别的模型仍可用；
+ * 冷却期过了自动回池（健康条目不会自动清除，旧代码 `else if outcome === 'model-busy' continue`
+ * 会让该账号对该模型**永久**不再进候选）。
+ */
+function poolExclusion(health, model, now = Date.now()) {
+  if (!health) return undefined;
+  if (health.outcome === 'model-busy') {
+    const sameModel = !health.modelId || health.modelId === model;
+    if (!sameModel) return undefined;
+  }
+  return exclusionOf(health, now);
+}
+
+/**
  * 账号池 ctx：在开启自动换号且初始凭据来自桌面或插件 OAuth 时，为本次请求准备同区候选名单
  * （不含初始账号；按可用性、健康结论与余额快照排序）。失败安全：任何异常都退化成单账号。
  */
@@ -7798,11 +7992,8 @@ async function buildPoolCtx(initialAuth, model) {
         const skipBecauseDesktopRevoked = health?.outcome === 'credential-rejected'
           && health?.credSource === 'desktop'
           && c.source === 'plugin';
-        const excludedBy = skipBecauseDesktopRevoked ? undefined : exclusionOf(health, Date.now());
+        const excludedBy = skipBecauseDesktopRevoked ? undefined : poolExclusion(health, model, Date.now());
         if (excludedBy) continue;
-        if (health?.outcome === 'model-busy' && health.modelId && health.modelId !== model) {
-          // 模型繁忙只对该模型生效；别的模型可以试
-        } else if (health?.outcome === 'model-busy') continue;
         candidates.push({ uid, key: accountHealthKey(r, uid), c, health });
       }
       candidates.sort((x, y) => (Number(y.c.expiresAt) || 0) - (Number(x.c.expiresAt) || 0) || (x.uid < y.uid ? -1 : 1));
@@ -7820,24 +8011,24 @@ async function buildPoolCtx(initialAuth, model) {
 }
 
 /** 从候选里挑下一个尚未试过且此刻未被出池的账号凭据。 */
-async function pickNextPoolAuth(candidates, tried, region, signal) {
+async function pickNextPoolAuth(candidates, tried, region, signal, model = '') {
   const now = Date.now();
   for (const cand of candidates) {
     if (signal?.aborted) return null;
     if (tried.has(String(cand.uid))) continue;
     const health = healthStore.accounts[cand.key];
-    if (exclusionOf(health, now)) continue;
+    if (poolExclusion(health, model, now)) continue;
     if (!(cand.c.expiresAt > now + 15_000)) continue;
     if (!cand.c.access) continue;
     // 若 access 已过期但 refresh 可用，先用保险箱里的 refresh 换新（同一账号，不改变候选身份）。
-    if (cand.c.refresh && cand.c.expiresAt <= now + 60_000) {
+      if (cand.c.refresh && cand.c.expiresAt <= now + 60_000) {
       try {
         const refreshed = await refreshPoolCredential(cand.c, region);
-        if (refreshed) return refreshed;
+        if (refreshed) return { ...refreshed, poolOwned: true };
       } catch { /* 刷新失败就试下一个 */ }
       continue;
     }
-    return cand.c;
+    return { ...cand.c, poolOwned: true };
   }
   return null;
 }
@@ -7846,6 +8037,8 @@ async function pickNextPoolAuth(candidates, tried, region, signal) {
 async function refreshPoolCredential(cred, region) {
   if (!cred?.refresh) return null;
   const key = 'vault:' + String(cred.uid);
+  // 失败冷却：非结论性失败（超时/5xx）别每次选候选都重试刷新（refreshFailedAt 以前只写不读）
+  if (Date.now() - (refreshFailedAt.get(key) || 0) < REFRESH_COOLDOWN_MS) return null;
   const inflight = refreshInFlight.get(key);
   if (inflight) return inflight;
   const run = (async () => {
@@ -7867,12 +8060,18 @@ async function refreshPoolCredential(cred, region) {
         return null;
       }
       const now = Date.now();
+      /*
+       * refreshExpiresIn 缺省时**不能**写成 now（旧式 `now + Number(...)*1000 || old`
+       * 的 `||` 优先级更低，缺字段时变成 `(now+0) || old` = now）：那会让后台续期
+       * 永远跳过该号、到期后候选被永久过滤。
+       */
+      const refreshIn = Number(body.data.refreshExpiresIn) || 0;
       const next = {
         ...cred,
         access: String(body.data.accessToken),
         refresh: typeof body.data.refreshToken === 'string' && body.data.refreshToken ? body.data.refreshToken : cred.refresh,
         expiresAt: expiryFromToken(body.data.accessToken, body.data.expiresIn),
-        refreshExpiresAt: now + Number(body.data.refreshExpiresIn || 0) * 1000 || cred.refreshExpiresAt || 0,
+        refreshExpiresAt: refreshIn > 0 ? now + refreshIn * 1000 : (Number(cred.refreshExpiresAt) || 0),
         issuedAt: now,
         refreshedAtMs: now,
       };
@@ -7881,6 +8080,28 @@ async function refreshPoolCredential(cred, region) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         writeFileAtomic(vaultCredentialFile(next.region, next.uid), await sealCredential({ uid: next.uid, access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt, issuedAt: next.issuedAt, domain: next.domain, endpoint: next.endpoint, enterpriseId: next.enterpriseId || '', nickname: next.nickname || '', region: next.region }), 0o600);
       } catch (e) { log('vault write failed', String(e?.message || e)); }
+      /*
+       * 插件来源的凭据还要写回插件凭据库本身：上游刷新会**轮换 refresh token**，
+       * 只写保险箱的话插件侧存的还是旧 refresh token —— 插件登录页显示过期、
+       * 任何直接读插件凭据的路径（readPluginAuth / 面板）下次刷新必 401。
+       * `activate:false`：只更新这份凭据，不把 active.json 切到这个号（不换钱包）。
+       */
+      if (cred.source === 'plugin') {
+        try {
+          await savePluginCredential({
+            uid: next.uid,
+            region: next.region === 'global' ? 'global' : 'cn',
+            nickname: next.nickname || '',
+            enterpriseId: enterpriseIdOfCredential({ enterpriseId: next.enterpriseId, accessToken: next.access }),
+            accessToken: next.access,
+            refreshToken: next.refresh,
+            expiresAtMs: next.expiresAt,
+            refreshExpiresAtMs: next.refreshExpiresAt,
+            domain: next.domain,
+            endpoint: next.endpoint,
+          }, { activate: false });
+        } catch (e) { log('plugin credential persist failed', String(e?.message || e).slice(0, 160)); }
+      }
       // 当前主账号就是它时，同步内存，供后续请求继续使用新令牌。
       if (String(memoryAuth?.userId || '') === String(next.uid)) {
         Object.assign(memoryAuth, { access: next.access, refresh: next.refresh, expiresAt: next.expiresAt, refreshExpiresAt: next.refreshExpiresAt, issuedAt: next.issuedAt });
@@ -7899,6 +8120,21 @@ async function refreshPoolCredential(cred, region) {
     if (out) refreshFailedAt.delete(key); else refreshFailedAt.set(key, Date.now());
     return out;
   } finally { refreshInFlight.delete(key); }
+}
+
+/**
+ * 刷新一份凭据：**池候选（poolOwned）只走保险箱刷新**。
+ *
+ * 池候选是"换号/探测时临时拿来用"的别的账号凭据；若走 refreshAuth 的
+ * 「当前账号」分支（doRefreshAuth / doRefreshPluginAuth），成功后会改写
+ * `memoryAuth`、`desktop-refresh.cred`、甚至插件 `active.json` —— 静默把
+ * 当前生效账号换成候选（钱包被换掉，原账号回不来直到文件变化/重启）。
+ * refreshPoolCredential 只更新保险箱 / 对应记录，且有同账号保护。
+ */
+async function refreshAuthFor(auth) {
+  if (!auth?.refresh) return null;
+  if (auth.poolOwned) return refreshPoolCredential(auth, auth.region === 'global' ? 'global' : 'cn').catch(() => null);
+  return refreshAuth(auth);
 }
 
 /** 后台维护：池里快到期的凭据提前续期（提前量：min(到期前 10 分钟, 剩余寿命 25%)），写入保险箱。 */
@@ -7939,11 +8175,15 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
   let targetModel = String(wantModel || '').trim();
   let charged = false;
   if (!targetModel) {
-    // 从目录缓存里找免费模型：credits 明确为 0 或 free===true。
+    // 从目录缓存里找免费模型：credits 明确为 0，或目录显式标了 free。
     let catalog = null;
     try { catalog = await getCatalogCachedOrFetch(); } catch { catalog = null; }
     const rows = Array.isArray(catalog) ? catalog : (Array.isArray(catalog?.models) ? catalog.models : []);
-    const free = rows.find((m) => m && (m.free === true || Number(m.credits) === 0) && typeof m.credits !== 'undefined');
+    /*
+     * `credits: null` 的语义是「上游没给倍率」，不是免费 —— `Number(null) === 0`
+     * 会把它误当免费模型去真实调用（扣的是收费模型的额度）。只认数值 0 或显式 free。
+     */
+    const free = rows.find((m) => m && (m.free === true || (typeof m.credits === 'number' && m.credits === 0)));
     if (!free) return { ok: false, error: 'no-free-model', status: 409, message: '本区目录里没有倍率明确为 0 的免费模型；不静默回退收费模型。显式指定收费模型须带 confirmCharged:true。' };
     targetModel = String(free.id);
   } else {
@@ -7961,7 +8201,7 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
   const payload = { model: targetModel, stream: false, max_tokens: 8, messages: [{ role: 'system', content: 'You are a helpful assistant.' }, { role: 'user', content: filler }] };
   const started = Date.now();
   try {
-    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: cred.source || 'desktop' } });
+    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: cred.source || 'desktop', poolOwned: true } });
     const status = Number(attempt.res?.status) || 0;
     if (attempt.res?.ok) {
       recordAccountHealth(region, uid, { outcome: 'ok', source: 'manual-test', modelId: targetModel }, { manual: true });
@@ -8235,6 +8475,13 @@ function noteCreditsEmpty(auth, model, now = Date.now()) {
  */
 function noteFailureStats(auth, model, attempt) {
   if (!auth || !attempt || attempt.res?.ok || attempt.channelRejected) return;
+  /*
+   * 已知不可用快拒（synthetic）：表格里已有这条结论，不能再拿合成报文重新解析。
+   * 合成报文里的恢复时间是 UTC ISO（`...Z`），parseResetWallClock 不认 Z：
+   * intl 区域解析成 0、cn 区域按 UTC+8 墙钟再减 8 小时 —— 把正确的 resetAt 覆盖坏，
+   * 下次请求的快拒就失效/提前。
+   */
+  if (attempt.synthetic === true) return;
   const status = Number(attempt.res?.status) || 0;
   const text = String(attempt.bodyText || '');
   const verdict = classifyUpstreamFailure({
@@ -8494,7 +8741,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
   // 凭据来源：api-key（显式覆盖）→ 桌面端 → 插件登录（auto，见 resolveAuth）。
   let auth = usedAuth || await resolveAuth();
   if (auth.source !== 'api-key' && auth.refresh && auth.expiresAt - REFRESH_SKEW_MS < Date.now()) {
-    const next = await refreshAuth(auth);
+    const next = await refreshAuthFor(auth);
     if (next) auth = next;
   }
 
@@ -8604,12 +8851,17 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
       res: syntheticUpstreamResponse(429, body),
       bodyText: body,
       upstreamStartedAt: upEnter, auth,
+      /*
+       * 标记这是「已知不可用」的合成快拒（没经过上游）：失败统计已有原结论，
+       * noteFailureStats 不得再拿合成报文重解析恢复时间。
+       */
+      synthetic: true,
     };
   }
 
   let res = await attemptWithStaleRetry(auth);
   if (auth.source !== 'api-key' && (res.status === 401 || res.status === 403) && auth.refresh) {
-    const next = await refreshAuth(auth);
+    const next = await refreshAuthFor(auth);
     if (next) { auth = next; res = await attemptWithStaleRetry(auth); }
   }
   /*
@@ -8623,7 +8875,7 @@ async function callUpstream(bodyString, model, conversationId, clientSignal, { s
     if (alt) {
       let fresh = alt;
       if (fresh.refresh && fresh.expiresAt - REFRESH_SKEW_MS < Date.now()) {
-        const next = await refreshAuth(fresh).catch(() => null);
+        const next = await refreshAuthFor(fresh).catch(() => null);
         if (next) fresh = next;
       }
       const previous = auth;
@@ -9200,7 +9452,7 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
       candidates = typeof ctx.getCandidates === 'function' ? (await ctx.getCandidates().catch(() => [])) : [];
     }
     if (!candidates.length) break;
-    const nextAuth = await pickNextPoolAuth(candidates, tried, region, clientSignal);
+    const nextAuth = await pickNextPoolAuth(candidates, tried, region, clientSignal, model);
     if (!nextAuth) break;
     tried.add(String(nextAuth.userId || nextAuth.uid || ''));
     // 400ms 间隔（可中断）：用量上限按请求频率触发，零间隔会把每个候选都撞一遍。
@@ -10471,7 +10723,24 @@ async function relayAnthropicStream(up, res, model, estInputTokens, bridgedToolN
 
         for (const tc of d.tool_calls || []) {
           if (!tc) continue;
-          const upIdx = typeof tc.index === 'number' ? tc.index : 0;
+          /*
+           * 上游偶尔省略 index：带**新 id** 的视为新调用（与 mergeToolCallDelta 一致），
+           * 无 id 的续写最近一个槽。旧实现省略 index 时一律落 0 号槽 —— 两个并行
+           * 工具调用的 name/arguments 被拼在一起（`get_weatherget_time`），损坏且丢调用。
+           */
+          let upIdx = typeof tc.index === 'number' ? tc.index : null;
+          if (upIdx === null) {
+            const maxKey = toolSlots.size ? Math.max(...toolSlots.keys()) : -1;
+            if (tc.id) {
+              upIdx = null;
+              for (const [idx, s] of toolSlots) {
+                if (s && s.id === tc.id) { upIdx = idx; break; }
+              }
+              if (upIdx === null) upIdx = maxKey + 1;
+            } else {
+              upIdx = maxKey >= 0 ? maxKey : 0;
+            }
+          }
           let slot = toolSlots.get(upIdx);
           if (!slot) {
             /*
@@ -10567,7 +10836,8 @@ async function relayAnthropicStream(up, res, model, estInputTokens, bridgedToolN
    * 是同一个结果：回答截断在半句话上。之前只认 `catch` 里的异常，于是干净半关
    * 会一路走到 `end_turn + message_stop` —— Claude Code 认为回合正常结束。
    */
-  if (!streamError && !sawDone && !finishReason && !res.writableEnded) {
+  // 与 chat / 非流式路径一致：已经吐出完整 tool_calls 后正常 EOF（无 finish_reason/[DONE]）算完成
+  if (!streamError && !sawDone && !finishReason && toolSlots.size === 0 && !res.writableEnded) {
     streamError = new Error('upstream stream ended before completion (no finish_reason / [DONE])');
     log('anthropic stream ended without a completion signal, reporting as failure');
   }
@@ -11401,7 +11671,9 @@ function responsesToolsFromAdditional(body) {
 function responsesToolChoiceToOpenAI(tc, bridgedToolNames = null) {
   if (typeof tc === 'string') return ['auto', 'none', 'required'].includes(tc) ? tc : null;
   if (tc && typeof tc === 'object') {
-    if (tc.type === 'function') {
+    // custom（freeform）工具在出站时已被转成普通 function（见 responsesToolsToOpenAI），
+    // tool_choice 也必须映射成同形 —— 旧实现落到 return 'required'，指定的工具约束静默消失。
+    if (tc.type === 'function' || tc.type === 'custom') {
       const name = typeof tc.name === 'string' ? tc.name : '';
       if (!name) return 'required';
       return { type: 'function', function: { name: aliasBridgedToolName(name, bridgedToolNames) } };
@@ -11472,12 +11744,15 @@ function openAIToResponsesOutput(message, routes = null, bridgedToolNames = null
      * 两边不一致时，非流式客户端的工具路由器会判 `incompatible payload`。
      */
     if (customTools.has(name)) {
+      // 与流式 / 普通 function 路径同口径：分组（MCP）工具拆回短名 + namespace
+      const { name: customName, namespace: customNamespace } = splitWireName(routes, name);
       items.push({
         id: responsesId('ctc'),
         type: 'custom_tool_call',
         status: 'completed',
         call_id: callId,
-        name,
+        name: customName,
+        ...(customNamespace ? { namespace: customNamespace } : {}),
         input: customToolInput(args),
       });
       continue;
@@ -11874,7 +12149,10 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
         type: 'custom_tool_call',
         status: 'completed',
         call_id: slot.callId,
-        name: splitWireName(routes, wireName).name,
+        ...(() => {
+          const parts = splitWireName(routes, wireName);
+          return { name: parts.name, ...(parts.namespace ? { namespace: parts.namespace } : {}) };
+        })(),
         input,
       };
       send('response.output_item.done', { output_index: slot.outputIndex, item });
@@ -11882,8 +12160,11 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
       return;
     }
     const { name: emitName, namespace } = splitWireName(routes, wireName);
+    // 无参函数调用的 arguments 必须是合法 JSON：done 事件与 item 两处用同一个规范化结果
+    // （旧实现 done 发空串、item 发 '{}'，严格解析 done 事件的客户端会解析失败）
+    const finalArgs = String(slot.arguments || '').trim() ? slot.arguments : '{}';
     send('response.function_call_arguments.done', {
-      item_id: slot.id, output_index: slot.outputIndex, arguments: slot.arguments,
+      item_id: slot.id, output_index: slot.outputIndex, arguments: finalArgs,
     });
     const item = {
       id: slot.id,
@@ -11892,8 +12173,7 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
       call_id: slot.callId,
       name: emitName,
       ...(namespace ? { namespace } : {}),
-      // 无参函数调用的 arguments 必须是合法 JSON，空串会让 Codex 解析失败
-      arguments: String(slot.arguments || '').trim() ? slot.arguments : '{}',
+      arguments: finalArgs,
     };
     send('response.output_item.done', { output_index: slot.outputIndex, item });
     output[slot.outputIndex] = item;
@@ -11985,7 +12265,23 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
 
         for (const tc of d.tool_calls || []) {
           if (!tc) continue;
-          const upIdx = typeof tc.index === 'number' ? tc.index : 0;
+          /*
+           * 省略 index 的工具分片：带新 id 的视为新调用开新槽（同 Anthropic / 非流式），
+           * 旧实现一律落 0 号槽 → 多个并行调用的 name/arguments 被串在一起。
+           */
+          let upIdx = typeof tc.index === 'number' ? tc.index : null;
+          if (upIdx === null) {
+            const maxKey = toolSlots.size ? Math.max(...toolSlots.keys()) : -1;
+            if (tc.id) {
+              upIdx = null;
+              for (const [idx, s] of toolSlots) {
+                if (s && s.callId === tc.id) { upIdx = idx; break; }
+              }
+              if (upIdx === null) upIdx = maxKey + 1;
+            } else {
+              upIdx = maxKey >= 0 ? maxKey : 0;
+            }
+          }
           let slot = toolSlots.get(upIdx);
           if (!slot) {
             closeText(); // 文本块必须先关，索引才能前进
@@ -12106,7 +12402,8 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
    * 干净半关同样要按失败处理：旧实现只在 `catch` 里设 `streamError`，
    * 上游"正常收尾但没有 finish_reason / [DONE]"时会发 `response.completed`。
    */
-  if (!streamError && !sawDone && !finishReason && !res.writableEnded) {
+  // 与 chat / 非流式路径一致：已经吐出完整 tool_calls 后正常 EOF（无 finish_reason/[DONE]）算完成
+  if (!streamError && !sawDone && !finishReason && toolSlots.size === 0 && !res.writableEnded) {
     streamError = new Error('upstream stream ended before completion (no finish_reason / [DONE])');
     log('responses stream ended without a completion signal, reporting as failure');
   }
@@ -12428,7 +12725,11 @@ function resetUsageLedger() {
  */
 const QUOTA_SNAPSHOT_INTERVAL_MS = numEnv('WORKBUDDY_QUOTA_SNAPSHOT_MS', 3600000, { min: 0 });
 const QUOTA_HISTORY_MAX_LINES = 4000;
-let lastQuotaSnapshot = { at: 0, account: '' };
+/*
+ * 按**账号**分别节流：旧实现是单一全局槽 `{at, account}`，`/v1/quota/all` 依次
+ * 查 A、B 再回来时每个号都"和上一个不同"→ 每次轮询每个号都写一行，1 小时节流形同虚设。
+ */
+const lastQuotaSnapshot = new Map(); // account → 上次成功写入的时间戳
 function quotaHistoryFile() {
   return process.env.WORKBUDDY_QUOTA_HISTORY_FILE
     || join(RUNTIME_DATA_DIR, 'quota-history.jsonl');
@@ -12441,8 +12742,7 @@ function recordQuotaSnapshot(quota, auth) {
   if (!quota || typeof quota.total !== 'number' || quota.total < 0) return;
   const account = auth?.userId || auth?.uid || '';
   const now = Date.now();
-  if (lastQuotaSnapshot.account === account && now - lastQuotaSnapshot.at < QUOTA_SNAPSHOT_INTERVAL_MS) return;
-  lastQuotaSnapshot = { at: now, account };
+  if (now - (lastQuotaSnapshot.get(account) || 0) < QUOTA_SNAPSHOT_INTERVAL_MS) return;
   const file = quotaHistoryFile();
   const line = JSON.stringify({
     t: now,
@@ -12462,6 +12762,8 @@ function recordQuotaSnapshot(quota, auth) {
     } else {
       appendFileSync(file, `${line}\n`);
     }
+    // 写入成功后才推进节流时间（写入失败不能白白吃掉这一小时）
+    lastQuotaSnapshot.set(account, now);
     log('quota snapshot', quota.total);
   } catch (e) {
     log('quota snapshot failed', e.message); // 快照失败绝不影响余额查询
@@ -12553,6 +12855,8 @@ function recentRequests(limit = 50) {
     ...(typeof r.failureKind === 'string' ? { failureKind: r.failureKind } : {}),
     ...(typeof r.retryable === 'boolean' ? { retryable: r.retryable } : {}),
     ...(typeof r.failureAction === 'string' ? { failureAction: r.failureAction } : {}),
+    // 额度上限（6004/14018）的重置时刻：写入侧解析后存进账本，读取侧要透出去才不是死字段
+    ...(typeof r.quotaResetAt === 'string' && r.quotaResetAt ? { quotaResetAt: r.quotaResetAt } : {}),
     ...(typeof r.credit === 'number' ? { credit: r.credit } : {}),
     // 生成类（视频/图片）的**估算**消耗：提交前后账号余额差。上游不回报单次积分，
     // 这个值可能为 null（余额没变化/读不到），调用方必须当“参考值”而非账单。
@@ -13152,6 +13456,8 @@ let busyCache = {
 };
 /** 在飞的探测（并发调用合并成一次）。 */
 let busyRefreshing = null;
+/** 拥堵探测失败后的最小重试间隔（自动刷新；手动 force 不受限）。 */
+const BUSY_FAILURE_BACKOFF_MS = 60_000;
 
 /**
  * 探测一次模型拥堵；并发合并，失败降级。
@@ -13162,6 +13468,13 @@ let busyRefreshing = null;
 function refreshBusyLevels({ force = false } = {}) {
   if (busyRefreshing) return busyRefreshing;
   if (busyCache.unsupported && !force) return Promise.resolve();
+  /*
+   * 探测失败后的最小重试间隔：失败时 busyCache.at 归零（永远 stale），
+   * 不加退避的话每次 /health（面板每 4 秒）与 /v1/models 都会再打一次上游；
+   * 国际区端点不存在 / 上游持续超时时就是每几秒一次的无谓请求。
+   * 手动刷新（force）不受此限。
+   */
+  if (!force && busyCache.errorAt && Date.now() - busyCache.errorAt < BUSY_FAILURE_BACKOFF_MS) return Promise.resolve();
   const age = Date.now() - busyCache.at;
   if (!force && age < BUSY_TTL_MS) return Promise.resolve();
 
@@ -13260,7 +13573,7 @@ function currentBusyLevels(now = Date.now()) {
    * 同时**后台补一次**：fire-and-forget，绝不阻塞这次响应 ——
    * 否则一次过期就要让 /v1/models 等 5 秒的上游探测（实测修复后仍 3-5ms）。
    */
-  if (stale && !busyRefreshing) refreshBusyLevels({ force: true }).catch(() => {});
+  if (stale && !busyRefreshing) refreshBusyLevels().catch(() => {});
   return {
     at: busyCache.at,
     ageMs,
@@ -14725,7 +15038,18 @@ function maybeAutoCheckin() {
       slot.lastAt = now;
       slot.tries += 1;
       try {
-        const claim = await claimDailyCheckin(target.auth);
+        /*
+         * 当前账号的凭据可能已过期（resolveAuth 只读文件、不续期）：拿过期 access
+         * 去领只会换回 401，随后被当成业务错误「当天收工」—— 明明有 refresh token
+         * 可续期。与 callUpstream 同口径：临期/过期且有 refresh 时先续一次再领。
+         */
+        let claimAuth = target.auth;
+        if (claimAuth.source !== 'api-key' && claimAuth.refresh
+          && Number(claimAuth.expiresAt || 0) - REFRESH_SKEW_MS < Date.now()) {
+          const next = await refreshAuthFor(claimAuth).catch(() => null);
+          if (next) claimAuth = next;
+        }
+        const claim = await claimDailyCheckin(claimAuth);
         // 上游「已签到」是成功，不是失败（复用 claimDailyCheckin 的幂等语义）
         slot.result = claim.already ? 'already' : 'ok';
         slot.credit = typeof claim.credit === 'number' ? claim.credit : 0;
@@ -15273,6 +15597,15 @@ const readBody = (req, limit = MAX_BODY_BYTES) => new Promise((resolve, reject) 
 });
 
 /**
+ * JSON 请求体必须是**对象**（不能是 null / 数组 / 标量）：
+ * 旧实现 `curl -d 'null'` 会在读 `body.stream` 时抛 TypeError → 外层记 500，
+ * 数组/字符串则被当成"没给 model/messages"继续往下走。统一回 400。
+ */
+function isJsonObjectBody(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
  * 所有响应的基础安全头。
  *
  * `nosniff`：不让浏览器去猜 Content-Type（响应里既有 JSON 又有 SSE，猜错会
@@ -15757,6 +16090,15 @@ const server = createServer((req, res) => {
   }, () => handleRequest(req, res));
 });
 
+/** `/v1/quota/all` 的进程内缓存。60 秒：用户不会 1 分钟内反复刷新余额，但会拖窗口。 */
+/*
+ * ⚠️ 必须是**模块级**：这两个原先声明在 handleRequest 的 try 块里，
+ * 每次请求都重新初始化为 `{at: 0}` → 缓存命中分支恒为 false，每次调用都串行
+ * 打上游拿所有账号余额（16707-16717 那段"命中时清健康结论"也成了死代码）。
+ */
+let quotaAllCache = { at: 0, body: { at: null, accounts: [] } };
+const QUOTA_ALL_TTL_MS = numEnv('WORKBUDDY_QUOTA_ALL_TTL_MS', 60_000, { min: 0 });
+
 async function handleRequest(req, res) {
   /*
    * `Host` 是**客户端可控的**，而 `new URL()` 会对非法 Host 抛 `ERR_INVALID_URL`。
@@ -15835,6 +16177,14 @@ async function handleRequest(req, res) {
        * 这是管理面动作，client key 一律拒绝（它只用于聊天）。
        */
       || url.pathname.startsWith('/v1/accounts/')
+      /*
+       * 余额/测速同样是管理面（client key 按设计「只聊天」）：
+       * `/v1/quota[/all]` 带出本机所有账号 uid/昵称/余额；`/v1/tps` 每次真实打
+       * 3 趟上游（花积分），`refresh=1` 可无限重复 —— 普通客户端 key 不该能调。
+       */
+      || url.pathname === '/v1/quota'
+      || url.pathname === '/v1/quota/all'
+      || url.pathname === '/v1/tps'
       || (url.pathname === '/v1/checkin' && req.method === 'POST');
     if (managementRequest && requestScope.getStore()?.client !== 'local') {
       return json(res, 403, {
@@ -15871,6 +16221,11 @@ async function handleRequest(req, res) {
      * 面板每 2 秒轮询它，身份版本一变就立刻重拉账号/积分/模型目录。
      */
     if (url.pathname === '/v1/identity') {
+      /*
+       * 与 `/health` 同口径分层：client key 不该读到账号身份与本机绝对路径
+       * （authFile 含系统用户名、desktopUserId/userId 是账号标识）。
+       */
+      const isLocalCaller = requestScope.getStore()?.client === 'local';
       try {
         const a = await resolveAuth();
         let desktopUserId = '';
@@ -15889,27 +16244,33 @@ async function handleRequest(req, res) {
           pid: process.pid,
           build: BRIDGE_BUILD,
           startedAt: new Date(STARTED_AT).toISOString(),
-          authFile: AUTH_PATH,
-          ...(AUTH_PATH !== AUTH_PINNED_PATH ? { authFilePinned: AUTH_PINNED_PATH, authFollow: true } : {}),
+          ...(isLocalCaller ? {
+            authFile: AUTH_PATH,
+            ...(AUTH_PATH !== AUTH_PINNED_PATH ? { authFilePinned: AUTH_PINNED_PATH, authFollow: true } : {}),
+          } : {}),
           auth: {
             source: a.source,
-            userId: a.userId || a.uid || '',
-            enterpriseId: a.enterpriseId || '',
-            tenantId: a.tenantId || '',
+            ...(isLocalCaller ? {
+              userId: a.userId || a.uid || '',
+              enterpriseId: a.enterpriseId || '',
+              tenantId: a.tenantId || '',
+            } : {}),
             endpoint: a.endpoint || '',
             expiresAt: a.expiresAt ? new Date(a.expiresAt).toISOString() : '',
             changedAt: authIdentity.changedAt ? new Date(authIdentity.changedAt).toISOString() : '',
           },
-          desktopUserId,
+          ...(isLocalCaller ? { desktopUserId } : {}),
         });
       } catch (e) {
         return json(res, 503, {
           ok: false,
-          error: e.message,
+          error: isLocalCaller ? e.message : 'workbuddy-bridge: login credential unavailable',
           pid: process.pid,
           build: BRIDGE_BUILD,
-          authFile: AUTH_PATH,
-          ...(AUTH_PATH !== AUTH_PINNED_PATH ? { authFilePinned: AUTH_PINNED_PATH, authFollow: true } : {}),
+          ...(isLocalCaller ? {
+            authFile: AUTH_PATH,
+            ...(AUTH_PATH !== AUTH_PINNED_PATH ? { authFilePinned: AUTH_PINNED_PATH, authFollow: true } : {}),
+          } : {}),
         });
       }
     }
@@ -15928,6 +16289,8 @@ async function handleRequest(req, res) {
       await tryRecoverCredentialStore().catch(() => false);
       let auth = null;
       let region = '';
+      /** 限流摘要按账号统计：用**未脱敏前**的真实 id 算（非 local 调用的 auth 里 userId 被剥掉） */
+      let rateLimitIdentity = null;
       /*
        * `/health` 是**所有**调用方都能打的探活端点（控制台 4 秒探测、插件
        * 2 秒身份轮询、客户端列表探测都靠它）。所以它回的内容必须按调用方分层：
@@ -15968,6 +16331,7 @@ async function handleRequest(req, res) {
       try {
         let a = await resolveAuth();
         credential.source = a.source;
+        rateLimitIdentity = { source: a.source, uid: a.userId || a.uid || '' };
         /*
          * 桌面登录文件当前是谁：用于面板/插件对照「桥实际使用的账号」。
          * 来源是 plugin 时 `a` 是插件账号，必须再读一次桌面文件才能发现
@@ -15991,6 +16355,7 @@ async function handleRequest(req, res) {
         if ((await effectiveSource()) !== a.source) a = await resolveAuth();
         region = upstreamRegion(a);
         credential.source = a.source;
+        rateLimitIdentity = { source: a.source, uid: a.userId || a.uid || '' };
         // 读取凭据时才加载密钥：对象字面量里的值可能还没填上
         // 读取凭据时才加载密钥：对象字面量里的值可能还没填上
         credential.storeMode = credentialStoreMode();
@@ -16099,7 +16464,7 @@ async function handleRequest(req, res) {
             : auth,
         }),
         // 最近 10 分钟「最终返回给客户端的 429」按账号+模型计数（runtime only）
-        rateLimit: rateLimitSummary(auth ? { source: auth.source, uid: auth.userId } : null),
+        rateLimit: rateLimitSummary(rateLimitIdentity),
         // 逐账号健康结论（持久化；仅 id+结论+脱敏原因，不含令牌）。管理面信息：只给本机钥匙。
         ...(isLocalCaller ? { accountHealth: healthStore.accounts } : {}),
         /*
@@ -16688,10 +17053,6 @@ async function handleRequest(req, res) {
       // staleMs 只在「刷新失败、退回过期缓存」时出现；成功时不带这个字段
       return json(res, 200, { object: 'list', data: list, ...(staleMs !== null ? { staleMs } : {}) });
     }
-/** `/v1/quota/all` 的进程内缓存。60 秒：用户不会 1 分钟内反复刷新余额，但会拖窗口。 */
-let quotaAllCache = { at: 0, body: { at: null, accounts: [] } };
-const QUOTA_ALL_TTL_MS = numEnv('WORKBUDDY_QUOTA_ALL_TTL_MS', 60_000, { min: 0 });
-
 /*
  * `GET /v1/quota/all` —— 每个账号一份余额（面板的「账号旁显示余额」用）。
  *
@@ -17259,6 +17620,9 @@ if (url.pathname === '/v1/quota') {
       }
       let payload;
       try { payload = JSON.parse(raw); } catch { return json(res, 400, { error: { message: 'invalid JSON body' } }); }
+      if (!isJsonObjectBody(payload)) {
+        return json(res, 400, { error: { message: 'workbuddy-bridge: request body must be a JSON object', type: 'invalid_request' } });
+      }
       const wantStream = payload.stream === true;
       // model 的类型与长度必须**先收敛**：它是客户端可控字段，会进账本、进日志、
       // 还会被原样回显（见 MAX_MODEL_ID_LEN 的说明）。数组/对象/数字/布尔一律拒绝
@@ -17303,6 +17667,8 @@ if (url.pathname === '/v1/quota') {
       const bridgedRequest = applyBridgedToolNamesToOpenAIPayload(payload);
       payload = bridgedRequest.payload;
       const openAIBridgedToolNames = bridgedRequest.map;
+      // 流式响应里工具名可能被分片下发：用带状态的还原器（按块的精确匹配会漏掉分片）
+      const restoreStreamToolNames = createBridgedToolNameRestorer(openAIBridgedToolNames);
       const toolError = toolNameError(payload.tools);
       if (toolError) {
         const message = `workbuddy-bridge: ${toolError}`;
@@ -17621,7 +17987,7 @@ if (url.pathname === '/v1/quota') {
             return lines.join('\n');
           };
           const handleBlock = async (block) => {
-            block = restoreBridgedToolNamesInSseBlock(block, openAIBridgedToolNames);
+            block = restoreStreamToolNames(block);
             inspectBlock(block);
             if (!normalizeSse) {
               await writeOut(`${block}\n\n`);
@@ -17836,6 +18202,9 @@ if (url.pathname === '/v1/quota') {
       let body;
       try { body = JSON.parse(raw); }
       catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid JSON body' } }); }
+      if (!isJsonObjectBody(body)) {
+        return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'workbuddy-bridge: request body must be a JSON object' } });
+      }
       /*
        * 与 `/v1/messages` 同一套模型判据：先剥客户端后缀、认别名，再做目录预校验。
        * 目录已知时未知模型回 404 —— 否则「验证接入」拿 count_tokens 打一次会
@@ -17874,6 +18243,9 @@ if (url.pathname === '/v1/quota') {
       let body;
       try { body = JSON.parse(raw); }
       catch { return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'invalid JSON body' } }); }
+      if (!isJsonObjectBody(body)) {
+        return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: 'workbuddy-bridge: request body must be a JSON object' } });
+      }
 
       /*
        * DeepSeek 的网页搜索 provider 会向 Messages API 发 `web_search_20250305`
@@ -18201,6 +18573,9 @@ if (url.pathname === '/v1/quota') {
       let body;
       try { body = JSON.parse(raw); }
       catch { return json(res, 400, { error: { type: 'invalid_request', message: 'invalid JSON body' } }); }
+      if (!isJsonObjectBody(body)) {
+        return json(res, 400, { error: { type: 'invalid_request', message: 'workbuddy-bridge: request body must be a JSON object' } });
+      }
 
       /*
        * 桥是无状态的：没有实现 Responses 的服务端 store。客户端带
@@ -18211,7 +18586,8 @@ if (url.pathname === '/v1/quota') {
         const message = 'workbuddy-bridge: previous_response_id is not supported '
           + '(the bridge is stateless); send the full input history and omit store/previous_response_id';
         recordRequest({
-          model: String(body.model || ''), stream: false, ms: 0, ok: false, status: 400,
+          // 账本里的 model 必须有界：客户端可控字段，其它分支都截断到 MAX_MODEL_ID_LEN
+          model: shortError(String(body.model || ''), MAX_MODEL_ID_LEN), stream: false, ms: 0, ok: false, status: 400,
           code: 'previous_response_not_found', error: message,
         });
         return json(res, 400, {

@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { LOG_MAX_BYTES as BRIDGE_LOG_MAX_BYTES, rotateLogIfNeeded } from '../vendor/lib/log-rotate.mjs';
 
 /** 默认的桥脚本相对项目根的位置。 */
@@ -611,7 +611,7 @@ export class BridgeSupervisor {
    * 现在用一个**独立的 restart 队列**：并发请求共享同一个 restart 任务。
    * 语义仍然是「这之后桥上跑的是新配置」，但只停/起一次。
    */
-  async ensure({ restart = false, signal, readyTimeoutMs = 30000, authFile } = {}) {
+  async ensure({ restart = false, signal, readyTimeoutMs = 30000, authFile, manual = false } = {}) {
     if (restart) {
       /*
        * 串行化 restart：后到的调用者**合并**到在途的那一次，而不是再排一次。
@@ -630,7 +630,7 @@ export class BridgeSupervisor {
       const prior = this.pendingEnsure;
       const run = (async () => {
         if (prior) await prior.catch(() => {});
-        return this.#ensure({ restart: true, signal, readyTimeoutMs, authFile });
+        return this.#ensure({ restart: true, signal, readyTimeoutMs, authFile, manual });
       })();
       this.pendingRestart = run.finally(() => {
         if (this.pendingRestart === run) this.pendingRestart = null;
@@ -638,12 +638,25 @@ export class BridgeSupervisor {
       return this.pendingRestart;
     }
     if (this.pendingEnsure) return this.pendingEnsure;
-    this.pendingEnsure = this.#ensure({ restart: false, signal, readyTimeoutMs, authFile })
+    /*
+     * 有 restart 在途时先等它结束再决定要不要拉起（A8）：
+     * 旧实现两条队列互不等待 —— restart 的 stop() 轮询窗口里并发来的 ensure
+     * 会看到 stopped 而抢先 start，restart 便永远等不到 stopped，最后误报失败
+     * （极端时序下两路同时 start 撞 EADDRINUSE）。
+     */
+    const priorRestart = this.pendingRestart;
+    if (priorRestart) {
+      this.pendingEnsure = priorRestart.catch(() => {})
+        .then(() => this.#ensure({ restart: false, signal, readyTimeoutMs, authFile, manual }))
+        .finally(() => { this.pendingEnsure = null; });
+      return this.pendingEnsure;
+    }
+    this.pendingEnsure = this.#ensure({ restart: false, signal, readyTimeoutMs, authFile, manual })
       .finally(() => { this.pendingEnsure = null; });
     return this.pendingEnsure;
   }
 
-  async #ensure({ restart, signal, readyTimeoutMs, authFile }) {
+  async #ensure({ restart, signal, readyTimeoutMs, authFile, manual = false }) {
     let status = await this.probe(signal);
     if (status.state === 'aborted') {
       return { ok: false, started: false, reused: false, state: 'aborted', error: status.error };
@@ -719,7 +732,7 @@ export class BridgeSupervisor {
      * 这里补上唯一的读取点：「要 spawn 了」的那一刻。停桥/复用都不受影响 ——
      * 用户关掉的是"自动起"，不是"自动停"。
      */
-    if (this.autoStart === false) {
+    if (this.autoStart === false && !manual) {
       return {
         ok: false,
         started: false,
@@ -1021,10 +1034,20 @@ export class BridgeSupervisor {
      */
     const reportedAuthFile = typeof health?.authFile === 'string' ? health.authFile : '';
     if (reportedAuthFile) {
-      const norm = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
+      /*
+       * 必须**先归一化**再比对：旧实现只替换斜杠 + startsWith，
+       * `C:/proj/data/../../Windows/x.info` 这种带 `..` 的字符串照样以项目目录开头 ——
+       * 一个回 503 且伪造 `authFile` 的无关服务就能通过归属校验，被这里 taskkill。
+       * 大小写折叠只在 Windows / macOS（默认不区分大小写的文件系统）上做。
+       */
+      const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+      const norm = (p) => {
+        const abs = resolvePath(String(p || ''));
+        return foldCase ? abs.toLowerCase() : abs;
+      };
       const reported = norm(reportedAuthFile);
       const ours = this.ownAuthDirs().map(norm).filter(Boolean);
-      if (ours.some((dir) => dir && reported.startsWith(dir + '/') || reported === dir)) {
+      if (ours.some((dir) => reported === dir || reported.startsWith(dir + sep))) {
         return { ok: true, reason: '' };
       }
     }

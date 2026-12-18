@@ -14,7 +14,7 @@ import { FIXTURES, buildRoutes, ensureVendor, harnessHtml } from './_panel-fixtu
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN = join(HERE, '..');
-const PORT = 8995;
+const PORT = 8880; // 面板侧统一 8870–8899（见 panel-render.mjs 里的端口区间说明）
 
 async function freePort() {
   const srv = createServer();

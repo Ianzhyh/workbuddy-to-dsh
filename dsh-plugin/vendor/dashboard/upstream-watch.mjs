@@ -47,8 +47,10 @@ function readState() {
 function writeState(state) {
   try {
     writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+    return true;
   } catch (err) {
     console.warn(`[upstream-watch] 状态写入失败（不影响运行）：${err.message}`);
+    return false;
   }
 }
 
@@ -96,6 +98,9 @@ function fetchLatestCommit() {
     const child = spawn(CURL, args, { windowsHide: true });
     let stdout = '';
     let stderr = '';
+    // 显式 utf8 流解码：提交说明可能是中文，按块 Buffer.toString() 会切坏跨块的多字节字符
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
       if (stdout.length > (1 << 20)) child.kill();
@@ -157,9 +162,14 @@ async function runCheck() {
   }
 }
 
-/** 启动后调用一次：异步检查，立即返回，不阻塞 server.listen。 */
+/** 周期复查间隔：控制台常驻（插件拉起时可能挂一整天），只在启动查一次永远看不到新提交。 */
+const WATCH_INTERVAL_MS = 6 * 3_600_000;
+
+/** 启动后调用一次：异步检查，立即返回，不阻塞 server.listen；之后每 6 小时复查一次。 */
 export function startUpstreamWatch() {
   setImmediate(() => { void runCheck(); });
+  const timer = setInterval(() => { void runCheck(); }, WATCH_INTERVAL_MS);
+  timer.unref?.();
 }
 
 /**
@@ -187,7 +197,10 @@ export function upstreamStatus() {
 /** 用户点「我已经更新了」：把当前 sha 确认为新基准，此后不再提示。 */
 export function acknowledgeUpstream() {
   if (!cache.commit) return { ok: false, error: '尚无上游提交信息' };
-  writeState({ lastSeenSha: cache.commit.sha, lastSeenAt: new Date().toISOString() });
+  // 写状态失败不能回 ok：下次启动仍会按旧基准把它当新提交再弹一次，得如实告诉用户
+  if (!writeState({ lastSeenSha: cache.commit.sha, lastSeenAt: new Date().toISOString() })) {
+    return { ok: false, error: '状态文件写入失败，确认未保存' };
+  }
   cache.hasUpdate = false;
   return { ok: true, sha: cache.commit.sha };
 }

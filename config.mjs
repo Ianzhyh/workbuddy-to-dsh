@@ -25,6 +25,13 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 
 function loadDotEnv(file) {
   if (!existsSync(file)) return;
+  /*
+   * 重复键：**以 `.env` 里最后一条为准**（dotenv / readProjectEnv / 用户追加一行的直觉），
+   * 但真实进程环境变量（外部显式设置）仍然优先，绝不被 `.env` 覆盖。
+   * 旧实现 `process.env[key] === undefined` 让 `.env` 内重复键变成**第一条**生效 ——
+   * 与控制台插件侧 readProjectEnv（最后一条生效）读出两个不同的端口/配置。
+   */
+  const fromFile = new Set();
   for (const rawLine of readFileSync(file, 'utf8').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
@@ -42,13 +49,24 @@ function loadDotEnv(file) {
     ) {
       value = value.slice(1, -1);
     }
-    if (process.env[key] === undefined) process.env[key] = value;
+    if (fromFile.has(key)) {
+      process.env[key] = value;
+    } else if (process.env[key] === undefined) {
+      process.env[key] = value;
+      fromFile.add(key);
+    }
   }
 }
 
 loadDotEnv(join(ROOT, '.env'));
 
 const env = process.env;
+
+/**
+ * 局域网模式开关（`.env` 写 `WORKBUDDY_LAN=1`）：桥改绑 `0.0.0.0`。
+ * 与桥内联读取用同一组真值；默认关。
+ */
+const LAN_MODE = ['1', 'true', 'yes', 'on'].includes(String(env.WORKBUDDY_LAN || '').trim().toLowerCase());
 
 // ── 环境变量取值 ────────────────────────────────────────────────────────
 
@@ -478,7 +496,13 @@ let tokenHardenResult = { ok: false, code: 'exception', reason: '尚未执行（
 
 export const config = {
   bridge: {
-    host: env.WORKBUDDY_HOST || '127.0.0.1',
+    /*
+     * 监听地址：显式 `WORKBUDDY_HOST` 优先；否则 `WORKBUDDY_LAN=1` 时绑 `0.0.0.0`
+     * （与桥自身读取同规则）。以前这里只给默认 127.0.0.1，`bridgeEnv()` 又无条件
+     * 注入 `WORKBUDDY_HOST`，导致 `.env` 写 `WORKBUDDY_LAN=1` 时经控制台 / launch
+     * 拉起的桥仍只绑回环，局域网模式静默失效。连接 URL 仍走回环（见下方 `bridge.url`）。
+     */
+    host: env.WORKBUDDY_HOST || (LAN_MODE ? '0.0.0.0' : '127.0.0.1'),
     port: portEnv('WORKBUDDY_PORT', 8790),
     /**
      * 本地回环令牌，仅用于防止同机其它程序误用；并非上游凭据。
@@ -639,7 +663,15 @@ export const config = {
     // 否则会把 UI 里的来源切换当成"被环境变量锁定"而拒绝。
     credentialSource: env.WORKBUDDY_CREDENTIAL_SOURCE || '',
     credentialStore: env.WORKBUDDY_CREDENTIAL_STORE || (process.platform === 'win32' ? 'dpapi' : 'file'),
-    credentialDir: env.WORKBUDDY_CREDENTIAL_DIR || join(homedir(), '.workbuddy-bridge', 'credentials'),
+    /*
+     * 默认跟着数据目录走（`runtimeDataDir()/credentials`）：
+     * 以前写死 `~/.workbuddy-bridge/credentials`，而桥自己默认用
+     * `join(WORKBUDDY_DATA_DIR, 'credentials')` —— 设了自定义数据目录但没单独
+     * 设凭据目录时，控制台拉起的桥与插件/独立启动的桥会读两套不同的凭据目录。
+     * 未设 WORKBUDDY_DATA_DIR 时默认值仍等价 `~/.workbuddy-bridge/credentials`。
+     * 旧位置里的凭据由桥启动时的迁移逻辑搬到新位置（见 workbuddy-bridge.mjs）。
+     */
+    credentialDir: env.WORKBUDDY_CREDENTIAL_DIR || join(runtimeDataDir(), 'credentials'),
     loginRegion: env.WORKBUDDY_LOGIN_REGION || 'cn',
   },
   /**
@@ -678,7 +710,14 @@ export const config = {
   },
 };
 
-config.bridge.url = `http://${config.bridge.host}:${config.bridge.port}`;
+/*
+ * 连接用的主机名：监听地址是通配地址（0.0.0.0 / ::）时本机客户端要连回环，
+ * 不能拿通配地址当目标（Windows 上连 0.0.0.0 会失败）。
+ */
+const BRIDGE_CONNECT_HOST = config.bridge.host === '0.0.0.0' || config.bridge.host === '::'
+  ? '127.0.0.1'
+  : config.bridge.host;
+config.bridge.url = `http://${BRIDGE_CONNECT_HOST}:${config.bridge.port}`;
 config.bridge.chatUrl = `${config.bridge.url}/v1/chat/completions`;
 config.bridge.modelsUrl = `${config.bridge.url}/v1/models`;
 config.bridge.healthUrl = `${config.bridge.url}/health`;
@@ -719,6 +758,14 @@ export function bridgeEnv(overrides = {}) {
     WORKBUDDY_RATE_LIMIT_MIN_INTERVAL_MS: String(config.bridge.rateLimitMinIntervalMs),
     WORKBUDDY_RATE_LIMIT_MODE: config.bridge.rateLimitMode,
     WORKBUDDY_FAILOVER_MAX_HOPS: String(config.bridge.failoverMaxHops),
+    /*
+     * 自动换号阈值：总是显式注入当前内存值（包括 0 = 关）。
+     * 不注入时桥子进程只能拿到启动时 `...process.env` 里的旧值（若当时 .env 已加载），
+     * 用户在控制台改了阈值后重启桥仍拿旧值；改成 0 时旧的 process.env 值还会赖着不走。
+     */
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: String(config.dashboard.accountFailoverAfter),
+    // 局域网模式要一并告诉桥（桥侧用它放行本机网卡 Origin 并打印手机地址）
+    ...(LAN_MODE ? { WORKBUDDY_LAN: '1' } : {}),
     WORKBUDDY_ACTIVE_ALERT_MS: String(config.bridge.activeAlertMs),
     // 空值不注入：让桥自己按「未配置」处理（等价于默认 curated），
     // 避免 `.env` 里写了个空行就把桥侧判据喂成空串。

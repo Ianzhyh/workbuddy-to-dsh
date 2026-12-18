@@ -38,6 +38,41 @@ async function readJsonBody(req, limit = 64 * 1024) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return {}; }
 }
 
+/**
+ * 严格版 JSON 请求体读取（只给对话导入用）：非法 JSON 抛出而不是当成 `{}`。
+ *
+ * 旧实现把解析异常吞成空对象 —— 空 body = 默认全量导入（dryRun:false），
+ * 一个截断/写错的 JSON 请求会直接触发真实的写盘、备份甚至 force 覆盖。
+ */
+async function readStrictJsonObjectBody(req, limit = 64 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) {
+      const err = new Error('request body too large');
+      err.code = 'BODY_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    const err = new Error('invalid JSON body');
+    err.code = 'INVALID_JSON';
+    throw err;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('body must be a JSON object');
+    err.code = 'INVALID_JSON';
+    throw err;
+  }
+  return parsed;
+}
+
 /** 校验"每模型默认参数"：只收认识且合法的字段，其余丢弃。 */
 function sanitizeModelParams(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
@@ -78,6 +113,7 @@ export function createRouteTable(deps) {
   const {
     snapshot, supervisor, consoleSupervisor, client, adapter, paths, provider, log,
     onUpstreamMutation = () => {}, onWritePrefs = () => {}, notifyAdaptersUpdated = () => false,
+    syncBridgeAccountConfig = () => {},
     enableWebSearch = async () => { throw new Error('web search configuration is unavailable'); },
     verifyWebSearch = async () => { throw new Error('web search verification is unavailable'); },
     revertWebSearch = async () => { throw new Error('web search restore is unavailable'); },
@@ -1024,18 +1060,24 @@ export function createRouteTable(deps) {
           const body = await readJsonBody(req);
           const action = String(body?.action || 'status');
           if (action === 'start') {
-            const result = await supervisor.ensure({});
+            syncBridgeAccountConfig();
+            // 用户显式点「启动桥」：即使 autoStart=false 也允许（manual）
+            const result = await supervisor.ensure({ manual: true });
             refreshModelCatalog();
+            onUpstreamMutation();
             return sendJson(res, 200, { ok: result.ok, action, result });
           }
           if (action === 'stop') {
             const result = await supervisor.stop();
             adapter.invalidate();
+            onUpstreamMutation();
             return sendJson(res, 200, { ok: result.ok, action, result });
           }
           if (action === 'restart') {
-            const result = await supervisor.ensure({ restart: true });
+            syncBridgeAccountConfig();
+            const result = await supervisor.ensure({ restart: true, manual: true });
             refreshModelCatalog();
+            onUpstreamMutation();
             return sendJson(res, 200, { ok: result.ok, action, result });
           }
           const probe = await supervisor.probe();
@@ -1216,7 +1258,21 @@ export function createRouteTable(deps) {
           if (importBusy) {
             return sendJson(res, 409, { ok: false, busy: true, error: '已有导入任务在运行，请稍后再试' });
           }
-          const body = await readJsonBody(req);
+          /*
+           * 先占锁、再 await 读体：旧实现的检查在 await 之前、置位在 await 之后，
+           * 两个并发 POST 都能穿过检查，各自跑一遍 importRequest（force 清理会互删目录）。
+           * 读体失败/非法 JSON 也必须释放锁，且不能把非法请求当空 body 触发全量导入。
+           */
+          importBusy = true;
+          let body;
+          try {
+            body = await readStrictJsonObjectBody(req);
+          } catch (error) {
+            importBusy = false;
+            importProgress = { ...importProgress, running: false, finishedAt: Date.now(), current: '' };
+            const status = error?.code === 'BODY_TOO_LARGE' ? 413 : 400;
+            return sendJson(res, status, { ok: false, error: String(error?.message || error) });
+          }
 
           /*
            * 统一走 workbuddy-import.mjs 的 runImportRequest：
@@ -1227,7 +1283,6 @@ export function createRouteTable(deps) {
            * 面板「导入此账号 / 导入此客户端」于是会变成全量导入。集中到共享入口
            * 后两条 HTTP 路由（插件 + 控制台）不会再各写一份而漂移。
            */
-          importBusy = true;
           const controller = new AbortController();
           importProgress = {
             running: true,

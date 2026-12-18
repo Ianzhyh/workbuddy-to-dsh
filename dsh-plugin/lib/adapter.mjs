@@ -16,7 +16,7 @@
  *   - StreamChunk 顺序：block-start → *-delta → block-end，末尾 usage → finish。
  *   - 派发失败必须**以 finish 块收尾**（kind:'error'），不能向调用方抛。
  */
-import { toAdapterModels, isChatModel } from './models.mjs';
+import { toAdapterModel, toAdapterModels, isChatModel } from './models.mjs';
 
 /**
  * 思考强度的档位显示名（id → name）。
@@ -1198,7 +1198,12 @@ export class WorkBuddyAdapter {
     }
     const hit = catalog.find((m) => m && m.id === model);
     if (!hit) return { provider, id: model, name: model };
-    const [mapped] = toAdapterModels([hit], { contextWindows: this.contextWindows });
+    /*
+     * 直接用单模型映射：`toAdapterModels` 会按「官方目录外（official === false）默认不进
+     * dsh 选择器」把未勾选的模型过滤掉 —— 传 `[hit]` 进去得到空数组，这里拿不到元数据
+     * （推理档位/上下文/图片能力全丢，已选中的目录外模型于是被当成普通纯文本模型）。
+     */
+    const mapped = toAdapterModel(hit, { contextWindow: this.contextWindows[hit.id] });
     let levels = Array.isArray(mapped?.reasoningEfforts)
       ? [...mapped.reasoningEfforts]
       : (mapped?.reasoning ? [...FALLBACK_EFFORTS] : []);
@@ -1291,8 +1296,11 @@ export class WorkBuddyAdapter {
     try {
       client = await this.ensureReady();
     } catch (error) {
-      this.onTransportFailure();
-      yield { type: 'finish', reason: { kind: 'error', failure: { message: `本地桥不可用：${error?.message || error} —— ${ERROR_HINTS[CODE.TRANSPORT]}`, code: CODE.TRANSPORT } } };
+      // 桥活着但登录凭据坏了时，ensureReady 会带 code=AUTH —— 别归成 TRANSPORT：
+      // 那会让 dsh 自动重试两次，并提示去重启桥而不是重新登录。
+      const code = error?.code === CODE.AUTH ? CODE.AUTH : CODE.TRANSPORT;
+      if (code === CODE.TRANSPORT) this.onTransportFailure();
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: `本地桥不可用：${error?.message || error} —— ${ERROR_HINTS[code]}`, code } } };
       return;
     }
 

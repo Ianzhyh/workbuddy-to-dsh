@@ -107,6 +107,8 @@ export function parseWorkBuddyRaw(raw, file = '') {
   let title = '';
   let cwd = '';
   const msgs = [];
+  /** WorkBuddy 的 reasoning 行在 user 之后、assistant 之前 —— 先攒着，给紧随其后的 assistant */
+  let pendingReasoning = '';
 
   for (const r of rows) {
     switch (r.type) {
@@ -123,18 +125,38 @@ export function parseWorkBuddyRaw(raw, file = '') {
       case 'message': {
         const text = textOf(r.content);
         if (!text) break;
-        msgs.push({
+        const msg = {
           kind: r.role === 'user' ? 'user' : 'assistant',
           text,
           time: Number(r.timestamp) || Date.now(),
-        });
+        };
+        if (msg.kind === 'assistant' && pendingReasoning) {
+          msg.reasoning = pendingReasoning;
+          pendingReasoning = '';
+        }
+        msgs.push(msg);
         break;
       }
       case 'reasoning': {
         const text = textOf(r.content) || String(r.text || '');
         if (!text) break;
-        const last = [...msgs].reverse().find((m) => m.kind === 'assistant');
-        if (last) last.reasoning = (last.reasoning || '') + text;
+        /*
+         * 行顺序是 message:user → reasoning → message:assistant（每步如此）：
+         * reasoning 属于**紧随其后的** assistant。旧实现挂到"最近一条已出现的
+         * assistant"——那是上一条/上一轮的回答（首轮则直接丢弃）。
+         */
+        if (pendingReasoning) {
+          pendingReasoning = `${pendingReasoning}\n${text}`;
+        } else {
+          /*
+           * 兼容另一种落盘顺序（message:assistant → reasoning）：紧跟在 assistant
+           * 后面的 reasoning 仍归它；只要最后一条是 user（新一轮开始）就攒给下一个
+           * assistant —— 不能越过 user 去挂到上一轮的 assistant 上。
+           */
+          const last = msgs[msgs.length - 1];
+          if (last && last.kind === 'assistant') last.reasoning = (last.reasoning || '') + text;
+          else pendingReasoning = text;
+        }
         break;
       }
       case 'function_call':

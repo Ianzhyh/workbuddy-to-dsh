@@ -376,11 +376,12 @@ export async function saveMediaFile(request, options = {}) {
     // 流式写盘：先写临时文件，成功后再改名，避免半个文件被当成完整产物。
     const partial = `${file}.part`;
     let written = 0;
-    const out = openWrite(partial);
     try {
       const body = response.body;
       if (!body) {
         // 某些 fetch 实现没有 body 流：退回整段读取（此时 content-length 已兜过一次）。
+        // 注意：这条分支不能提前 openWrite(partial) —— 写流没人 end 会泄漏 fd，
+        // 且异步 open('w') 会和 writeFile/rename 竞态（在 rename 之后又建一个空 .part）。
         const buffer = Buffer.from(await response.arrayBuffer());
         if (buffer.length === 0) throw new Error('artifact is empty');
         if (buffer.length > maxBytes) throw new Error(`artifact is too large to save (${buffer.length}B > ${maxBytes}B)`);
@@ -393,7 +394,7 @@ export async function saveMediaFile(request, options = {}) {
           written += chunk.length;
           if (written > maxBytes) source.destroy(new Error(`artifact is too large to save (>${maxBytes}B)`));
         });
-        await pipeline(source, out);
+        await pipeline(source, openWrite(partial));
       }
       if (written === 0) throw new Error('artifact is empty');
       /*

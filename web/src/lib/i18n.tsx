@@ -56,6 +56,8 @@ const UPSTREAM_RULES: Array<[RegExp, string | ((...m: string[]) => string)]> = [
   [/^安装链接已失效：(.+?)（.+?）。重装该 bundle 即可；.+$/, 'Broken install link: $1. Reinstall this bundle if needed; DSH can still start normally.'],
   [/^同机其它用户可能读到本地令牌.+手动修复：(.+)$/, 'Other local users may read the local token. Manual fix: $1'],
   [/^无法读取登录目录：(.+)$/, 'Cannot read login directory: $1'],
+  [/^本地桥未运行，读不到用量上限$/, 'Bridge is not running — cannot read usage limits'],
+  [/^本地桥已启动，但登录凭据异常，读不到用量上限[：:]?(.*)$/, 'Bridge is running but the login credential is invalid — cannot read usage limits$1'],
 ];
 
 const EXTRA_UPSTREAM_REPLACEMENTS: Array<[string, string]> = [

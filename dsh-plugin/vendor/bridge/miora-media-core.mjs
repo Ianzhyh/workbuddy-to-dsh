@@ -760,7 +760,13 @@ async function requestClientTempKey(auth, options) {
         expire_in_seconds: 900,
         temporary: true,
       }),
-      signal: AbortSignal.timeout(options.timeoutMs ?? TEMP_KEY_TIMEOUT_MS),
+      /*
+       * 申请临时 key 的请求恒用 TEMP_KEY_TIMEOUT_MS（10 秒）：
+       * `mioraRequest` 会把提交用的 390 秒 `timeoutMs` 透传进来，旧实现
+       * `options.timeoutMs ?? TEMP_KEY_TIMEOUT_MS` 于是让一个"拿 key"的请求
+       * 白挂 6.5 分钟（上游卡住时迟迟报不出错）。
+       */
+      signal: AbortSignal.timeout(TEMP_KEY_TIMEOUT_MS),
     });
   } catch (err) {
     throw new MioraMediaError(

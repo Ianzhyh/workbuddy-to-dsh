@@ -38,8 +38,8 @@ test('回执里明确指示调用 present', () => {
   // present 按 Session 工作目录解析 → 默认目录下必须给相对路径
   assert.match(source, /const presentBase = artifactTarget\.relativeToWorkspace \? ARTIFACT_DIR : artifactTarget\.dir/,
     'present 的路径基准要跟落盘目录一致');
-  assert.match(source, /path: join\(presentBase, basename\(item\.path\)\)/,
-    'present 的 path 应用相对路径，才能被 Session 工作目录解析');
+  assert.match(source, /path: explicit \? item\.path : join\(presentBase, basename\(item\.path\)\)/,
+    '默认目录用相对路径；给了 save_to 时必须用实际落盘路径（否则 present 找不到文件）');
 });
 
 test('落盘能力真实可用（走 saveMediaFile 的真实下载路径）', async () => {

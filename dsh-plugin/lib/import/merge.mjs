@@ -3,8 +3,8 @@
  * 同 id 冲突副本隔离到 `import-backups/merge/`，只删除实际搬空的源目录。
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { dshSessionsDir, encodeSegment, mangleCwd } from './paths.mjs';
 import { sessionFilesInDir } from './backup.mjs';
 import { readZstdFrames } from './zstd.mjs';
@@ -26,6 +26,12 @@ function sameDirNameExact(a, b) {
 /** 读会话日志文件的 header（第一行）；损坏/非 zstd 返回 null。 */
 function readSessionHeaderFromFile(file) {
   try {
+    if (/\.jsonl$/i.test(file)) {
+      const first = readFileSync(file, 'utf8').split('\n').find((line) => line.trim());
+      const header = first ? JSON.parse(first) : null;
+      if (header && header.type === 'session' && typeof header.id === 'string' && header.id) return header;
+      return null;
+    }
     const rows = readZstdFrames(file);
     const header = rows[0];
     if (header && header.type === 'session' && typeof header.id === 'string' && header.id) return header;
@@ -46,7 +52,15 @@ function listSessionSubdirs(projectDir) {
     if (!sub.isDirectory()) continue;
     const dir = join(projectDir, sub.name);
     const files = sessionFilesInDir(dir);
-    const file = files.find((f) => /^session\.v4\.jsonl\.zstd$/.test(f)) || files[0] || '';
+    /*
+     * 选最高版本日志（v4 优先，压缩与非压缩都认）：sessionFilesInDir 返回的是**绝对路径**，
+     * 旧实现拿 `^session\.v4\.jsonl\.zstd$` 直接匹配绝对路径永远不命中，退化成 readdir
+     * 顺序的 files[0]（通常先取到旧代日志）；纯 jsonl 会话也会因读不了 header 被跳过。
+     */
+    const file = files.find((f) => /^session\.v4\.jsonl\.zstd$/i.test(basename(f)))
+      || files.find((f) => /^session\.v4\.jsonl$/i.test(basename(f)))
+      || files.find((f) => /^session\.v4\./i.test(basename(f)))
+      || files[0] || '';
     out.push({ sid: sub.name, dir, file, header: file ? readSessionHeaderFromFile(file) : null });
   }
   return out;

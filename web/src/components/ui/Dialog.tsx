@@ -208,6 +208,8 @@ export const DialogProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       placeholder={modal.opts.placeholder || ''}
                       onChange={(e) => setInputVal(e.target.value)}
                       onKeyDown={(e) => {
+                        // 中文输入法组词阶段的 Enter 只是选候选词
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           closeOk();

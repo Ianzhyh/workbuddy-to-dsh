@@ -210,7 +210,12 @@ async function describeArtifacts({ urls, kind, id, saveTo, mimeType, signal }) {
      * 直接给绝对路径。
      */
     lines.push('present({ files: ' + JSON.stringify(saved.map((item) => ({
-      path: join(presentBase, basename(item.path)),
+      /*
+       * 给了 save_to：present 必须指向**实际落盘路径**（item.path 是绝对路径）。
+       * 旧实现不管 explicit，永远用默认产物目录拼路径 —— 文件其实存在 save_to 里，
+       * present 却去 workbuddy-artifacts 找，成品在对话里显示不出来。
+       */
+      path: explicit ? item.path : join(presentBase, basename(item.path)),
       description: noun + '（WorkBuddy 生成）',
     }))) + ' })');
     lines.push(Q + Q + Q);
@@ -382,7 +387,12 @@ function mediaMimeType(resultFiles) {
  * @param {(line: string) => void} deps.log
  */
 export function createTools(deps) {
-  const { snapshot, supervisor, consoleSupervisor, client, adapter } = deps;
+  const {
+    snapshot, supervisor, consoleSupervisor, client, adapter,
+    syncBridgeAccountConfig = () => {},
+    onBridgeChanged = () => {},
+    onUpstreamMutation = () => {},
+  } = deps;
 
   const statusTool = textTool({
     name: 'workbuddy_status',
@@ -602,7 +612,13 @@ export function createTools(deps) {
       const status = result?.status || {};
       const lines = [];
       if (claim) {
-        lines.push(result?.ok === false ? `签到失败：${result.error || '未知原因'}` : '已尝试领取今日签到。');
+        if (result?.ok !== false) {
+          lines.push('已尝试领取今日签到。');
+          // 领取成功会改变积分/签到状态：与路由入口一样立刻作废插件侧缓存
+          onUpstreamMutation();
+        } else {
+          lines.push(`签到失败：${result.error || '未知原因'}`);
+        }
       }
       lines.push(`今日：${status.todayCheckedIn ? '已签到' : '未签到'}${typeof status.todayCredit === 'number' ? `（今日获得 ${status.todayCredit}）` : ''}`);
       if (typeof status.streakDays === 'number') lines.push(`连续签到：${status.streakDays} 天`);
@@ -840,7 +856,7 @@ export function createTools(deps) {
         save_to: {
           type: 'string',
           description: '可选：绝对路径（目录或完整文件名）。给定时把产物下载到本地并返回文件路径，'
-            + '目录会自动创建；不给则只返回签名 URL',
+            + '目录会自动创建；不给则默认保存到工作区的 workbuddy-artifacts/ 目录。',
         },
       },
       required: ['id'],
@@ -1055,7 +1071,7 @@ export function createTools(deps) {
         save_to: {
           type: 'string',
           description: '可选：绝对路径（目录或完整文件名）。给定时把产物下载到本地并返回文件路径，'
-            + '目录会自动创建；不给则只返回签名 URL',
+            + '目录会自动创建；不给则默认保存到工作区的 workbuddy-artifacts/ 目录。',
         },
       },
       required: ['id'],
@@ -1153,15 +1169,19 @@ export function createTools(deps) {
       }
       if (action === 'stop') {
         const result = await supervisor.stop(exec?.signal);
+        onBridgeChanged({ warmup: false });
         return result.ok ? (result.stopped ? '已停止桥。' : '桥本来就没在运行。') : `停止失败：${result.error}`;
       }
       if (action === 'restart') {
-        const result = await supervisor.ensure({ restart: true, signal: exec?.signal });
-        adapter.invalidate();
+        syncBridgeAccountConfig();
+        // agent / 用户显式发起的启动/重启：即使 autoStart=false 也允许（manual）
+        const result = await supervisor.ensure({ restart: true, signal: exec?.signal, manual: true });
+        onBridgeChanged({ warmup: result.ok });
         return result.ok ? `桥已重启：pid ${result.health?.pid}，地址 ${supervisor.baseUrl}/v1` : `重启失败：${result.error}`;
       }
-      const result = await supervisor.ensure({ signal: exec?.signal });
-      adapter.invalidate();
+      syncBridgeAccountConfig();
+      const result = await supervisor.ensure({ signal: exec?.signal, manual: true });
+      onBridgeChanged({ warmup: result.ok });
       return result.ok
         ? `桥已就绪${result.reused ? '（复用已在运行的实例）' : '（新拉起）'}：pid ${result.health?.pid}，地址 ${supervisor.baseUrl}/v1`
         : `启动失败：${result.error}`;
@@ -1310,15 +1330,28 @@ export function createTools(deps) {
           lines.push('');
           lines.push(`  保留：${g.target}（${g.targetSessions} 个会话）`);
           for (const s of g.sources) {
-            const what = s.action === 'remove-empty' ? '空目录，删除'
-              : s.action === 'rename' ? `会话 ${s.session} 重名，另存为 ${s.to}`
-                : `会话 ${s.session} 移入`;
+            /*
+             * 按 merge.mjs 现在的 action 枚举渲染（旧代码只认 remove-empty 与已不存在的
+             * rename，隔离/跳过全被显示成「移入」）：
+             *   move / quarantine / skip-invalid / skip-error / skip-nonempty / remove-empty
+             */
+            let what;
+            if (s.action === 'remove-empty') what = '空目录，删除';
+            else if (s.action === 'skip-nonempty') what = '目录里还有其它文件，保留不动';
+            else if (s.action === 'quarantine') what = `会话 ${s.session} 同 id 冲突，已隔离到 ${s.to}`;
+            else if (s.action === 'skip-invalid' || s.action === 'skip-error') {
+              what = `会话 ${s.session || '(整组)'} 已跳过（${s.reason || '不满足合并条件'}）`;
+            } else if (s.action === 'move') what = `会话 ${s.session} 移入`;
+            else what = `会话 ${s.session || '?'}（${s.action}）`;
             lines.push(`  合并：${s.name} → ${what}`);
           }
         }
         if (!args?.dryRun) {
           lines.push('');
-          lines.push(`合计：移动 ${result.moved}，重命名 ${result.renamed}，删除空目录 ${result.removed}。`);
+          lines.push(
+            `合计：移动 ${result.moved}，隔离 ${result.quarantined ?? 0}，跳过 ${result.skipped ?? 0}，`
+            + `重命名 ${result.renamed ?? 0}，删除空目录 ${result.removed}。`,
+          );
           lines.push('**重启 dsh 之后**会话列表才会更新。');
         }
         return lines.join('\n');

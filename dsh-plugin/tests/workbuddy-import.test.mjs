@@ -116,6 +116,29 @@ test('readWorkBuddySession：reasoning 挂到最近的 assistant，不单独占�
   }
 });
 
+test('readWorkBuddySession：真实落盘顺序 user → reasoning → assistant，reasoning 归紧随其后的回答', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-reason-order-'));
+  try {
+    const f = join(dir, 'sess.jsonl');
+    writeFileSync(f, [
+      JSON.stringify({ type: 'message', role: 'user', timestamp: 1000, content: [{ type: 'input_text', text: 'Q1' }] }),
+      JSON.stringify({ type: 'reasoning', timestamp: 1100, content: [{ type: 'text', text: '想一' }] }),
+      JSON.stringify({ type: 'message', role: 'assistant', timestamp: 1200, content: [{ type: 'output_text', text: 'A1' }] }),
+      JSON.stringify({ type: 'message', role: 'user', timestamp: 2000, content: [{ type: 'input_text', text: 'Q2' }] }),
+      JSON.stringify({ type: 'reasoning', timestamp: 2100, content: [{ type: 'text', text: '想二' }] }),
+      JSON.stringify({ type: 'message', role: 'assistant', timestamp: 2200, content: [{ type: 'output_text', text: 'A2' }] }),
+    ].join('\n'));
+    const s = mod.readWorkBuddySession(f);
+    assert.equal(s.msgs.length, 4);
+    assert.equal(s.msgs[1].text, 'A1');
+    assert.equal(s.msgs[1].reasoning, '想一', '首轮 reasoning 不能丢，也不能挂到上一条');
+    assert.equal(s.msgs[3].text, 'A2');
+    assert.equal(s.msgs[3].reasoning, '想二', '第二轮 reasoning 属于 A2 而不是上一轮的 A1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('readWorkBuddySession：图片块变成 [图片] 占位', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-img-'));
   try {
@@ -762,6 +785,25 @@ test('parseQoderSession：按 active-leaf 剪枝活动分支，thinking 变 reas
   assert.equal(a1.reasoning, '先想想', 'thinking 块应映射为 reasoning');
   assert.equal(r.msgs[3].isError, true, 'tool_result.is_error 应保留为 isError');
   assert.equal(r.msgs[4].text, '活动结尾');
+  assert.ok(!JSON.stringify(r.msgs).includes('废弃分支'), '废弃分支不能进入解析结果');
+});
+
+test('parseQoderSession：parentUuid 链里夹着 attachment / leaf 指向非消息行时，历史不能丢', () => {
+  const rows = [
+    { type: 'user', uuid: 'u1', timestamp: '2026-01-01T00:00:00Z', cwd: 'E:\\x', message: { role: 'user', content: [{ type: 'text', text: '第一条问题' }] } },
+    { type: 'attachment', uuid: 'att1', parentUuid: 'u1', timestamp: '2026-01-01T00:00:00Z' },
+    { type: 'assistant', uuid: 'a1', parentUuid: 'att1', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', content: [{ type: 'text', text: '第一条回答' }] } },
+    { type: 'system', uuid: 'sys1', parentUuid: 'a1', timestamp: '2026-01-01T00:00:02Z' },
+    { type: 'user', uuid: 'u2', parentUuid: 'sys1', timestamp: '2026-01-01T00:00:03Z', message: { role: 'user', content: [{ type: 'text', text: '第二条问题' }] } },
+    // 废弃分支（不在活动链上）
+    { type: 'assistant', uuid: 'a_bad', parentUuid: 'sys1', timestamp: '2026-01-01T00:00:04Z', message: { role: 'assistant', content: [{ type: 'text', text: '废弃分支' }] } },
+    // 活动叶指向一个 attachment 行（而不是消息行）
+    { type: 'attachment', uuid: 'att2', parentUuid: 'u2', timestamp: '2026-01-01T00:00:05Z' },
+    { type: 'active-leaf', leafUuid: 'att2', timestamp: 1 },
+  ];
+  const r = parsers.parseQoderSession(rows.map((x) => JSON.stringify(x)).join('\n'));
+  assert.deepEqual(r.msgs.map((m) => m.text), ['第一条问题', '第一条回答', '第二条问题'],
+    '夹着 attachment / system 的中间节点必须能穿过；active-leaf 指向非消息行也要走图回溯');
   assert.ok(!JSON.stringify(r.msgs).includes('废弃分支'), '废弃分支不能进入解析结果');
 });
 

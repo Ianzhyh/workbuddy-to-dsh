@@ -10,8 +10,13 @@ import {
   Users,
 } from 'lucide-react';
 import { useI18n } from '../../lib/i18n';
+import { api } from '../../lib/api';
 import { useDialog } from '../ui/Dialog';
 import { Panel, SkeletonBlock } from '../ui/Panel';
+
+/** 盘点/导入超时（与插件面板一致：冷盘点/批量导入可能远超默认 20 秒）。 */
+const IMPORT_SCAN_TIMEOUT_MS = 180_000;
+const IMPORT_RUN_TIMEOUT_MS = 15 * 60_000;
 
 /* ───────────────── 类型 ───────────────── */
 
@@ -154,10 +159,14 @@ export function ImportPanel() {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/import');
-      const json = (await res.json()) as ImportIndex;
+      /*
+       * 必须走 `api()`：服务端对 `/api/import` 的 GET/POST 都要求面板头
+       * `x-workbuddy-panel: 1`（防止同机网页/跨站简单请求触发导入或读会话清单）。
+       * 旧实现用裸 fetch，POST 一律 403（导入/合并整块功能不可用），GET 也会被挡。
+       */
+      const json = await api<ImportIndex>('/api/import', { timeoutMs: IMPORT_SCAN_TIMEOUT_MS });
       if (json?.ok) setData(json);
-      else setError(json?.error || `HTTP ${res.status}`);
+      else setError(json?.error || `HTTP ${json._status ?? ''}`);
     } catch (e) {
       setError(String((e as Error)?.message || e));
     } finally {
@@ -244,12 +253,12 @@ export function ImportPanel() {
   );
 
   const postImport = async (body: Record<string, unknown>): Promise<ImportResult> => {
-    const res = await fetch('/api/import', {
+    return api<ImportResult>('/api/import', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
+      timeoutMs: IMPORT_RUN_TIMEOUT_MS,
     });
-    return (await res.json()) as ImportResult;
   };
 
   const runImport = async (body: Record<string, unknown>) => {

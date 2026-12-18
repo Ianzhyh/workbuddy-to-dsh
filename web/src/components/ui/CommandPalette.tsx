@@ -144,6 +144,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         e.preventDefault();
         setActiveIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
       } else if (e.key === 'Enter') {
+        // 输入法组词阶段按 Enter 是选词，不能顺手执行命令
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         runItem(filtered[activeIdx]);
       }

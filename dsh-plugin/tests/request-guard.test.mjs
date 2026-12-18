@@ -92,6 +92,7 @@ test('轮询在途排队、登录 poll 去重 / 晚到响应守卫', () => {
 
 test('超时文案明确、默认 20 秒，不把 TimeoutError 原样甩给用户', () => {
   assert.match(CLIENT, /const REQUEST_TIMEOUT_MS = 20_000/);
-  assert.ok(CLIENT.includes('请求超时（${Math.round(REQUEST_TIMEOUT_MS / 1000)} 秒）'));
+  // 秒数跟随本次请求实际用的超时预算（默认 REQUEST_TIMEOUT_MS=20 秒，长超时请求报真实秒数）
+  assert.ok(CLIENT.includes('请求超时（${Math.round((Number(timeoutMs) || REQUEST_TIMEOUT_MS) / 1000)} 秒）'));
   assert.ok(DASHBOARD.includes('请求超时（${Math.round(API_TIMEOUT_MS / 1000)} 秒）'));
 });

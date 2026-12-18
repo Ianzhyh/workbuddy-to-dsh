@@ -35,7 +35,17 @@ $NodeExe     = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 if (-not $NodeExe) { $NodeExe = Join-Path $env:ProgramFiles 'nodejs\node.exe' }
 $Actions     = Join-Path $Root 'tools\tray-actions.mjs'
 $Launcher    = Join-Path $Root 'tools\launch-detached.mjs'
-$Url         = 'http://127.0.0.1:8792/'
+# 控制台 / 桥端口跟随 .env（DASHBOARD_PORT / WORKBUDDY_PORT），默认 8792 / 8790
+$DashboardPort = 8792
+$BridgePort    = 8790
+$EnvFile = Join-Path $Root '.env'
+if (Test-Path -LiteralPath $EnvFile) {
+  foreach ($line in Get-Content -LiteralPath $EnvFile -ErrorAction SilentlyContinue) {
+    if ($line -match '^\s*(?:export\s+)?DASHBOARD_PORT\s*=\s*"?(\d+)"?\s*$') { $DashboardPort = [int]$Matches[1] }
+    if ($line -match '^\s*(?:export\s+)?WORKBUDDY_PORT\s*=\s*"?(\d+)"?\s*$') { $BridgePort = [int]$Matches[1] }
+  }
+}
+$Url         = "http://127.0.0.1:$DashboardPort/"
 
 Add-Type -TypeDefinition @'
 using System;
@@ -173,7 +183,7 @@ function Test-PortFast([int]$port) {
   } catch { return $false }
   finally { $c.Close() }
 }
-function Test-Server { return (Test-PortFast 8792) }
+function Test-Server { return (Test-PortFast $DashboardPort) }
 
 function Get-PortOwner([int]$port) {
   try {
@@ -191,7 +201,7 @@ function Start-Server {
 }
 function Stop-Server {
   # Ports identify the exact console/bridge PIDs without scanning processes.
-  foreach ($port in 8792, 8790) {
+  foreach ($port in $DashboardPort, $BridgePort) {
     $owner = Get-PortOwner $port
     if ($owner -gt 0 -and $owner -ne $PID) {
       Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
@@ -328,8 +338,8 @@ $itemStop2 = $script:itemStatus.DropDown.Items.Add('停止服务')
 $itemStop2.add_Click({ Stop-Server })
 
 function Update-StatusItems {
-  $srvUp = Test-PortFast 8792
-  $brUp  = Test-PortFast 8790
+  $srvUp = Test-PortFast $DashboardPort
+  $brUp  = Test-PortFast $BridgePort
   if ($srvUp -and $brUp) {
     $script:itemStatus.Text = '服务状态  [运行中]'
   } elseif (-not $srvUp -and -not $brUp) {
@@ -337,9 +347,9 @@ function Update-StatusItems {
   } else {
     $script:itemStatus.Text = '服务状态  [部分停止]'
   }
-  if ($srvUp) { $script:itemConsole.Text = '控制台服务  运行中 (8792)' }
+  if ($srvUp) { $script:itemConsole.Text = "控制台服务  运行中 ($DashboardPort)" }
   else { $script:itemConsole.Text = '控制台服务  已停止' }
-  if ($brUp) { $script:itemBridge.Text = 'API 桥  运行中 (8790)' }
+  if ($brUp) { $script:itemBridge.Text = "API 桥  运行中 ($BridgePort)" }
   else { $script:itemBridge.Text = 'API 桥  已停止' }
 }
 

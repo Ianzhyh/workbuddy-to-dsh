@@ -107,12 +107,13 @@
     var actions = document.createElement('div');
     actions.className = 'wb-actions';
 
-    function mkBtn(label, cls, handler) {
+    function mkBtn(label, cls, handler, once) {
       var b = document.createElement('button');
       b.type = 'button';
       b.textContent = label;
       if (cls) b.className = cls;
-      b.addEventListener('click', handler, { once: true });
+      if (once === false) b.addEventListener('click', handler);
+      else b.addEventListener('click', handler, { once: true });
       return b;
     }
 
@@ -135,9 +136,10 @@
           throw new Error((body && body.error) || ('HTTP ' + r.status));
         });
       }).catch(function () {
+        // 监听器不能是 once：失败后重新启用按钮时还得能再点一次重试
         ack.disabled = false;
       });
-    });
+    }, false);
 
     var view = mkBtn('查看提交', 'wb-primary', function () {
       dismissSession(sha);

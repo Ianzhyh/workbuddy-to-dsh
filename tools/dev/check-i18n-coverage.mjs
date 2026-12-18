@@ -28,8 +28,8 @@
  * 名单里的条数只说明「嫌疑」，不说明「缺陷」：注释、日志、上游数据也会进来。
  * 判断单条真伪用 `--why`，别靠猜。
  */
-import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -62,6 +62,22 @@ for (let i = 0; i < argv.length; i += 1) {
   if (argv[i].startsWith('--')) continue;
   positional.push(argv[i]);
 }
+// ── 新版控制台（web/src，React）分支 ───────────────────────────────────
+/*
+ * 控制台界面在 2026-11 重写为 web/src 下的 React + TSX：
+ *   - 界面文案改成内联双语 `t('中文', 'English')`（不再有全局 I18N_EN / I18N_RULES_EN 表）；
+ *   - 服务端/上游字符串仍由 `translateUpstream` + 四张表翻译（web/src/lib/i18n.tsx）。
+ * 旧的「从 index.html 切 I18N_RULES_EN 表」逻辑在打包压缩后的新页面上找不到标记、直接抛错，
+ * 所以默认目标（没给文件，或给的是打包产物 dashboard/public/index.html）改走这里：
+ * 从 web/src 抽中文字面量，逐条判断是否已被翻译覆盖，列出嫌疑名单。
+ * 显式传其它文件（如 dsh-plugin/lib/client.js）仍走下面的旧逻辑。
+ */
+const consoleTarget = !positional[0] || /dashboard[\\/]public[\\/]index\.html$/i.test(positional[0]);
+if (consoleTarget) {
+  runConsoleSourceCheck({ checkStrings, whyArg });
+  process.exit(0);
+}
+
 const file = positional[0] ? resolve(process.cwd(), positional[0]) : join(ROOT, 'dashboard', 'public', 'index.html');
 const src = readFileSync(file, 'utf8');
 
@@ -497,3 +513,242 @@ console.log(`    要人工判断它是不是「用户能看到的界面文案」
  * 它是**新增文案时的自查**（写完新串立刻跑一下，看它有没有进词条表）。
  */
 console.log('    （人工过一遍的结论见源码末尾注释：这份清单里的多数条目属预期，不是漏翻列表）');
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * 新版控制台（web/src）源码侧漏翻检查
+ *
+ * 词条/规则直接切自 web/src/lib/i18n.tsx 并求值（与运行时同一份，不会漂移）。
+ * 对 web/src 下每个 .ts/.tsx 文件：
+ *   1. 扫出所有含中文的字符串字面量（跳过注释行）；
+ *   2. 判定它是否已被翻译覆盖：
+ *      a. 它是 `t('中文', 'English')` 调用的第一参数且第二参数是非空字面量；
+ *         （嵌套在模板字符串 `${t(...)}` 里的按外层模板规则处理）
+ *      b. `translateUpstream` 的词条 / 规则 / 专有名词表能翻它；
+ *      c. 模板字符串：去掉 `${...}` 表达式后的静态部分无中文（或可翻）；
+ *      d. 同一行里有 `zh...: '…'` 与 `en...: '…'` 成对（如 EFFORT_LABELS / QUICK_PROMPTS）；
+ *   3. 没覆盖的进嫌疑名单（分诊工具，不是门禁：数据、语言切换文案等也会出现）。
+ * ───────────────────────────────────────────────────────────────────────── */
+function runConsoleSourceCheck({ checkStrings: asks = [], whyArg: why = '' } = {}) {
+  const SRC_ROOT = join(ROOT, 'web', 'src');
+  const I18N_FILE = join(SRC_ROOT, 'lib', 'i18n.tsx');
+
+  const sliceFrom = (text, marker) => {
+    const i = text.indexOf(marker);
+    if (i < 0) throw new Error(`找不到 ${marker}（${I18N_FILE}）`);
+    /*
+     * 开括号就是 marker 最后一个字符（`… = {` / `… = [`）：
+     * 不能从 marker 开头找 `[` —— 类型标注 `Array<[RegExp, …]>` 里的那个 `[` 会先被命中。
+     */
+    const openChar = marker.trim().slice(-1);
+    const openIdx = text.indexOf(openChar, i + marker.length - 1);
+    const open = text[openIdx];
+    const close = open === '{' ? '}' : ']';
+    let depth = 0;
+    let inStr = null;
+    for (let k = openIdx; k < text.length; k += 1) {
+      const c = text[k];
+      if (inStr) {
+        if (c === '\\') { k += 1; continue; }
+        if (c === inStr) inStr = null;
+        continue;
+      }
+      if (c === "'" || c === '"' || c === '`') { inStr = c; continue; }
+      if (c === '/' && text[k + 1] === '/') { while (k < text.length && text[k] !== '\n') k += 1; continue; }
+      if (c === open) depth += 1;
+      else if (c === close) { depth -= 1; if (depth === 0) return text.slice(openIdx, k + 1); }
+    }
+    throw new Error(`切不出 ${marker} 的块`);
+  };
+
+  const i18nSrc = readFileSync(I18N_FILE, 'utf8');
+  const terms = new Function(`return (${sliceFrom(i18nSrc, 'const DEFAULT_TERMS: Record<string, string> = {')})`)();
+  const exact = new Function(`return (${sliceFrom(i18nSrc, 'const UPSTREAM_EXACT: Record<string, string> = {')})`)();
+  const rules = new Function(`return (${sliceFrom(i18nSrc, 'const UPSTREAM_RULES: Array<[RegExp, string | ((...m: string[]) => string)]> = [')})`)();
+  const extras = new Function(`return (${sliceFrom(i18nSrc, 'const EXTRA_UPSTREAM_REPLACEMENTS: Array<[string, string]> = [')})`)();
+
+  // 与 web/src/lib/i18n.tsx 的 translateUpstream 同一套判据
+  const translate = (text) => {
+    const s = String(text == null ? '' : text).trim();
+    if (!s) return '';
+    if (exact[s]) return exact[s];
+    let out = s;
+    for (const [re, rep] of rules) {
+      if (re.test(out)) {
+        out = out.replace(re, rep);
+        break;
+      }
+    }
+    for (const [zh, en] of Object.entries(terms)) if (out.includes(zh)) out = out.split(zh).join(en);
+    for (const [zh, en] of extras) if (out.includes(zh)) out = out.split(zh).join(en);
+    return out;
+  };
+
+  if (asks.length) {
+    for (const s of asks) {
+      const out = translate(s);
+      console.log(`${out === s ? '✗ 翻不动' : '✓ 能翻  '}  ${JSON.stringify(s)}`);
+      if (out !== s) console.log(`             → ${JSON.stringify(out)}`);
+    }
+    return;
+  }
+  if (why) {
+    const out = translate(why);
+    console.log(`上游翻译表：${out === why ? '（无匹配，不翻）' : JSON.stringify(out)}`);
+    return;
+  }
+
+  const CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+  const LIT_RE = /'([^'\\]*(?:\\.[^'\\]*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|`([^`\\]*(?:\\.[^`\\]*)*)`/g;
+  const unescapeLit = (s) => s
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\'/g, "'")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\');
+  const stripTemplateExprs = (s) => {
+    let out = '';
+    for (let i = 0; i < s.length; i += 1) {
+      if (s[i] === '$' && s[i + 1] === '{') {
+        let depth = 1;
+        let k = i + 2;
+        while (k < s.length && depth > 0) {
+          if (s[k] === '{') depth += 1;
+          else if (s[k] === '}') depth -= 1;
+          k += 1;
+        }
+        i = k - 1;
+        continue;
+      }
+      out += s[i];
+    }
+    return out;
+  };
+  /** 从 pos 起读一个字面量；模板串会跳过 `${...}` 嵌套。 */
+  const readLiteralAt = (text, pos) => {
+    let i = pos;
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    const q = text[i];
+    if (q !== "'" && q !== '"' && q !== '`') return null;
+    const start = i;
+    i += 1;
+    if (q !== '`') {
+      while (i < text.length) {
+        const c = text[i];
+        if (c === '\\') { i += 2; continue; }
+        if (c === q) {
+          const end = i + 1;
+          const after = /^\s*,/.exec(text.slice(end));
+          return { start, end, inner: text.slice(start + 1, i), quote: q, followedByComma: Boolean(after), after: after ? end + after[0].length : null };
+        }
+        i += 1;
+      }
+      return null;
+    }
+    let depth = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '\\') { i += 2; continue; }
+      if (depth === 0 && c === '`') {
+        const end = i + 1;
+        const after = /^\s*,/.exec(text.slice(end));
+        return { start, end, inner: text.slice(start + 1, i), quote: q, followedByComma: Boolean(after), after: after ? end + after[0].length : null };
+      }
+      if (c === '$' && text[i + 1] === '{') { depth += 1; i += 2; continue; }
+      if (depth > 0) {
+        if (c === '{') depth += 1;
+        else if (c === '}') depth -= 1;
+        i += 1;
+        continue;
+      }
+      i += 1;
+    }
+    return null;
+  };
+  const scanTCalls = (text) => {
+    const spans = [];
+    const re = /(^|[^A-Za-z0-9_$.])t\(\s*/g;
+    let m;
+    while ((m = re.exec(text))) {
+      const start = m.index + m[0].length;
+      const first = readLiteralAt(text, start);
+      if (!first || !first.followedByComma || first.after == null) continue;
+      const second = readLiteralAt(text, first.after);
+      if (!second || !second.inner.trim()) continue;
+      spans.push([first.start, first.end]);
+    }
+    return spans;
+  };
+
+  const walk = (dir, out = []) => {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      if (statSync(full).isDirectory()) { walk(full, out); continue; }
+      if (/\.(ts|tsx)$/.test(name)) out.push(full);
+    }
+    return out;
+  };
+
+  const files = walk(SRC_ROOT).filter((f) => f !== I18N_FILE);
+  let literalCount = 0;
+  const suspects = new Map();
+  for (const path of files) {
+    const text = readFileSync(path, 'utf8');
+    const lines = text.split('\n');
+    const lineStarts = [];
+    { let off = 0; for (const l of lines) { lineStarts.push(off); off += l.length + 1; } }
+    const lineOf = (abs) => {
+      let lo = 0; let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid] <= abs) lo = mid; else hi = mid - 1;
+      }
+      return lo;
+    };
+    const tSpans = scanTCalls(text);
+    LIT_RE.lastIndex = 0;
+    let m;
+    while ((m = LIT_RE.exec(text))) {
+      const rawVal = m[1] ?? m[2] ?? m[3];
+      if (rawVal == null || !CJK_RE.test(rawVal)) continue;
+      const startAbs = m.index;
+      const lineIdx = lineOf(startAbs);
+      const lineText = lines[lineIdx] || '';
+      const lineLocal = startAbs - lineStarts[lineIdx];
+      const beforeOnLine = lineText.slice(0, lineLocal);
+      // 注释行（与旧检查同款启发式）
+      if (/^\s*(\/\/|\*|\/\*)/.test(lineText)) continue;
+      // 行尾注释里的字面量：该行在它之前出现了 `//`（且不是 URL）
+      if (/\/\/[^'"`]*$/.test(beforeOnLine)) continue;
+      literalCount += 1;
+      const val = unescapeLit(rawVal);
+      let covered = false;
+      // a. t('中文', 'English') 第一参数
+      if (tSpans.some(([a, b]) => startAbs >= a && startAbs < b)) covered = true;
+      // b. 上游翻译表能翻
+      if (!covered && translate(val) !== val.trim()) covered = true;
+      // c. 模板字符串：静态部分无中文（或可翻）
+      if (!covered && m[3] != null) {
+        const staticPart = stripTemplateExprs(val);
+        if (!CJK_RE.test(staticPart) || translate(staticPart) !== staticPart.trim()) covered = true;
+      }
+      // d. 同一行 zh/en 成对（EFFORT_LABELS / QUICK_PROMPTS 这类）
+      if (!covered && m[3] == null) {
+        const keyMatch = /([A-Za-z_$][\w$]*)\s*:\s*$/.exec(beforeOnLine);
+        if (keyMatch && /^zh/i.test(keyMatch[1]) && /\ben[A-Za-z0-9_$]*\s*:\s*['"`]/.test(lineText)) covered = true;
+      }
+      if (covered) continue;
+      const rel = relative(ROOT, path).replace(/\\/g, '/');
+      const key = `${rel}:${lineIdx + 1}:${val}`;
+      if (!suspects.has(key)) suspects.set(key, { rel, line: lineIdx + 1, val: val.replace(/\s+/g, ' ').trim() });
+    }
+  }
+
+  console.log(`新版控制台（web/src）：扫描 ${files.length} 个文件，含中文字面量 ${literalCount} 条，嫌疑 ${suspects.size} 条：\n`);
+  for (const s of suspects.values()) {
+    console.log(`  ${s.rel}:${s.line}  ${JSON.stringify(s.val).slice(0, 110)}`);
+  }
+  console.log('\n注：嫌疑 ≠ 一定是漏翻 —— 数据样本、语言切换文案（"中文"/"切换语言 / Switch language"）、');
+  console.log('    以及传给 translateUpstream 之外的运行时拼接也可能出现在这里。');
+  console.log('    英文模式下**实际渲染**的中文由 npm run test:ui i18n 与面板验收兜底。');
+}

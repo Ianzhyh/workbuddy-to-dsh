@@ -51,7 +51,14 @@ export function parseQoderSession(raw) {
   let cwd = '';
   let title = '';
   const timeline = [];
-  const nodes = new Map(); // uuid → timeline 项（同一对象引用）
+  /*
+   * 分支回溯必须走**所有带 uuid 的行**，不能只走 user/assistant：
+   * Qoder 的 parentUuid 链里常夹着 attachment / system 等行（根节点、active-leaf
+   * 也可能指向它们）。只给消息行建图的话，回溯一撞到中间节点就停 —— 它之前的
+   * 全部历史被丢掉（本机 200 个有 active-leaf 的会话里 55 个受影响）；leaf 不是
+   * 消息行时更会整体回退线性顺序，把已 rewind 的废弃分支全导进来。
+   */
+  const allNodes = new Map(); // uuid → 任意带 uuid 的原始行
   let lastLeaf = '';
 
   for (const line of raw.split('\n')) {
@@ -63,6 +70,7 @@ export function parseQoderSession(raw) {
       continue;
     }
     if (o.cwd && !cwd) cwd = o.cwd;
+    if (o.uuid) allNodes.set(String(o.uuid), o);
 
     if (o.type === 'custom-title' || o.type === 'title') {
       if (o.title || o.customTitle) title = String(o.title || o.customTitle);
@@ -74,22 +82,20 @@ export function parseQoderSession(raw) {
     }
     if (o.type !== 'user' && o.type !== 'assistant') continue;
 
-    const item = { raw: o };
-    timeline.push(item);
-    if (o.uuid) nodes.set(String(o.uuid), item);
+    timeline.push({ raw: o });
   }
 
   /* 活动分支剪枝：最后一个 active-leaf 能解析时，沿 parentUuid 回溯成根→叶顺序。 */
   let ordered = timeline;
-  if (lastLeaf && nodes.has(lastLeaf)) {
+  if (lastLeaf && allNodes.has(lastLeaf)) {
     const chain = [];
     const seen = new Set();
     let cursor = lastLeaf;
-    while (cursor && nodes.has(cursor) && !seen.has(cursor)) {
+    while (cursor && allNodes.has(cursor) && !seen.has(cursor)) {
       seen.add(cursor);
-      const item = nodes.get(cursor);
-      chain.push(item);
-      cursor = item.raw.parentUuid ? String(item.raw.parentUuid) : '';
+      const row = allNodes.get(cursor);
+      if (row.type === 'user' || row.type === 'assistant') chain.push({ raw: row });
+      cursor = row.parentUuid ? String(row.parentUuid) : '';
     }
     if (chain.length) ordered = chain.reverse();
   }

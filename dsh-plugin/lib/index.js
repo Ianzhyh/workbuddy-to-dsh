@@ -57,7 +57,7 @@ import {
   listLimitHistory,
   backfillResetTimes,
 } from '../vendor/lib/limits.mjs';
-import { WorkBuddyAdapter } from './adapter.mjs';
+import { WorkBuddyAdapter, CODE } from './adapter.mjs';
 import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
@@ -735,8 +735,18 @@ function asStringArray(value) {
 }
 
 /** 合并 patch 里给的 config 与默认值。 */
-export function resolveConfig(raw = {}) {
+export function resolveConfig(raw = {}, envView = null) {
   const cfg = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) };
+  /*
+   * `.env` 视图由调用方（apply）显式传入，不读模块级 projectEnvView：
+   * 那是上一次 apply 的项目根的残留，单独调用 resolveConfig({}) 会被上一个项目的
+   * `.env` 污染（实测：项目根 .env 写了阈值，`resolveConfig({})` 也返回它）。
+   */
+  const envValue = (key) => {
+    const fromProcess = process.env[key];
+    if (fromProcess !== undefined && fromProcess !== '') return fromProcess;
+    return envView && typeof envView === 'object' ? envView[key] : undefined;
+  };
   return {
     ...cfg,
     projectRoot: String(cfg.projectRoot || ''),
@@ -770,8 +780,15 @@ export function resolveConfig(raw = {}) {
      *
      * `.env` 只经 `projectEnvView` 读（见 `lookupProjectEnv`），不进
      * `process.env`，密钥不扩散这条不变。
+     *
+     * 判据必须是「raw 里有没有显式写这个键」：`cfg` 已经和 DEFAULTS 合并过，
+     * DEFAULTS 里带着 `accountFailoverAfter: 0`，对合并后的值用 `??` 永远先拿到
+     * 0，`.env` 的值根本轮不到（此前注释写了要读 .env，实际一直读不到）。
      */
-    cfg.accountFailoverAfter ?? lookupProjectEnv('WORKBUDDY_ACCOUNT_FAILOVER_AFTER')
+    (raw && Object.prototype.hasOwnProperty.call(raw, 'accountFailoverAfter')
+      && raw.accountFailoverAfter !== undefined && raw.accountFailoverAfter !== null)
+      ? raw.accountFailoverAfter
+      : (envValue('WORKBUDDY_ACCOUNT_FAILOVER_AFTER') ?? cfg.accountFailoverAfter)
   ) || 0)),
     consoleHost: asHost(cfg.consoleHost, DEFAULTS.consoleHost),
     consolePort: asPort(cfg.consolePort, DEFAULTS.consolePort),
@@ -1134,7 +1151,7 @@ export function apply(ctx, rawConfig = {}) {
   const projectEnv = readProjectEnv(projectRoot);
   projectEnvView = projectEnv;
   activeProjectRoot = projectRoot;
-  const config = resolveConfig(rawConfig);
+  const config = resolveConfig(rawConfig, projectEnv);
   const log = (...args) => { if (config.log) ctx.logger?.info?.('[workbuddy]', ...args); };
 
   const dshPaths = resolveDshPaths();
@@ -1218,6 +1235,19 @@ export function apply(ctx, rawConfig = {}) {
    */
   const initialAccountState = readBridgeAccountState(projectRoot);
   const followDesktop = Boolean(initialAccountState.authFile);
+  const lanEnabled = ['1', 'true', 'yes', 'on'].includes(
+    String(process.env.WORKBUDDY_LAN ?? projectEnv.WORKBUDDY_LAN ?? '').trim().toLowerCase(),
+  );
+  /*
+   * 局域网模式（WORKBUDDY_LAN=1）：桥要绑 0.0.0.0，但插件自己仍连回环地址。
+   * supervisor.start() 默认注入 WORKBUDDY_HOST=127.0.0.1（覆盖桥自身的 LAN 判断），
+   * 所以未显式设 WORKBUDDY_HOST 时这里把给子进程的 WORKBUDDY_HOST 覆盖成 0.0.0.0；
+   * 插件侧的 host / client 仍是 127.0.0.1，不受影响。
+   */
+  const explicitHostEnv = String(process.env.WORKBUDDY_HOST ?? projectEnv.WORKBUDDY_HOST ?? '').trim();
+  const lanChildEnv = lanEnabled
+    ? { WORKBUDDY_LAN: '1', ...(explicitHostEnv ? {} : { WORKBUDDY_HOST: '0.0.0.0' }) }
+    : {};
   const supervisor = new BridgeSupervisor({
     projectRoot: projectRoot || process.cwd(),
     host: config.bridgeHost,
@@ -1234,6 +1264,7 @@ export function apply(ctx, rawConfig = {}) {
     env: {
       ...childBaseEnv,
       WORKBUDDY_DATA_DIR: runtimeDataDir(),
+      ...lanChildEnv,
       ...(config.credentialSource ? { WORKBUDDY_CREDENTIAL_SOURCE: config.credentialSource } : {}),
       ...(config.credentialStore ? { WORKBUDDY_CREDENTIAL_STORE: config.credentialStore } : {}),
       ...(config.credentialDir ? { WORKBUDDY_CREDENTIAL_DIR: config.credentialDir } : {}),
@@ -1310,6 +1341,8 @@ export function apply(ctx, rawConfig = {}) {
       WORKBUDDY_PORT: String(config.bridgePort),
       WORKBUDDY_LOCAL_TOKEN: config.localToken,
       WORKBUDDY_DATA_DIR: runtimeDataDir(),
+      // 局域网模式：控制台按同一设置拉起的桥也绑 0.0.0.0（其自身连接仍走回环）
+      ...lanChildEnv,
       ...(config.authFile ? { WORKBUDDY_AUTH_FILE: config.authFile } : {}),
       ...(config.credentialSource ? { WORKBUDDY_CREDENTIAL_SOURCE: config.credentialSource } : {}),
       ...(config.credentialStore ? { WORKBUDDY_CREDENTIAL_STORE: config.credentialStore } : {}),
@@ -1539,7 +1572,16 @@ export function apply(ctx, rawConfig = {}) {
         }
         const result = await supervisor.ensure({ restart, readyTimeoutMs: config.autoStartTimeoutMs });
         state.lastEnsure = { at: Date.now(), ...result };
-        if (!result.ok) throw new Error(result.error || '桥不可用');
+        if (!result.ok) {
+          const err = new Error(result.error || '桥不可用');
+          /*
+           * 桥活着但登录凭据坏了（503：未登录 / 凭据过期）：必须归类 AUTH。
+           * 旧实现一律抛普通错误 → 适配器按 TRANSPORT 处理（在 dsh 的可重试名单里，
+           * 白重试两次，提示用户"去重启桥"而不是重新登录）。
+           */
+          if (result.state === 'unauthenticated' || result.state === 'degraded') err.code = CODE.AUTH;
+          throw err;
+        }
         adapter.invalidate();
         return client;
       })().finally(() => { state.readyPromise = null; });
@@ -1643,6 +1685,22 @@ export function apply(ctx, rawConfig = {}) {
       log('广播 llm/adapters-updated 失败（不影响偏好已保存）', error);
     }
     return false;
+  };
+
+  /**
+   * 桥启停 / 自动换号成功后的统一收尾：作废目录与账号相关缓存 + 后台重取目录 +
+   * 通知宿主重拉模型清单。
+   *
+   * 旧实现只在部分路径 `adapter.invalidate()`：自动换号与 `workbuddy_bridge`
+   * 工具重启桥既不广播（dsh 选择器不重拉）、也不清积分/签到缓存（面板显示旧账号数据）。
+   */
+  const refreshAfterBridgeChange = ({ warmup = true } = {}) => {
+    adapter.invalidate();
+    invalidateUpstreamCaches();
+    if (warmup && typeof adapter.warmup === 'function') {
+      Promise.resolve(adapter.warmup()).catch(() => {});
+    }
+    notifyAdaptersUpdated();
   };
 
   try {
@@ -2029,6 +2087,18 @@ export function apply(ctx, rawConfig = {}) {
     reconcileBridgeProcess(probe);
     // 再对账号：身份变了就作废全部跨账号缓存（含模型目录）
     const reconciliation = reconcileAccount(probe);
+    /*
+     * autoStart=false 时启动流程不会跑 warmup，目录缓存一直是空的 —— 快照
+     * （/workbuddy/status、workbuddy_status 工具）于是报「桥目录 0 个可用模型」。
+     * 桥在跑且缓存为空时补一次拉取：最多等 1.5 秒让本次快照带上目录，
+     * 等不到就让后台继续，下一次快照自然拿到。
+     */
+    if (probe.state === 'running' && !adapter.catalogCache.models.length) {
+      await Promise.race([
+        Promise.resolve(adapter.warmup()).catch(() => null),
+        new Promise((resolve) => { const t = setTimeout(resolve, 1500); t.unref?.(); }),
+      ]);
+    }
     let quotaValue = state.quotaCache.value;
     let quotaError = state.quotaCache.error;
     const staleQuota = state.quotaCache.value && state.quotaCache.account !== state.bridgeAccount;
@@ -2082,7 +2152,12 @@ export function apply(ctx, rawConfig = {}) {
       try {
         const recent = await client.requests({ limit: 20, signal });
         recentFailed = (recent?.requests || []).filter((r) => !r.ok && r.probe !== true)
-          .map((r) => ({ t: r.t, model: r.model, status: r.status, code: r.code, error: r.error }));
+          .map((r) => ({
+            t: r.t, model: r.model, status: r.status, code: r.code, error: r.error,
+            // 概览页要按失败分类（账号/通道/额度）聚合提醒；漏掉这个字段会让
+            // 「最近失败属于账号/通道问题」的优先提醒永远不触发。
+            ...(typeof r.failureKind === 'string' ? { failureKind: r.failureKind } : {}),
+          }));
       } catch { /* 账本读不到就当"没有失败"，不要因此让整页报错 */ }
     }
     const catalog = adapter.catalogCache.models;
@@ -2164,7 +2239,14 @@ export function apply(ctx, rawConfig = {}) {
   if (config.tools) {
     useService('tools', (tools) => {
       let count = 0;
-      for (const definition of createTools({ snapshot, supervisor, consoleSupervisor, client, adapter })) {
+      for (const definition of createTools({
+        snapshot, supervisor, consoleSupervisor, client, adapter,
+        // 工具内的桥启停 / 账号握手也要与路由入口一致：先同步 .state.json 的账号选择，
+        // 变更成功后作废缓存、重取目录并广播。
+        syncBridgeAccountConfig,
+        onBridgeChanged: (opts) => refreshAfterBridgeChange(opts),
+        onUpstreamMutation: () => invalidateUpstreamCaches(),
+      })) {
         try {
           tools.register(definition);
           count += 1;
@@ -2204,16 +2286,16 @@ export function apply(ctx, rawConfig = {}) {
               }
               if (arg === 'start' || arg === 'restart') {
                 syncBridgeAccountConfig();
-                const result = await supervisor.ensure({ restart: arg === 'restart', signal });
-                adapter.invalidate();
-                if (result.ok) adapter.warmup().then(() => notifyAdaptersUpdated(), () => notifyAdaptersUpdated());
+                // 用户显式输入的命令：即使 autoStart=false 也算手动启动（manual）
+                const result = await supervisor.ensure({ restart: arg === 'restart', signal, manual: true });
+                refreshAfterBridgeChange({ warmup: result.ok });
                 return result.ok
                   ? { kind: 'success', text: `桥已就绪：${supervisor.baseUrl}/v1（pid ${result.health?.pid}${result.reused ? '，复用已有实例' : ''}）` }
                   : { kind: 'error', text: `桥启动失败：${result.error}` };
               }
               if (arg === 'stop') {
                 const result = await supervisor.stop(signal);
-                adapter.invalidate();
+                refreshAfterBridgeChange({ warmup: false });
                 return result.ok
                   ? { kind: 'success', text: result.stopped ? '桥已停止。' : '桥本来就没在运行。' }
                   : { kind: 'error', text: `停止失败：${result.error}` };
@@ -2738,9 +2820,23 @@ export function apply(ctx, rawConfig = {}) {
     let health = null;
     try {
       health = await client.health(AbortSignal.timeout(4000));
-    } catch {
-      /* 桥没跑：如实说"读不到"，不要伪造"没有上限" */
-      return { ok: false, limiting: [], accounts: [], at, error: '本地桥未运行，读不到用量上限' };
+    } catch (error) {
+      /*
+       * 「桥没跑」与「桥在跑但登录凭据坏了（503）」要分开说：旧实现一律报
+       * 「本地桥未运行」，用户以为进程挂了去重启，其实该去重新登录。
+       */
+      const degraded = error?.status === 503
+        && error?.payload && typeof error.payload === 'object' && error.payload.ok === false;
+      const reason = String(error?.message || '').replace(/\s+/g, ' ').slice(0, 160);
+      return {
+        ok: false,
+        limiting: [],
+        accounts: [],
+        at,
+        error: degraded
+          ? `本地桥已启动，但登录凭据异常，读不到用量上限：${reason}`
+          : '本地桥未运行，读不到用量上限',
+      };
     }
     const uid = String(health?.auth?.userId || health?.auth?.uid || '');
     const rateLimit = health?.rateLimit && typeof health.rateLimit === 'object' ? health.rateLimit : {};
@@ -2853,6 +2949,8 @@ export function apply(ctx, rawConfig = {}) {
         paths: dshPaths,
         provider: config.provider,
         log,
+        // 手动启停桥前同步面板最新账号选择（否则会按旧 authFile 拉起/重启）
+        syncBridgeAccountConfig,
         /*
          * 对话导入：宿主内优先用 DSH 原生服务写入（sessionPersistence 落盘 +
          * workspaceRegistry 挂载 + 投影缓存预热），避免手写日志在 0.3.0 上
@@ -2882,8 +2980,13 @@ setAutoSwitch: async (after) => {
   /*
    * 开/关的转变要立刻安排看门狗：它在启动时按阈值决定要不要起定时器，
    * 现在值变了必须同步 —— 否则"开了但不起作用"要等到下次重启。
+   * 关到 0 时必须把已有定时器停掉（旧实现只调 start，<=0 直接 return，定时器空转）。
    */
-  try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
+  if (Number(after) > 0) {
+    try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
+  } else {
+    try { stopAccountFailoverWatchdog(); } catch { /* 没有定时器就忽略 */ }
+  }
   return {
     saved: written.ok,
     envFile: written.file,
@@ -3067,7 +3170,9 @@ async function maybeAutoSwitchAccount() {
       }
       // 控制台已写 .state.json 并重启桥时同步 supervisor；插件免重启热切无需重置 authFile。
       if (out?.restarted !== false) syncBridgeAccountConfig();
-      adapter.invalidate();
+      // 自动换号成功后与其它账号/桥变更路径同口径：作废目录与积分/签到缓存、
+      // 后台重取目录、广播 llm/adapters-updated（否则 dsh 选择器不重拉）。
+      refreshAfterBridgeChange({ warmup: true });
       log(`${why}，已自动切换账号 -> ${target.name}${out?.hotSwitched ? '（插件热切）' : ''}`);
     } catch (error) {
       log('自动切号异常', error);

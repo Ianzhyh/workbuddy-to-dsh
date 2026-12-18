@@ -90,7 +90,7 @@ if (asBundle) {
       loginRegion: config.workbuddy.loginRegion || '',
       anthropicModel: config.bridge.anthropicModel || '',
       responsesModel: config.bridge.responsesModel || '',
-      contextWindow: config.bridge.contextWindow || null,
+      contextWindow: Number(process.env.WORKBUDDY_CONTEXT_WINDOW) || null,
       rateLimitRpm: config.bridge.rateLimitRpm,
     },
     bridge: health?.running ? {

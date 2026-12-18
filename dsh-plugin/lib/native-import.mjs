@@ -141,11 +141,19 @@ async function attachToWorkspace(ctx, dshHomeDir, sessionId, cwd) {
 export async function warmProjectionCache(ctx, sessionId, header, events) {
   const cache = serviceOf(ctx, 'sessionProjectionCache');
   if (!cache) return { warmed: false, reason: '没有 sessionProjectionCache 服务' };
-  try {
-    if (typeof cache.warm === 'function') {
+  /*
+   * 三种预热方法逐个尝试、**各自 try/catch**：旧实现整段只有一个 try，
+   * `warm` 或 `sessionData.open/prepare` 任一步抛错就直接返回，后面的
+   * `coldSnapshot` 等回退根本不试。
+   */
+  let lastError = '';
+  if (typeof cache.warm === 'function') {
+    try {
       const ok = await cache.warm(sessionId);
-      return { warmed: ok !== false };
-    }
+      if (ok !== false) return { warmed: true };
+    } catch (error) { lastError = String(error?.message || error); }
+  }
+  try {
     const sessionData = serviceOf(ctx, 'sessionData');
     const sessions = serviceOf(ctx, 'sessions');
     if (typeof cache.write === 'function'
@@ -161,14 +169,14 @@ export async function warmProjectionCache(ctx, sessionId, header, events) {
         try { await data.close?.(); } catch { /* 已关闭 */ }
       }
     }
-    if (typeof cache.coldSnapshot === 'function') {
+  } catch (error) { lastError = String(error?.message || error); }
+  if (typeof cache.coldSnapshot === 'function') {
+    try {
       cache.coldSnapshot(header, 0, events);
       return { warmed: true };
-    }
-    return { warmed: false, reason: '投影缓存服务没有可用的预热方法' };
-  } catch (error) {
-    return { warmed: false, reason: String(error?.message || error) };
+    } catch (error) { lastError = String(error?.message || error); }
   }
+  return { warmed: false, reason: lastError || '投影缓存服务没有可用的预热方法' };
 }
 
 /* ────────────────────────── 原生 writer ────────────────────────── */

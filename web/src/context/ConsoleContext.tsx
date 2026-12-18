@@ -121,7 +121,7 @@ export interface ConsoleContextValue {
   loadAccounts: () => Promise<void>;
   loadAutoSwitch: () => Promise<void>;
   loadPluginLogin: () => Promise<void>;
-  loadLimits: (opts?: { refresh?: boolean }) => Promise<void>;
+  loadLimits: (opts?: { refresh?: boolean }) => Promise<boolean>;
   loadUsage: (opts?: { days?: number; gran?: 'day' | 'week' | 'hour'; force?: boolean }) => Promise<void>;
   loadRequests: (limitOverride?: number) => Promise<void>;
   loadCheckin: () => Promise<void>;
@@ -364,6 +364,14 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       return d;
     }
+    /*
+     * 连 `models` 数组都没有（超时/网络错/接口 500）时也要把错误记下来：
+     * 旧实现直接 return null，`models` 一直是 null 且没有 error —— 总览卡片
+     * 永远显示「正在读取模型目录…」。
+     */
+    if (d?.error) {
+      setModels((prev) => (prev ? { ...prev, error: d.error } : ({ ...d, models: [] } as ModelsResponse)));
+    }
     return null;
   }, []);
 
@@ -405,11 +413,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setLimits(d);
       setLimitsError('');
       setLimitsStamp(fmtClock());
-    } else {
-      setLimits(null);
-      setLimitsError(d?.error || '读取失败：桥未运行');
+      return true;
     }
-  }, []);
+    setLimits(null);
+    // 错误文案在这里就过一遍翻译（英文模式不再露中文）；没带回原因时给可翻译的兜底
+    setLimitsError(d?.error ? tu(d.error) : t('读取失败：桥未运行', 'Load failed: bridge not running'));
+    return false;
+  }, [t, tu]);
 
   const loadUsage = useCallback(async (opts?: { days?: number; gran?: 'day' | 'week' | 'hour'; force?: boolean }) => {
     const days = opts?.days ?? usageDaysRef.current;

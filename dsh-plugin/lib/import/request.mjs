@@ -2,7 +2,7 @@
  * 两条 HTTP 路由（插件 /workbuddy/import 与控制台 /api/import）共用的请求映射入口：
  * 将请求体分派到 merge / restore-backup / import，并集中做参数映射与结果包装。
  */
-import { listSessionBackups, restoreBackupFile, restoreLatestBackup } from './backup.mjs';
+import { findLatestSessionBackup, listSessionBackups, restoreBackupFile, restoreLatestBackup } from './backup.mjs';
 import { importSessionsAsync, importSessionsWithWriter, selectImportListAsync } from './import-run.mjs';
 import { mergeDuplicateSessionDirs } from './merge.mjs';
 
@@ -60,8 +60,24 @@ export async function runImportRequest(body = {}, opts = {}) {
         ...(opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}),
         ...(opts.backupDir ? { backupDir: opts.backupDir } : {}),
       }).length);
-      if (!target) return { ok: false, action: 'restore-backup', error: '没有找到该会话的备份' };
-      const restored = restoreLatestBackup(target, {
+      if (target) {
+        const restored = restoreLatestBackup(target, {
+          ...(opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}),
+          ...(opts.backupDir ? { backupDir: opts.backupDir } : {}),
+        });
+        return { ok: true, action: 'restore-backup', restored: 1, ...restored, key, needRestart: true };
+      }
+      /*
+       * 按当前路径找不到备份：可能原会话在遗留项目目录里、force 覆盖后旧目录已清理
+       * （备份按旧目录结构镜像保存）。按会话 id 在备份根里再找一次。
+       */
+      const recovered = findLatestSessionBackup(s.dshId || s.sessionId, {
+        ...(opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}),
+        ...(opts.backupDir ? { backupDir: opts.backupDir } : {}),
+      });
+      if (!recovered) return { ok: false, action: 'restore-backup', error: '没有找到该会话的备份' };
+      const restored = restoreBackupFile({
+        backupFile: recovered.backupFile,
         ...(opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}),
         ...(opts.backupDir ? { backupDir: opts.backupDir } : {}),
       });

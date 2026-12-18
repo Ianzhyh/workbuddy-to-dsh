@@ -67,7 +67,12 @@ export function pickAccountFailoverTarget(accounts, currentUid = '', { now = Dat
   const all = Array.isArray(accounts) ? accounts : [];
   let usable = all
     .filter((a) => a && a.usable === true && a.available !== false && a.authInvalid !== true && !a.health?.excludedBy && a.hidden !== true && !isAccountExpired(a, now));
-  if (usable.length < 2) return null;
+  /*
+   * 这里不能再要求 `usable.length >= 2`：当前账号刚触发限流/额度/401 时往往已被
+   * 判出池（excludedBy / authInvalid），双账号场景下只剩 1 个健康候选 —— 旧门禁
+   * 会直接返回 null，看门狗报「没有其它可用账号」，自动换号在最常见的触发时刻失效。
+   * 是否「只有当前账号自己」由下面的 isCurrent 循环判定（找不到别的就返回 null）。
+   */
   const uid = currentUid === undefined || currentUid === null ? '' : String(currentUid);
   const idOf = (a) => String(a.userId ?? a.account ?? '');
   let current = uid ? usable.find((a) => idOf(a) === uid) : null;
@@ -80,7 +85,6 @@ export function pickAccountFailoverTarget(accounts, currentUid = '', { now = Dat
     || null;
   const curRegion = ref ? accountRegionOf(ref) : '';
   if (curRegion) usable = usable.filter((a) => { const r = accountRegionOf(a); return !r || r === curRegion; });
-  if (usable.length < 2) return null;
   if (!current || !usable.includes(current)) {
     current = (uid ? usable.find((a) => idOf(a) === uid) : null) || usable.find((a) => a.active === true) || null;
   }
@@ -280,8 +284,23 @@ export function pickFailoverTarget(accounts, currentUid = '', { now = Date.now()
     return expiringCredits(a.quota.packages, now).expiring > 0;
   });
   if (hasExpiring) {
-    const best = rankAccounts(list, { now, excludeUid: uid });
-    if (best) return best;
+    /*
+     * 当前账号不能当目标：`uid` 为空时（桥没报 userId）先前只传空 excludeUid，
+     * rankAccounts 不会排除 active 当前号；若当前号正好带临期积分，会被排序
+     * 排到第一并「切给自己」。这里用 ref 的身份补上排除，并在返回前再按
+     * name/userId/account 兜底比对一次（与 pickAccountFailoverTarget 同口径）。
+     */
+    const refId = ref ? String(ref.userId ?? ref.account ?? '') : '';
+    const best = rankAccounts(list, { now, excludeUid: uid || refId });
+    const sameAsRef = (a) => {
+      if (!a || !ref) return false;
+      if (a.name && ref.name && a.name === ref.name) return true;
+      const aId = String(a.userId ?? a.account ?? '');
+      const rId = String(ref.userId ?? ref.account ?? '');
+      if (aId && rId && aId === rId) return true;
+      return Boolean(a.account && ref.account && String(a.account) === String(ref.account));
+    };
+    if (best && !sameAsRef(best)) return best;
   }
   return pickAccountFailoverTarget(list, uid, { now });
 }

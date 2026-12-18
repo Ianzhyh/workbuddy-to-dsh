@@ -69,6 +69,24 @@ export const ClientsPanel: React.FC = () => {
   const updateSavedSel = (next: SavedSelection, refetch = true) => {
     setSavedSel(next);
     lsSet('wb-connect-selection', JSON.stringify(next));
+    /*
+     * 选择变了，该客户端的验证结论就过期了：不清掉的话自动验证 effect 因为
+     * `verifyMap[id]` 已存在而跳过，旧的「验证未通过」会一直挂着。
+     */
+    const changedIds = new Set<string>();
+    for (const cid of new Set([...Object.keys(savedSel.model), ...Object.keys(next.model)])) {
+      if (savedSel.model[cid] !== next.model[cid]) changedIds.add(cid);
+    }
+    for (const cid of new Set([...Object.keys(savedSel.models), ...Object.keys(next.models)])) {
+      if ((savedSel.models[cid] || []).join(',') !== (next.models[cid] || []).join(',')) changedIds.add(cid);
+    }
+    if (changedIds.size) {
+      setVerifyMap((prev) => {
+        const copy = { ...prev };
+        for (const cid of changedIds) delete copy[cid];
+        return copy;
+      });
+    }
     if (refetch) {
       const qs = new URLSearchParams();
       for (const [cid, m] of Object.entries(next.model)) {
@@ -132,6 +150,7 @@ export const ClientsPanel: React.FC = () => {
         c.path,
         changesText,
         c.reformats ? t('注：保存时会按标准 2 空格 JSON 重新格式化。', 'Note: file will be reformatted with 2-space JSON.') : '',
+        c.commentsDropped ? t('注：原文件是带注释的 JSONC，保存后注释不会保留（原文件会自动备份）。', 'Note: the file is JSONC with comments — comments are not preserved after saving (the original is backed up).') : '',
         t('原文件会自动备份，可随时一键撤销或切回原始模型。', 'Original file is automatically backed up and can be undone anytime.'),
       ]
         .filter(Boolean)
@@ -147,7 +166,7 @@ export const ClientsPanel: React.FC = () => {
         backup?: string;
         warning?: string;
         error?: string;
-        auth?: { ok?: boolean; error?: string };
+        auth?: { ok?: boolean; reason?: string; error?: string };
       }>('/api/connect/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -161,7 +180,7 @@ export const ClientsPanel: React.FC = () => {
       if (r.ok) {
         lines.push(r.changed ? t('配置已写入，重启该客户端后生效。', 'Configuration written. Restart the client to take effect.') : t('配置已是最新，无需改动。', 'Configuration already up to date.'));
         if (r.backup) lines.push(`${t('原文件已备份到：', 'Backed up to: ')}${r.backup}`);
-        if (r.auth) lines.push(r.auth.ok ? t('端到端鉴权验证：通过', 'Live auth check: passed') : `${t('端到端鉴权验证失败：', 'Live auth check failed: ')}${r.auth.error || ''}`);
+        if (r.auth) lines.push(r.auth.ok ? t('端到端鉴权验证：通过', 'Live auth check: passed') : `${t('端到端鉴权验证失败：', 'Live auth check failed: ')}${r.auth.reason || r.auth.error || ''}`);
         if (r.warning) lines.push(r.warning);
         setMsg(t(`已写入 ${c.label} 配置`, `Applied config to ${c.label}`), 'good');
       } else {
@@ -169,6 +188,14 @@ export const ClientsPanel: React.FC = () => {
         setMsg(`${t('写入失败：', 'Apply failed: ')}${r.error || ''}`, 'err');
       }
       setOpResultMap((prev) => ({ ...prev, [c.id]: { ok: Boolean(r.ok), lines } }));
+      if (r.ok) {
+        // 重新写入成功后旧的验证结论（可能还是失败状态）作废，让自动验证重跑
+        setVerifyMap((prev) => {
+          const copy = { ...prev };
+          delete copy[c.id];
+          return copy;
+        });
+      }
       await loadConnect();
     } finally {
       setBusyClientId(null);
@@ -190,13 +217,12 @@ export const ClientsPanel: React.FC = () => {
         body: JSON.stringify({ client: c.id, mode: targetMode }),
       });
       if (r.ok) {
-        if (targetMode === 'native') {
-          setVerifyMap((prev) => {
-            const copy = { ...prev };
-            delete copy[c.id];
-            return copy;
-          });
-        }
+        // 切到原生或切回桥：客户端配置都变了，旧的验证结论一律作废（切回桥后会自动重验）
+        setVerifyMap((prev) => {
+          const copy = { ...prev };
+          delete copy[c.id];
+          return copy;
+        });
         setOpResultMap((prev) => ({
           ...prev,
           [c.id]: {
@@ -489,6 +515,11 @@ export const ClientsPanel: React.FC = () => {
                               </span>
                             )}
                           </div>
+                          {typeof c.error === 'string' && c.error && (
+                            <div className="text-[11.5px]" style={{ color: 'var(--fail)' }}>
+                              {c.error}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -564,11 +595,14 @@ export const ClientsPanel: React.FC = () => {
                                 <CheckCircle2 className="h-3.5 w-3.5" />
                                 {vState.result.ok ? t('静态配置与桥鉴权全部通过', 'Static config & live bridge auth passed') : t('接入验证未通过', 'Verification failed')}
                               </div>
+                              {vState.result.written?.reason && (
+                                <div>· {vState.result.written.reason}</div>
+                              )}
                               {vState.result.written?.issues?.map((iss, i) => (
                                 <div key={i}>· {iss}</div>
                               ))}
                               {vState.result.auth && !vState.result.auth.ok && (
-                                <div>· {t('桥鉴权：', 'Bridge auth: ')}{vState.result.auth.error || `HTTP ${vState.result.auth.status}`}</div>
+                                <div>· {t('桥鉴权：', 'Bridge auth: ')}{vState.result.auth.reason || vState.result.auth.error || `HTTP ${vState.result.auth.status}`}</div>
                               )}
                             </div>
                           )}

@@ -2397,9 +2397,17 @@ body.dark .wb-root,
       '搜索次数': 'Search calls',
       '通道校验': 'Channel check',
       '账号/权限': 'Account/permission',
+      '账号风控': 'Account restricted',
       '登录态': 'Login state',
       '限流': 'Rate limit',
+      '模型繁忙': 'Model busy',
+      '模型额度': 'Model quota',
       '额度': 'Quota',
+      '排队': 'Queueing',
+      '上下文超限': 'Context limit',
+      '模型不存在': 'Model not found',
+      '内容策略': 'Content policy',
+      '上游': 'Upstream',
       '工具历史': 'Tool history',
       '流中断': 'Stream interrupted',
       '请求参数': 'Request parameters',
@@ -2756,6 +2764,8 @@ body.dark .wb-root,
       '暂无可选档位（网关对该模型尚未提供）': 'No selectable levels yet (the gateway does not offer them for this model)',
       '上游未给档位信息（按低/中/高三档兜底）': 'The upstream did not report levels (falls back to low/medium/high)',
       '显示官方目录外的模型': 'Show models outside the official catalog',
+      '官方目录外的模型需先打开「显示官方目录外的模型」总开关才能勾选':
+        'Enable "Show models outside the official catalog" first to check unofficial models',
       '当前：全部显示（含官方目录外）': 'Current: everything is shown (including models outside the official catalog)',
       '当前：官方模型全部显示（扩展模型隐藏）': 'Current: all official models are shown (extended models are hidden)',
       '上下文长度': 'Context length',
@@ -3252,6 +3262,8 @@ body.dark .wb-root,
      */
     const I18N_RULES_EN = [
       // 动态前缀：思考内容 / 流内错误（整串规则，保留后半段）
+      [/^请求超时（(\d+) 秒），请重试$/, (whole, sec) => `Request timed out (${sec}s), please retry`],
+      [/^共 (\d+) 个，已筛掉 (\d+)$/, '$1 total, $2 filtered out'],
       [/^思考：$/, 'Thinking:'],
       [/^思考：([\s\S]+)$/, 'Thinking: $1'],
       [/^上游报错：([\s\S]+)$/, 'Upstream error: $1'],
@@ -3637,6 +3649,18 @@ body.dark .wb-root,
     /** 代码里主动拼接的场景（与组件渲染走同一条路径，保证口径一致）。 */
     const t = (s) => translateText(s);
     /**
+     * 统一的二次确认：宿主没有 `window.confirm`（或调用它抛错）时按「继续」处理。
+     * 旧实现有的调用点写了 `typeof window.confirm === 'function'` 守卫（缺省继续）、
+     * 有的直接调用（缺省抛 TypeError，操作根本做不了）—— 同一个宿主里行为不一致。
+     * 只有「切到第三方搜索端点」这种需要显式确认的场景保留「缺省取消」。
+     */
+    const askConfirm = (message) => {
+      try {
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') return Boolean(window.confirm(message));
+      } catch { /* 宿主禁用 confirm：与缺失同口径 */ }
+      return true;
+    };
+    /**
      * 句末标点：中文用「。」，英文用「.」。
      *
      * 拼接串（`前缀 + 账号名 + 句号`）里的句号不能写死中文 —— 英文模式下会变成
@@ -3822,9 +3846,14 @@ body.dark .wb-root,
         ? AbortSignal.timeout(timeoutMs)
         : undefined
     );
-    const requestErrorMessage = (error) => {
+    const requestErrorMessage = (error, timeoutMs = REQUEST_TIMEOUT_MS) => {
       if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        return `请求超时（${Math.round(REQUEST_TIMEOUT_MS / 1000)} 秒），请重试`;
+        /*
+         * 提示里的秒数必须跟着**这次请求实际用的**超时预算走：
+         * 旧实现永远写死 "20 秒"，导入（15 分钟）/ 一键接入（90 秒）/ 测速（150 秒）
+         * 超时时会报一个与真实等待时间不符的数字。
+         */
+        return `请求超时（${Math.round((Number(timeoutMs) || REQUEST_TIMEOUT_MS) / 1000)} 秒），请重试`;
       }
       return String((error && error.message) || error);
     };
@@ -3916,7 +3945,7 @@ body.dark .wb-root,
         if (looksLikeLimitHit(res.status, data)) notifyLimitsSuspect();
         return { status: res.status, data };
       } catch (error) {
-        return { status: 0, data: { ok: false, error: requestErrorMessage(error) } };
+        return { status: 0, data: { ok: false, error: requestErrorMessage(error, options && options.timeoutMs) } };
       }
     }
 
@@ -3990,7 +4019,7 @@ body.dark .wb-root,
         inFlight.current = true;
         const forPath = path;
         try {
-          const { status, data } = await getJson(overridePath || path);
+          const { status, data } = await getJson(overridePath || path, opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : undefined);
           if (!alive.current || forPath !== activePath.current) return;
           const failed = status >= 400 || data?.ok === false;
           const message = failed
@@ -4018,7 +4047,7 @@ body.dark .wb-root,
           scheduleRetry(forPath);
         } catch (error) {
           if (alive.current && forPath === activePath.current) {
-            setState({ data: null, status: 0, error: requestErrorMessage(error), loading: false });
+            setState({ data: null, status: 0, error: requestErrorMessage(error, opts.timeoutMs), loading: false });
           }
           scheduleRetry(forPath);
         } finally {
@@ -4102,7 +4131,7 @@ body.dark .wb-root,
     }
 
     // ─────────────────────────── 格式化 / 导出 ───────────────────────────
-    const fmtInt = (n) => (typeof n === 'number' && isFinite(n) ? n.toLocaleString('zh-CN') : '—');
+    const fmtInt = (n) => (typeof n === 'number' && isFinite(n) ? n.toLocaleString(LANG === 'en' ? 'en-US' : 'zh-CN') : '—');
     /** 企业/教育不限量账号：桥用 total < 0 表示，不能当成负数余额展示。 */
     const quotaIsUnlimited = (q) => Boolean(q)
       && (q.unlimited === true || (typeof q.total === 'number' && q.total < 0));
@@ -4358,7 +4387,7 @@ body.dark .wb-root,
     }
     function fmtTime(ts) {
       const d = parseDate(ts);
-      return d ? d.toLocaleString('zh-CN', { hour12: false }) : '—';
+      return d ? d.toLocaleString(LANG === 'en' ? 'en-US' : 'zh-CN', { hour12: false }) : '—';
     }
     /** 本地日期键 `YYYY-MM-DD`，与桥的 usage.days[].day 同一口径（不用 UTC）。 */
     function localDayKey(date = new Date()) {
@@ -4367,7 +4396,7 @@ body.dark .wb-root,
     }
     function fmtClock(ts) {
       const d = parseDate(ts);
-      return d ? d.toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+      return d ? d.toLocaleTimeString(LANG === 'en' ? 'en-US' : 'zh-CN', { hour12: false }) : '—';
     }
     /**
      * CSV 单元格。
@@ -4689,7 +4718,13 @@ body.dark .wb-root,
       // 打开时将当前选中项滚入视野；键盘打开时同步聚焦
       useEffect(() => {
         if (!open) return;
-        const target = wrapRef.current && wrapRef.current.querySelector('.wb-dropdown-item.on, .wb-dropdown-item');
+        /*
+         * 先找当前选中项（.on），找不到再退回第一项：逗号选择器
+         * `.wb-dropdown-item.on, .wb-dropdown-item` 按文档顺序返回第一个匹配任意
+         * 选择器的元素 —— 永远是第一项，选中靠后的模型时会滚到/聚焦到顶部。
+         */
+        const root = wrapRef.current;
+        const target = root && (root.querySelector('.wb-dropdown-item.on') || root.querySelector('.wb-dropdown-item'));
         if (target && typeof target.scrollIntoView === 'function') {
           try { target.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ }
         }
@@ -4754,7 +4789,8 @@ body.dark .wb-root,
             if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault();
               if (open && !closing) {
-                const item = wrapRef.current && wrapRef.current.querySelector('.wb-dropdown-item.on, .wb-dropdown-item');
+                const root = wrapRef.current;
+                const item = root && (root.querySelector('.wb-dropdown-item.on') || root.querySelector('.wb-dropdown-item'));
                 if (item) item.focus();
               } else {
                 toggle(true);
@@ -5681,7 +5717,7 @@ body.dark .wb-root,
         const confirmText = searchRevertMode === 'clear'
           ? t('当前没有接入前的配置快照。将摘掉 WorkBuddy 写入的搜索地址与独立凭据引用，并关闭自动接入；不会动 DEEPSEEK_API_KEY。确定继续？')
           : t('确定恢复接入前的网页搜索配置？只会还原 dsh 设置与独立凭据引用，不会动 DEEPSEEK_API_KEY；恢复后不再自动接入。');
-        if (typeof window.confirm === 'function' && !window.confirm(confirmText)) return;
+        if (!askConfirm(confirmText)) return;
         setSearchBusy(true);
         setSearchAction('revert');
         setSearchMsg('');
@@ -6350,7 +6386,12 @@ body.dark .wb-root,
       const [message, setMessage] = useState('');
       const [copied, setCopied] = useState(false);
       const alive = useRef(true);
-      useEffect(() => () => { alive.current = false; }, []);
+      // StrictMode 下 effect 会 mount→cleanup→mount：cleanup 把 alive 置 false 后必须
+      // 在重挂时复位为 true，否则所有异步回调都以为已卸载，面板永远停在加载态。
+      useEffect(() => {
+        alive.current = true;
+        return () => { alive.current = false; };
+      }, []);
       /**
        * 登录轮询的两个竞态守卫：
        *   - 一次只允许一个 poll 在飞（上游慢时 3.5s 定时器会叠加请求）；
@@ -6885,7 +6926,7 @@ body.dark .wb-root,
        * 余额走 /workbuddy/quota-all（一次拿全部，桥侧 60 秒缓存）；
        * 换号阈值与右栏、控制台共用同一个 .env 键，在哪儿改都一样。
        */
-      const panelQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000 });
+      const panelQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000, timeoutMs: 60_000 });
       const panelAutoSwitchApi = useJson('/workbuddy/auto-switch', { interval: 0 });
       const [panelAutoSwitchBusy, setPanelAutoSwitchBusy] = useState(false);
       const safeSwitchApi = useConsoleApi(CONSOLE_API + '/account/safe-switch', { interval: 0 });
@@ -7027,8 +7068,7 @@ body.dark .wb-root,
         }
       };
       const switchTo = async (name, { forceDesktop = false, hotSwitch = false, label = '' } = {}) => {
-        if (!hotSwitch && typeof window.confirm === 'function'
-          && !window.confirm(t('切换账号会重启桥，正在进行的请求会被中断。继续？'))) return;
+        if (!hotSwitch && !askConfirm(t('切换账号会重启桥，正在进行的请求会被中断。继续？'))) return;
         setWorking(name);
         setMessage('');
         const res = await postJson(CONSOLE_API + '/account/switch', {
@@ -7097,8 +7137,7 @@ body.dark .wb-root,
       const usePluginForDesktop = (uid) => activatePluginCredential(uid, '已切换到这个账号的插件凭据。');
       const usePluginAccountOnly = (uid) => activatePluginCredential(uid, '已切换到这个插件账号。');
       const logoutPluginCredential = async (uid) => {
-        if (typeof window !== 'undefined' && window.confirm
-          && !window.confirm(t('确定清除这个插件账号的凭据？不会注销上游账号。'))) return;
+        if (!askConfirm(t('确定清除这个插件账号的凭据？不会注销上游账号。'))) return;
         setWorking('logout:' + uid);
         setMessage('');
         const res = await postJson('/workbuddy/login/logout', { uid });
@@ -7129,12 +7168,21 @@ body.dark .wb-root,
        * 顺序按当前**全部账号**（含隐藏）算，这样隐藏/显示切换时顺序不会跳。
        */
       const move = (file, delta) => {
-        const names = distinct.map((a) => a.name);
-        const i = names.indexOf(file);
+        /*
+         * 按**当前可见列表**找相邻项：旧实现用含隐藏账号的 distinct 交换，隐藏行
+         * 正巧夹在中间时点「上移/下移」交换的是看不见的那一行，界面看起来毫无反应。
+         * 交换仍写回整张顺序表，隐藏账号的相对位置不变。
+         */
+        const order = distinct.map((a) => a.name);
+        const shownNames = visible.map((a) => a.name);
+        const i = shownNames.indexOf(file);
         const j = i + delta;
-        if (i < 0 || j < 0 || j >= names.length) return;
-        [names[i], names[j]] = [names[j], names[i]];
-        postOrder(names);
+        if (i < 0 || j < 0 || j >= shownNames.length) return;
+        const ia = order.indexOf(file);
+        const ib = order.indexOf(shownNames[j]);
+        if (ia < 0 || ib < 0) return;
+        [order[ia], order[ib]] = [order[ib], order[ia]];
+        postOrder(order);
       };
       /** 拖拽落点：target 之前/之后插入 file，然后整表提交。 */
       const place = (file, target, before) => {
@@ -7186,7 +7234,7 @@ body.dark .wb-root,
         const ask = en
           ? `Restore archived snapshot ${label} to the login directory? (New snapshot only; the active login file is untouched.)`
           : `将归档快照 ${label} 恢复到登录目录？（只写新快照，不覆盖客户端当前登录文件）`;
-        if (!window.confirm(ask)) return;
+        if (!askConfirm(ask)) return;
         setWorking('restore:' + row.key);
         setMessage('');
         const payload = { key: row.key, ...(row.latest ? { file: row.latest } : {}) };
@@ -7208,14 +7256,14 @@ body.dark .wb-root,
         const ask = en
           ? `Prepare safe desktop switch for ${edLabel}?\n\n1. Back up the active login file as a timestamped snapshot and update the archive.\n2. Close running ${edLabel} client processes (the other edition is untouched).\n3. Remove the active login file and relaunch directly to sign-in without revoking the previous server session.`
           : `准备对 ${edLabel} 执行免吊销换号？\n\n1. 先将当前活动登录文件备份为同目录独立快照并同步归档；\n2. 关闭当前运行中的 ${edLabel} 客户端进程（不影响另一版本）；\n3. 移除活动登录文件并重开客户端进入登录页（不调用退出登录接口，原账号服务端会话继续有效）。`;
-        if (typeof window.confirm === 'function' && !window.confirm(ask)) return;
+        if (!askConfirm(ask)) return;
         setWorking('safe-switch');
         setMessage('');
         const res = await postJson(CONSOLE_API + '/account/safe-switch', {
           edition: safeEdition,
           closeClient: true,
           relaunchClient: true,
-        });
+        }, undefined, { timeoutMs: 180_000 });
         setWorking('');
         if (res.data?.ok) {
           setMessage(res.data.note || (en
@@ -7656,10 +7704,19 @@ body.dark .wb-root,
       const load = async () => {
         setLoading(true);
         setError('');
-        const res = await getJson('/workbuddy/import', { timeoutMs: IMPORT_SCAN_TIMEOUT_MS });
-        setLoading(false);
-        if (res.data?.ok) setData(res.data);
-        else setError((en ? 'Failed to read: ' : '读取失败：') + (res.data?.error || res.status));
+        /*
+         * getJson 在断连 / 超时会 **reject**：原先没有 catch，loading 永远不回落，
+         * 界面永久停在「正在扫描本机历史…」（重试按钮也只在上面的 error 分支里）。
+         */
+        try {
+          const res = await getJson('/workbuddy/import', { timeoutMs: IMPORT_SCAN_TIMEOUT_MS });
+          if (res.data?.ok) setData(res.data);
+          else setError((en ? 'Failed to read: ' : '读取失败：') + (res.data?.error || res.status));
+        } catch (e) {
+          setError((en ? 'Failed to read: ' : '读取失败：') + String((e && e.message) || e));
+        } finally {
+          setLoading(false);
+        }
       };
 
       useEffect(() => { void load(); }, []);
@@ -7711,7 +7768,7 @@ body.dark .wb-root,
           const ask = en
             ? `Overwrite ${targetCount} existing chat(s)? Current logs will be replaced by a fresh import (follow-up messages added in dsh may be lost). Old files are backed up first. Continue?`
             : `将覆盖 ${targetCount} 条已存在会话：会用源记录重新导入并替换当前日志（在 DSH 里续聊的内容可能丢失），旧文件会先备份。继续？`;
-          if (!window.confirm(ask)) return;
+          if (!askConfirm(ask)) return;
         }
         setBusy('import');
         setMsg(en ? 'Importing…' : '导入中…');
@@ -7819,7 +7876,7 @@ body.dark .wb-root,
         const ask = en
           ? `Found ${groups.length} duplicate directory group(s): ${dryRes.data.moved || 0} chat(s) will be moved, ${dryRes.data.quarantined || 0} duplicate chat(s) moved to backups, ${dryRes.data.removed || 0} empty dir(s) removed${dryRes.data.skipped ? `, ${dryRes.data.skipped} skipped` : ''}. Continue?`
           : `发现 ${groups.length} 组重复目录：将移动 ${dryRes.data.moved || 0} 个会话、把 ${dryRes.data.quarantined || 0} 个重名会话移到备份目录、删除 ${dryRes.data.removed || 0} 个空目录${dryRes.data.skipped ? `、跳过 ${dryRes.data.skipped} 个` : ''}。继续？`;
-        if (!window.confirm(ask)) {
+        if (!askConfirm(ask)) {
           setBusy('');
           return;
         }
@@ -8243,8 +8300,7 @@ body.dark .wb-root,
       const clearLedger = async () => {
         // 破坏性操作，二次确认（与控制台一致）；并且必须把结果说出来，
         // 不能点了没反应（旧实现就是发完请求不检查响应）。
-        if (typeof window.confirm === 'function'
-          && !window.confirm(t('确定清空本地用量账本？\n\n只删本机的统计记录（时间/模型/耗时/token/积分），不影响上游额度与对话内容。此操作不可撤销。'))) return;
+        if (!askConfirm(t('确定清空本地用量账本？\n\n只删本机的统计记录（时间/模型/耗时/token/积分），不影响上游额度与对话内容。此操作不可撤销。'))) return;
         setClearing(true);
         setMessage('');
         const res = await postJson('/workbuddy/usage', undefined, 'DELETE');
@@ -8564,7 +8620,12 @@ body.dark .wb-root,
       const alert = typeof alertMs === 'number' ? alertMs : 300000;
       const rows = active.map((a, i) => {
         const since = Number(a.startedAt) || Date.now();
-        const ms = typeof a.runningMs === 'number' ? a.runningMs : (Date.now() - since);
+        /*
+         * 用 startedAt 现算，不要用服务端返回的 runningMs（那是**响应那一刻**的
+         * 冻结值）：旧实现每秒 tick 触发了重渲染但数字不变，勾「暂停自动刷新」
+         * 后完全冻住，超过 5 分钟「疑似卡死」也要等下一次轮询才变红。
+         */
+        const ms = Date.now() - since;
         const hot = ms >= alert;
         return h('div', { key: a.id || i, style: { marginBottom: '4px' } },
           h('b', null, a.model || '(未知模型)'),
@@ -8741,7 +8802,7 @@ body.dark .wb-root,
          * null，卡片永久停在"正在读取本机账号…"，而重试按钮只在成功分支里。
          */
         try {
-          const res = await getJson('/workbuddy/checkin/accounts');
+          const res = await getJson('/workbuddy/checkin/accounts', { timeoutMs: 60_000 });
           setAcctData(res.data && res.data.ok === false
             ? { ok: false, error: res.data.error }
             : (res.data || { ok: false, error: `HTTP ${res.status}` }));
@@ -8753,7 +8814,7 @@ body.dark .wb-root,
       const claimAll = async () => {
         setAcctBusy(true);
         setAcctMsg('');
-        const res = await postJson('/workbuddy/checkin/all', {});
+        const res = await postJson('/workbuddy/checkin/all', {}, undefined, { timeoutMs: 120_000 });
         setAcctBusy(false);
         const totals = (res.data && res.data.totals) || null;
         setAcctMsg(res.data && res.data.ok === false
@@ -8781,8 +8842,8 @@ body.dark .wb-root,
         setMessage('');
         // 领取优先走控制台（它会在 .state.json 里记 lastAt/lastResult，两边一致）；
         // 控制台没跑（503）或宿主端旧构建（404）时退回插件自己的桥调用。
-        let res = await postJson(CONSOLE_API + '/checkin', {});
-        if (res.status === 503 || res.status === 404) res = await postJson('/workbuddy/checkin?claim=1', {});
+        let res = await postJson(CONSOLE_API + '/checkin', {}, undefined, { timeoutMs: 45_000 });
+        if (res.status === 503 || res.status === 404) res = await postJson('/workbuddy/checkin?claim=1', {}, undefined, { timeoutMs: 45_000 });
         setWorking(false);
         // 「没有签到活动」不是领取失败：桥已经把它和真错误分开（noActivity），
         // 界面不能还按失败说 —— 国际版网关本来就不提供积分活动。
@@ -9344,7 +9405,13 @@ body.dark .wb-root,
          * 而 /v3/config 全量 58 个，fast-model / hy4-preview-* 这类档位模型
          * 被误标成"目录外"而禁勾。默认可见性归 isVisible()；用户手动勾上
          * 灰度/档位模型是他的选择，能不能用最终由上游决定。
+         *
+         * 但总开关（显示官方目录外）关着时 savePrefs 会把这些 id 过滤掉 ——
+         * 此时复选框是禁用的（见行渲染处），这里再兜底拦一下，避免点了看似勾上、
+         * 保存后却什么都没发生。
          */
+        const model = models.find((m) => m.id === id);
+        if (model && model.official === false && !includeUnofficial) return;
         setVisibility((prev) => {
           const base = Array.isArray(prev)
             ? prev
@@ -9852,7 +9919,7 @@ function probeResultText(probe) {
 const probeOne = async (id) => {
         setWorking(id);
         try {
-          const res = await postJson(CONSOLE_API + '/probe', { model: id });
+          const res = await postJson(CONSOLE_API + '/probe', { model: id }, undefined, { timeoutMs: 90_000 });
           if (res.status >= 400 || !res.data?.model) {
             setMessage('体检请求失败 —— 未写入结论。');
             return;
@@ -9867,7 +9934,7 @@ const probeOne = async (id) => {
         }
       };
       const clearProbes = async () => {
-        if (typeof window.confirm === 'function' && !window.confirm(t('确定清除全部体检结论？\n\n只删 .state.json 里的 probe 记录（下次要重新体检），不影响模型与路由。'))) return;
+        if (!askConfirm(t('确定清除全部体检结论？\n\n只删 .state.json 里的 probe 记录（下次要重新体检），不影响模型与路由。'))) return;
         const res = await postJson(CONSOLE_API + '/probe-results', undefined, 'DELETE');
         setMessage(res.data?.cleared || res.data?.ok ? '体检结论已清除。' : '清除失败：' + (res.data?.error || res.status));
         reloadProbes();
@@ -10044,7 +10111,7 @@ const probeOne = async (id) => {
                   // 强制刷新只打一次；120 秒轮询仍走原路径和缓存策略。
                   setRefreshing(true);
                   try {
-                    const res = await getJson('/workbuddy/models?refresh=1');
+                    const res = await getJson('/workbuddy/models?refresh=1', { timeoutMs: 60_000 });
                     if (res.status === 200 && res.data?.ok !== false) {
                       setMessage(Number(res.data?.staleMs) > 0
                         ? '上游目录刷新失败：正在显示旧缓存，模型列表可能不是最新。'
@@ -10102,13 +10169,15 @@ const probeOne = async (id) => {
                 h('td', null, h('input', {
                   type: 'checkbox',
                   checked: isVisible(m.id),
-                  disabled: denied.includes(m.id),
+                  disabled: denied.includes(m.id) || (m.official === false && !includeUnofficial),
                   onChange: () => toggleVisible(m.id),
                   // 窄卡片布局会隐藏表头，复选框必须自己说清是哪个模型。
                   'aria-label': t(isVisible(m.id) ? '隐藏' : '显示') + ' ' + m.id,
                   title: denied.includes(m.id)
                     ? '配置里被 modelDeny 排除，勾选不会让它出现在 dsh 选择器里'
-                    : (isVisible(m.id) ? '已显示在 dsh 选择器' : '已隐藏（保存后 dsh 选择器不再出现）'),
+                    : (m.official === false && !includeUnofficial)
+                      ? '官方目录外的模型需先打开「显示官方目录外的模型」总开关才能勾选'
+                      : (isVisible(m.id) ? '已显示在 dsh 选择器' : '已隐藏（保存后 dsh 选择器不再出现）'),
                 })),
                 h('td', null, m.id + (m.id === sampleModel ? ' ★' : '')),
                 h('td', null, m.name ? h(Raw, { text: String(m.name) }) : '',
@@ -10668,15 +10737,22 @@ const probeOne = async (id) => {
       // 换模型后旧档位可能不在新模型的表里：清掉，别把 A 的档位发给 B
       useEffect(() => {
         if (!effort) return;
+        /*
+         * 目录还没加载完（models=[]）时不能清档位：首次渲染 effortOptions.levels
+         * 必然是 []，旧 effect 一跑就把用户已选档位清空，且只依赖 [activeModel]，
+         * 目录到达后不会再校验。
+         */
+        if (!models.length) return;
         if (!effortOptions.levels.includes(effort)) setEffort('');
-      }, [activeModel]);
+      }, [activeModel, models.length, effortOptions.levels.join(','), effort]);
       // 换到输出上限更小的模型时，把超限的 max_tokens 夹到该模型上限 ——
       // 旧实现原样发送，上游直接 400（或按它的上限静默截断）。
       useEffect(() => {
+        if (!models.length) return; // 目录未到（cap=NaN）时先别管；目录到达后重跑再钳制
         const cap = Number(activeInfo?.maxTokens);
         const current = Number(maxTokens);
         if (cap > 0 && Number.isFinite(current) && current > cap) setMaxTokens(String(cap));
-      }, [activeModel]);
+      }, [activeModel, models.length, activeInfo?.maxTokens, maxTokens]);
 
       useEffect(() => {
         const el = boxRef.current;
@@ -10840,8 +10916,15 @@ const probeOne = async (id) => {
           }
           attachMeta();
         } catch (e2) {
-          if (e2?.name !== 'AbortError') failTurn(String(e2?.message || e2), '已中断');
-          else { attachMeta('已停止'); dropEmptyAssistant(); }
+          if (e2?.name !== 'AbortError') {
+            // 网络断连 / fetch 失败不是「已中断」：那是错误；只有用户点停止才是已中断/已停止
+            failTurn(String(e2?.message || e2), '错误');
+          } else {
+            attachMeta('已停止');
+            dropEmptyAssistant();
+            // 一个字都没收到就被停止：把原文还回输入框（与其它失败路径同口径）
+            if (!gotContent) setInput((current) => current || text);
+          }
         } finally {
           setStreaming(false);
           abortRef.current = null;
@@ -10975,8 +11058,7 @@ const probeOne = async (id) => {
       if (keyword.trim()) all = all.filter((l) => l.toLowerCase().includes(keyword.trim().toLowerCase()));
       const clearLog = async () => {
         // 破坏性操作：先确认，再把结果说出来（旧实现点了没反应）
-        if (typeof window.confirm === 'function'
-          && !window.confirm(t('确定清空桥日志？\n\n只截断本机的 bridge.log（追踪问题用的历史会丢），不影响桥的运行。'))) return;
+        if (!askConfirm(t('确定清空桥日志？\n\n只截断本机的 bridge.log（追踪问题用的历史会丢），不影响桥的运行。'))) return;
         setClearing(true);
         setMessage('');
         const res = await postJson('/workbuddy/log', undefined, 'DELETE');
@@ -11629,7 +11711,10 @@ const probeOne = async (id) => {
       const pollFailures = useRef(0);
       const cancelRef = useRef(false);
       const en = useLang() === 'en';
-      useEffect(() => () => { alive.current = false; }, []);
+      useEffect(() => {
+        alive.current = true;
+        return () => { alive.current = false; };
+      }, []);
       // 状态已经在别处变成"已登录"：立刻停掉轮询，别让后台一直问。
       useEffect(() => {
         const state = status?.bridge?.state;
@@ -11660,7 +11745,7 @@ const probeOne = async (id) => {
           if (stopped || inFlight) return;
           inFlight = true;
           try {
-            const res = await postJson('/workbuddy/login/poll', { state: pending.state });
+            const res = await postJson('/workbuddy/login/poll', { state: pending.state }, undefined, { timeoutMs: 40_000 });
             if (stopped || !alive.current) return;
             const d = res.data || {};
             if (d.status === 'ready') {
@@ -11718,7 +11803,7 @@ const probeOne = async (id) => {
         cancelRef.current = false;
         pollFailures.current = 0;
         try {
-          const res = await postJson('/workbuddy/login/start', { region, open: true });
+          const res = await postJson('/workbuddy/login/start', { region, open: true }, undefined, { timeoutMs: 40_000 });
           if (!alive.current || cancelRef.current) return;
           if (res.data?.ok && res.data?.state && res.data?.url) {
             pollFailures.current = 0;
@@ -11866,7 +11951,7 @@ const probeOne = async (id) => {
           try { chatAbortRef.current.abort(); } catch (e) { /* 已经结束 */ }
         }
       }, []);
-      const { data: status, reload: reloadStatus } = useJson('/workbuddy/status', { interval: 8000 });
+      const { data: status, error: statusError, reload: reloadStatus } = useJson('/workbuddy/status', { interval: 8000 });
       /*
        * 轻量身份轮询：2 秒一次，只读「桥现在服务谁」。账号一变立刻通知所有
        * 已挂载面板重拉 —— 不必等状态 8 秒、模型 120 秒、账号 60 秒的轮询。
@@ -11912,11 +11997,11 @@ const probeOne = async (id) => {
       }, [chatModelValid]);
 
       const act = useCallback(async (action) => {
-        if ((action === 'stop' || action === 'restart') && typeof window.confirm === 'function') {
+        if (action === 'stop' || action === 'restart') {
           const question = action === 'stop'
             ? t('确定停止桥？正在进行的请求会被中断。')
             : t('确定重启桥？正在进行的请求会被中断。');
-          if (!window.confirm(question)) return;
+          if (!askConfirm(question)) return;
         }
         setBusy(true);
         setError('');
@@ -12036,7 +12121,11 @@ const probeOne = async (id) => {
             className: 'wb-tab' + (tab === t.id ? ' on' : ''),
             onClick: () => switchTab(t.id),
           }, t.label))),
-        !status ? h(Card, null, '正在读取状态…') : null,
+        !status ? (statusError
+          ? h(Card, null,
+            h(Alert, { bad: true }, String(statusError)),
+            h('div', { className: 'wb-actions' }, h(Btn, { onClick: () => { void reloadStatus(); } }, lang === 'en' ? 'Retry' : '重试')))
+          : h(Card, null, lang === 'en' ? 'Reading status…' : '正在读取状态…')) : null,
         status ? h('div', {
           key: tab,
           id: 'wb-panel-' + tab,
@@ -12403,6 +12492,7 @@ const probeOne = async (id) => {
       const acctCheckinApi = useJson('/workbuddy/checkin/accounts', {
         interval: 300000,
         enabled: tab === 'checkin',
+        timeoutMs: 60_000,
       });
       const loginApi = useJson('/workbuddy/login', { interval: 60000, enabled: tab === 'account' });
       /*
@@ -12437,7 +12527,7 @@ const probeOne = async (id) => {
        * 余额走 /workbuddy/quota-all（一次拿全部，桥侧 60 秒缓存）；
        * 换号阈值与设置页、控制台共用同一个 .env 键。
        */
-      const railQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000 });
+      const railQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000, timeoutMs: 60_000 });
       const railSwitchApi = useJson('/workbuddy/auto-switch', { interval: 0, enabled: tab === 'account' });
       const [railSwitchBusy, setRailSwitchBusy] = useState(false);
       /** uid → 余额（读不到为 null，显示破折号而不是 0）。 */
@@ -12758,8 +12848,8 @@ const probeOne = async (id) => {
         setNotice({ text: '', bad: false });
         try {
           // 与控制台同一口径：控制台在就给控制台（它会记 .state.json），否则直接问桥。
-          let res = await postJson(CONSOLE_API + '/checkin', {});
-          if (res.status === 503 || res.status === 404) res = await postJson('/workbuddy/checkin?claim=1', {});
+          let res = await postJson(CONSOLE_API + '/checkin', {}, undefined, { timeoutMs: 45_000 });
+          if (res.status === 503 || res.status === 404) res = await postJson('/workbuddy/checkin?claim=1', {}, undefined, { timeoutMs: 45_000 });
           const payload = res.data || {};
           setNotice({
             text: payload.ok === false
@@ -12780,7 +12870,7 @@ const probeOne = async (id) => {
         setBusy('claimAll');
         setNotice({ text: '', bad: false });
         try {
-          const res = await postJson('/workbuddy/checkin/all', {});
+          const res = await postJson('/workbuddy/checkin/all', {}, undefined, { timeoutMs: 120_000 });
           const totals = res.data?.totals || null;
           setNotice({
             text: res.data?.ok === false
@@ -12915,7 +13005,7 @@ const probeOne = async (id) => {
           if (!modelId || tpsState.busy) return;
           setTpsState({ model: modelId, busy: true, sample: null, error: '' });
           try {
-            const res = await getJson('/workbuddy/tps?model=' + encodeURIComponent(modelId));
+            const res = await getJson('/workbuddy/tps?model=' + encodeURIComponent(modelId), { timeoutMs: 160_000 });
             const d = res.data || {};
             if (d.ok && d.sample) {
               setTpsState({ model: modelId, busy: false, sample: d.sample, error: '' });
@@ -12969,7 +13059,9 @@ const probeOne = async (id) => {
         const effortChanged = Boolean(draftEffort) && draftEffort !== currentEffort;
         const dirty = Boolean(picked) && (modelChanged || effortChanged);
         const pickedLimit = picked ? limitByModel.get(picked) : null;
-        const shownCount = models.filter((m) => isShown(m)).length;
+        // 分子分母同口径（都在筛选后的 shownList 里数）：旧实现分子数全量、分母数筛选后，
+        // 一搜索就出现「已选 16 / 2」。
+        const shownCount = shownList.filter((m) => isShown(m)).length;
         const hasDraftVisible = draftVisible !== null;
         return h(Fragment, null,
           h(Card, { title: t('模型') },
@@ -13896,10 +13988,16 @@ const probeOne = async (id) => {
                           ? t('这个模型的额度用尽了；换模型或换号可继续。')
                           : t('只是瞬时限流，稍等再试即可。'))
                     : null)
-                : h('div', { className: 'wb-rail-empty' },
-                  limitsApi.data?.expiredCount > 0
-                    ? t('额度已恢复（刚到期移除）。')
-                    : t('没有账号触顶（最近 10 分钟）。'))));
+                : limitsApi.error
+                  /*
+                   * 读取失败时**不能**再渲染「没有账号触顶」：旧实现同时显示红色错误
+                   * 和这句空态，自相矛盾（注释还写着"两种状态要分开处理"）。
+                   */
+                  ? h('div', { className: 'wb-rail-empty' }, String(limitsApi.error))
+                  : h('div', { className: 'wb-rail-empty' },
+                    limitsApi.data?.expiredCount > 0
+                      ? t('额度已恢复（刚到期移除）。')
+                      : t('没有账号触顶（最近 10 分钟）。'))));
       };
 
       const tabs = [

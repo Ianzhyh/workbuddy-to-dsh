@@ -19,7 +19,16 @@ export function useNativeInputSync<T extends HTMLInputElement | HTMLSelectElemen
       cleanupRef.current = null;
     }
     if (!el) return;
-    const handler = () => cbRef.current(el);
+    const handler = (e: Event) => {
+      /*
+       * 冒泡事件（真实用户点击/键盘、以及测试里模拟的 `new Event('change', {bubbles:true})`）
+       * React 自己的 onChange 已经会回调；这里再调一次就是同一操作双发（Switch 会一次
+       * 发 2~3 个 POST）。这个钩子只需兜住 React 监听不到的**非冒泡**事件 —— 外部脚本
+       * 直接改 `.value` / `.checked` 后手动 dispatch 的那种。
+       */
+      if (e.bubbles) return;
+      cbRef.current(el);
+    };
     el.addEventListener('change', handler);
     el.addEventListener('input', handler);
     cleanupRef.current = () => {

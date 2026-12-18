@@ -37,6 +37,8 @@ interface ChatRound {
   meta: string;
   error?: string;
   streaming?: boolean;
+  /** 本轮实际使用的模型（中途切模型后，旧轮次仍显示当时的模型） */
+  model?: string;
 }
 
 const EFFORT_LABELS: Record<string, { zh: string; en: string }> = {
@@ -87,8 +89,16 @@ export const ChatPlaygroundPanel: React.FC = () => {
   const [streaming, setStreaming] = useState(false);
   const [validationError, setValidationError] = useState('');
   const chatCtrlRef = useRef<AbortController | null>(null);
+  const chatGenRef = useRef(0);
   const chatOutRef = useRef<HTMLDivElement | null>(null);
   const roundSeqRef = useRef(0);
+
+  // 面板卸载（切页签）时中止在途请求，避免后台继续跑完并计费
+  useEffect(() => () => {
+    chatGenRef.current += 1;
+    chatCtrlRef.current?.abort();
+    chatCtrlRef.current = null;
+  }, []);
 
   // Bridge Log Drawer state (polls every 3s ONLY when open!)
   const [logOpen, setLogOpen] = useState(false);
@@ -195,12 +205,13 @@ export const ChatPlaygroundPanel: React.FC = () => {
     setValidationError('');
 
     const roundId = ++roundSeqRef.current;
+    const gen = chatGenRef.current;
     historyRef.current.push({ role: 'user', content: text });
     const reqMessages = [...historyRef.current];
 
     setRounds((prev) => [
       ...prev,
-      { id: roundId, userText: text, assistantText: '', reasoningChars: 0, meta: t('等待首字节…', 'Waiting for first token…'), streaming: true },
+      { id: roundId, userText: text, assistantText: '', reasoningChars: 0, meta: t('等待首字节…', 'Waiting for first token…'), streaming: true, model: selectedModelId },
     ]);
     scrollChatIfNearBottom(true);
 
@@ -239,6 +250,15 @@ export const ChatPlaygroundPanel: React.FC = () => {
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
+          /*
+           * 「清空对话 / 切页签」会让代数 +1：旧请求的后续数据、历史与状态都不得
+           * 再碰新会话（否则无内容分支的 historyRef.pop() 会把刚重置的 system 删掉，
+           * 已有部分输出时又会把旧回答 append 进新会话）。
+           */
+          if (chatGenRef.current !== gen) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
           buf += decoder.decode(value, { stream: true });
           const lines = buf.split('\n');
           buf = lines.pop() || '';
@@ -273,6 +293,7 @@ export const ChatPlaygroundPanel: React.FC = () => {
         }
       }
 
+      if (chatGenRef.current !== gen) return;
       const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
       if (!answer) {
         historyRef.current.pop();
@@ -311,6 +332,7 @@ export const ChatPlaygroundPanel: React.FC = () => {
         );
       }
     } catch (err) {
+      if (chatGenRef.current !== gen) return;
       const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
       if ((err as Error)?.name === 'AbortError') {
         if (answer) historyRef.current.push({ role: 'assistant', content: answer });
@@ -334,13 +356,16 @@ export const ChatPlaygroundPanel: React.FC = () => {
         );
       }
     } finally {
-      chatCtrlRef.current = null;
-      setStreaming(false);
+      if (chatCtrlRef.current === ctrl) chatCtrlRef.current = null;
+      if (chatGenRef.current === gen) setStreaming(false);
     }
   };
 
   const handleClearChat = () => {
+    chatGenRef.current += 1;
     chatCtrlRef.current?.abort();
+    chatCtrlRef.current = null;
+    setStreaming(false);
     historyRef.current = [{ role: 'system', content: 'You are a concise assistant.' }];
     setRounds([]);
     setValidationError('');
@@ -498,6 +523,8 @@ export const ChatPlaygroundPanel: React.FC = () => {
               setPrompt(e.target.value);
             }}
             onKeyDown={(e) => {
+              // 中文输入法组词阶段按 Enter 只是选候选词，不能当发送
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
@@ -644,7 +671,7 @@ export const ChatPlaygroundPanel: React.FC = () => {
                     <div className="flex items-center justify-between gap-4">
                       <div className="flex items-center gap-2 text-[11.5px] font-semibold" style={{ color: 'var(--primary-text)' }}>
                         <Bot className="h-3.5 w-3.5" />
-                        <span className="mono">{selectedModelId}</span>
+                        <span className="mono">{r.model || selectedModelId}</span>
                         {r.reasoningChars > 0 && (
                           <span className="wb-tag wb-tag-promo">
                             <Brain className="h-3 w-3" />

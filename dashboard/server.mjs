@@ -118,6 +118,15 @@ const SECURITY_HEADERS = {
 };
 
 function sendJson(res, code, body) {
+  /*
+   * 响应头已经发出去（流式透传中途出错、上层 catch 再来回 500）时不能再
+   * writeHead —— 那会抛 ERR_HTTP_HEADERS_SENT，而异常发生在 catch 里就没人接了。
+   * 这里安全收尾：已发头/已结束只结束响应，不覆盖已写出的内容。
+   */
+  if (res.headersSent || res.writableEnded) {
+    try { if (!res.writableEnded) res.end(); } catch { /* 已断开 */ }
+    return;
+  }
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -143,6 +152,25 @@ function originAllowed(req) {
   let host;
   try { host = new URL(origin).hostname; } catch { return false; } // 含 `Origin: null`
   const bare = String(host).replace(/^\[|\]$/g, '');
+  return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
+}
+
+/**
+ * Host 头是否指向本机回环（DNS rebinding 的第二道防线）。
+ *
+ * 只校验 Origin 不够：攻击者把自己的域名（evil.example）解析到 127.0.0.1 后，
+ * 浏览器访问 `http://evil.example:8792/` 发出的请求是**同源**的 —— 既不带
+ * `Origin`（同源 fetch 没有），JS 也能自由带 `x-workbuddy-panel`。此时唯一
+ * 还保留真实访问意图的字段就是 `Host: evil.example:8792`。控制台只绑回环，
+ * 合法访问的 Host 必然是 127.0.0.1 / localhost / [::1]。
+ * 没有 Host（HTTP/1.0、本机原始 socket）时放行 —— 那不是浏览器能构造的形状。
+ */
+function hostAllowed(req) {
+  const raw = req.headers.host;
+  if (!raw) return true;
+  let hostname;
+  try { hostname = new URL(`http://${raw}`).hostname; } catch { return false; }
+  const bare = String(hostname).replace(/^\[|\]$/g, '').toLowerCase();
   return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
 }
 
@@ -351,14 +379,23 @@ function probePortPid(port) {
     };
     // 探测命令本身卡住时必须能放弃：否则"停桥"会挂在一个永远不返回的 netstat 上
     const killer = setTimeout(() => { try { child.kill(); } catch { /* 已经退了 */ } finish(undefined); }, 5000);
+    // 显式 utf8 流解码：按块 Buffer.toString() 会把跨块的多字节字符切坏
+    child.stdout.setEncoding('utf8');
     child.stdout.on('data', (c) => {
       out += c;
       // 输出量兜底：真出问题时别把整个 stdout 攒进内存
       if (out.length > 4 * 1024 * 1024) { try { child.kill(); } catch { /* 同上 */ } finish(undefined); }
     });
     child.on('error', () => finish(undefined));
-    child.on('close', () => {
-      if (process.platform === 'win32') { finish(parsePortPid(out, port)); return; }
+    child.on('close', (code) => {
+      if (process.platform === 'win32') {
+        // netstat 自身失败（非 0 退出）时输出不可信：是「探测不出来」而不是「没有监听者」
+        if (code !== 0) { finish(undefined); return; }
+        finish(parsePortPid(out, port));
+        return;
+      }
+      // lsof：退出码 1 = 没有匹配（确认无监听者）；其它非 0 是探测失败
+      if (code !== 0 && code !== 1) { finish(undefined); return; }
       const pid = Number(out.split('\n').map((s) => s.trim()).filter(Boolean)[0]);
       // 命令正常退出、输出解析不出 PID → 这是「确认没有监听者」，返回 null
       finish(Number.isInteger(pid) && pid > 0 ? pid : null);
@@ -634,7 +671,18 @@ function cleanProbeEntry(raw) {
     ms: Number.isFinite(Number(raw.ms)) ? Math.max(0, Math.round(Number(raw.ms))) : 0,
     at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : Date.now(),
   };
-  if (Number.isFinite(Number(raw.credit))) entry.credit = Number(raw.credit);
+  if (Number.isFinite(Number(raw.credit)) && raw.credit !== null && raw.credit !== '' && raw.credit !== undefined) {
+    entry.credit = Number(raw.credit);
+  }
+  /*
+   * `inputTokens` / `promptTokens`：页面每条结果都带、刷新后在可用性标签上显示
+   * 「· 20k」；旧白名单只留 ok/ms/at/credit/error —— 存进去就被丢，刷新即消失。
+   */
+  for (const key of ['inputTokens', 'promptTokens']) {
+    if (Number.isFinite(Number(raw[key])) && raw[key] !== null && raw[key] !== '' && raw[key] !== undefined) {
+      entry[key] = Math.max(0, Math.round(Number(raw[key])));
+    }
+  }
   if (typeof raw.error === 'string' && raw.error) entry.error = raw.error.slice(0, PROBE_MAX_ERROR);
   return entry;
 }
@@ -1270,10 +1318,8 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
  * 的最终 429 次数；达到阈值后按「账号」页顺序切到下一个可用账号。插件来源
  * 不在本功能范围（dsh 插件侧有自己的同名 opt-in）。
  */
-const ACCOUNT_FAILOVER_AFTER = config.dashboard.accountFailoverAfter;
 let accountFailoverBusy = false;
 let lastAccountFailoverAt = 0;
-
 /**
  * 从 /v1/quota/all 的行里抽出两类「上游实测反证」：
  *   authedUids  —— 没有报错且读到了数字余额（凭据仍被上游认可）
@@ -1369,11 +1415,18 @@ async function maybeAutoSwitchAccount() {
 
 let accountFailoverTimer = null;
 function startAccountFailoverWatchdog() {
-  if (!ACCOUNT_FAILOVER_AFTER) return;
+  /*
+   * 读**实时**配置，不能用启动时的快照常量：`/api/auto-switch` 会改
+   * `config.dashboard.accountFailoverAfter` 再调 `restartAccountFailoverWatchdog()`；
+   * 旧实现判断的是模块加载时的常量（默认 0），面板上打开开关后定时器永远起不来，
+   * 界面却提示已开启；反之关掉开关还会留下空转的定时器。
+   */
+  const after = Number(config.dashboard.accountFailoverAfter) || 0;
+  if (!(after > 0)) return;
   if (accountFailoverTimer) return; // 幂等
   accountFailoverTimer = setInterval(() => { void maybeAutoSwitchAccount(); }, 10_000);
   accountFailoverTimer.unref?.();
-  console.log(`限流自动切号已开启：同一模型 10 分钟内 ${ACCOUNT_FAILOVER_AFTER} 次瞬时 429 后切换账号；账号用量上限（6004/14018）一次即切`);
+  console.log(`限流自动切号已开启：同一模型 10 分钟内 ${after} 次瞬时 429 后切换账号；账号用量上限（6004/14018）一次即切`);
 }
 /** 阈值改了之后重启看门狗：参数变化靠每次读 `config.dashboard.accountFailoverAfter` 生效。 */
 function restartAccountFailoverWatchdog() {
@@ -1561,11 +1614,15 @@ function serveStatic(res, pathname) {
     res.end('403');
     return;
   }
-  // 只服务页面真正需要的文件：**拒绝点文件与备份/临时文件**。
-  // 实测 `GET /index.html.bak` 会 200 返回整份旧页面 —— 这不是密钥泄漏，但它把
-  // 工作副本（历史版本、编辑器残留）暴露给任何能打到本机端口的人。静态目录属于
-  // "发布物"，不该连带把工作区状态一起发出去。
-  const denied = rel.split(/[\\/]/).some((seg) => seg.startsWith('.'))
+  /*
+   * 只服务页面真正需要的文件：**拒绝点文件、备份/临时文件与 Windows ADS 流**。
+   * 实测 `GET /index.html.bak` 会 200 返回整份旧页面 —— 这不是密钥泄漏，但它把
+   * 工作副本（历史版本、编辑器残留）暴露给任何能打到本机端口的人。
+   * Windows 上 `index.html.bak::$DATA`（NTFS 备用数据流）能绕过旧正则读到同一份
+   * 备份：`.bak` 后面是 `:` 而不是 `.`/结尾，`(\.|$)` 不匹配；所以带 `:` 的路径段
+   * 一律拒绝（POSIX 上合法文件名带冒号的情况在发布物里不存在）。
+   */
+  const denied = rel.split(/[\\/]/).some((seg) => seg.startsWith('.') || seg.includes(':'))
     || /\.(bak|orig|tmp|swp|rej|save)(\.|$)/i.test(rel);
   if (denied) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1711,10 +1768,13 @@ const server = createServer(async (req, res) => {
   const route = url.pathname;
 
   try {
-    // 跨站来源一律拒（DNS rebinding 的防线，见 originAllowed 的说明）。
+    // 跨站来源 / 非回环 Host 一律拒（DNS rebinding 的两道防线，见 originAllowed / hostAllowed）。
     // 放在最前面：无论读还是写、无论路由存不存在，跨站形状的请求都进不来。
     if (!originAllowed(req)) {
       return sendJson(res, 403, { ok: false, error: 'cross-origin request rejected (this console serves local clients only)' });
+    }
+    if (!hostAllowed(req)) {
+      return sendJson(res, 403, { ok: false, error: 'invalid Host header (this console serves loopback clients only)' });
     }
     /*
      * 只有**通过来源校验**的请求才算活动。原先放在 origin 检查之前：任意网页
@@ -1761,7 +1821,7 @@ const server = createServer(async (req, res) => {
      * 不能让一个跨站简单请求随随便便读到 —— 所以即使只是读也要求面板头。
      * `/api/account/archive` 同理：它是账号清单的第二份（含存档时间与路径）。
      */
-    const PANEL_ONLY_GET = new Set(['/api/connect', '/api/clients', '/api/diagnose', '/api/accounts', '/api/account/archive', '/api/account/safe-switch', '/api/limits']);
+    const PANEL_ONLY_GET = new Set(['/api/connect', '/api/clients', '/api/diagnose', '/api/accounts', '/api/account/archive', '/api/account/safe-switch', '/api/limits', '/api/tps', '/api/import']);
     const needsPanel = !isRead
       || PANEL_ONLY_GET.has(route)
       || (route === '/api/models' && url.searchParams.get('refresh') === '1');
@@ -1823,7 +1883,7 @@ const server = createServer(async (req, res) => {
        * （.state.json 里的钉住文件）去配积分会出现「账号新、余额旧」（issue #6）。
        */
       const health = await bridgeHealth();
-      const bridgeAccount = health.body?.auth?.userId || '';
+      let bridgeAccount = health.body?.auth?.userId || '';
       const bridgePid = Number(health.body?.pid) || 0;
       if (bridgePid && bridgePid !== lastBridgePid) {
         if (lastBridgePid) invalidateQuotaCache();
@@ -1849,8 +1909,18 @@ const server = createServer(async (req, res) => {
         try {
           const pin = await reconcileAccountPin();
           if (pin.changed) {
-            await applyAccountPinCorrection(pin);
+            const correction = await applyAccountPinCorrection(pin);
             creds = await credentialStatus();
+            /*
+             * 校正可能重启桥并换了生效账号（比如从旧钉住快照切回桌面号）：
+             * 重启后的账号才是积分该归属的人。不重读 /health 的话下面还拿
+             * 校正前的 bridgeAccount 当 expectedAccount —— 新账号的余额被
+             * 按账号核对判成不匹配而丢弃（或把旧账号的缓存当成新账号的）。
+             */
+            if (correction?.applied) {
+              const after = await bridgeHealth();
+              if (after?.body?.auth?.userId) bridgeAccount = after.body.auth.userId;
+            }
           }
         } catch (err) {
           console.warn(`概览校正账号钉住失败：${err.message}`);
@@ -2048,11 +2118,24 @@ const server = createServer(async (req, res) => {
     }
 
     if (route === '/api/import' && req.method === 'POST') {
-      let body = {};
+      /*
+       * 解析失败**不能**吞成 `{}`：空 body 等于一次默认全量导入（dryRun:false），
+       * 非法 JSON 或超限请求会变成真实的写盘/备份操作。超限回 413（并 resume 丢弃余量），
+       * 非法 JSON / 非对象回 400。
+       */
+      let body;
       try {
-        body = JSON.parse((await readBody(req)) || '{}');
-      } catch {
-        body = {};
+        const raw = await readBody(req);
+        body = raw ? JSON.parse(raw) : {};
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        const isSyntax = err instanceof SyntaxError;
+        sendJson(res, 400, { ok: false, error: isSyntax ? '请求体不是合法 JSON' : String(err?.message || err) });
+        return;
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+        return;
       }
       /*
        * 与插件路由共用 runImportRequest：映射 keys/sessionIds/clientId/userId/
@@ -2240,8 +2323,18 @@ const server = createServer(async (req, res) => {
       const rec = recordedConnect(id);
       const rawModel = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : null;
       const explicitModels = normalizeModelList(body?.models);
-      const chosen = resolveModelChoice(base, client, rawModel || rec.model);
-      const selection = resolveSelection(base, client, explicitModels || rec.models);
+      /*
+       * 记录里「上次接的那批模型」可能已经下架：原样当显式选择传下去会被
+       * assertModelKnown/assertModelsKnown 挡成 400「未知的模型」—— 而界面切回桥时
+       * 只发 `{client, mode}`，用户没有任何入口改掉这条记录，于是永远切不回去。
+       * 只保留仍在当前目录里的记录项；全没了就退回「文件里现有的 / 精选集」。
+       */
+      const knownIds = base?.catalogIds instanceof Set && base.catalogIds.size ? base.catalogIds : null;
+      const stillKnown = (m) => typeof m === 'string' && m !== '' && (!knownIds || knownIds.has(m));
+      const recModel = stillKnown(rec.model) ? rec.model : null;
+      const recModels = Array.isArray(rec.models) ? rec.models.filter(stillKnown) : [];
+      const chosen = resolveModelChoice(base, client, rawModel || recModel);
+      const selection = resolveSelection(base, client, explicitModels || (recModels.length ? recModels : null));
       const bad = assertModelKnown(chosen, base) || assertModelsKnown(selection, base);
       if (bad) return sendJson(res, 400, { ok: false, error: bad });
       const context = contextForClient(base, id, chosen, selection);
@@ -2308,12 +2401,13 @@ const server = createServer(async (req, res) => {
       // 客户端已经断开时没人收响应，但**停桥必须照做**（用户取消/关页不该让桥
       // 留着）；而且要对齐 proxyChat 的做法——断了就取消后续的等待，别为一个
       // 没人要的响应白等 5 秒端口轮询。
-      const ac = new AbortController();
-      const onClientClose = () => { if (!res.writableEnded) ac.abort(); };
+      let clientGone = false;
+      const onClientClose = () => { if (!res.writableEnded) clientGone = true; };
       res.on('close', onClientClose);
       try {
+        // 停桥本身照做（不随断连取消，否则桥会留在半停状态）；只是没人收响应时不再写回
         const result = await runBridgeLifecycle(() => stopBridgeAndWait());
-        if (!ac.signal.aborted) sendJson(res, 200, result);
+        if (!clientGone && !res.writableEnded) sendJson(res, 200, result);
       } finally {
         res.off('close', onClientClose);
       }
@@ -2522,8 +2616,24 @@ const server = createServer(async (req, res) => {
     }
     if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'GET or POST only' }); return; }
     try {
-      const rawBody = await readBody(req).catch(() => '');
-      const body = rawBody ? JSON.parse(rawBody) : null;
+      /*
+       * 读体失败不能吞成空串：`.catch(() => '')` 会让 after 变成 0 并**清掉 .env 里的
+       * 阈值**（静默关闭自动换号）。超限回 413、非法 JSON 回 400，都不改配置。
+       */
+      let rawBody;
+      try {
+        rawBody = await readBody(req);
+      } catch (e) {
+        if (e.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        throw e;
+      }
+      let body = null;
+      try {
+        body = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+        return;
+      }
       const raw = Number(body && body.after);
       const after = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 0;
       /*
@@ -2948,11 +3058,6 @@ const server = createServer(async (req, res) => {
         const hit = listed.accounts.find((a) => a.name === file);
         if (!hit) throw new Error(`未知账号：${file}`);
         /*
-         * **当前生效中的那个不允许隐藏**：它正被桥用来读凭据，藏起来只会让用户在列表里
-         * 找不到自己正在用的账号。要停用它得先切到别的账号。
-         */
-        if (hidden && hit.active) throw new Error('当前生效中的账号不能隐藏，请先切换到别的账号');
-        /*
          * 列表是"一个账号一行"（同一号的几份登录文件由 lib/diagnostics.mjs 合并），
          * 但 `.state.json` 里的隐藏清单应按**原始登录文件名**记（不能写展示名：
          * `workbuddy-desktop.info（.workbuddy\auth）` 这种带目录后缀的字符串不是任何
@@ -2960,6 +3065,15 @@ const server = createServer(async (req, res) => {
          */
         const groups = listed.accounts
           .filter((a) => (a.aliasKey || a.name) === (hit.aliasKey || hit.name));
+        /*
+         * **当前生效中的那个不允许隐藏**：它正被桥用来读凭据，藏起来只会让用户在列表里
+         * 找不到自己正在用的账号。要停用它得先切到别的账号。
+         * 按**整组**判断：一次操作会把同组的所有原始文件都写进隐藏清单 —— 只看 hit
+         * 这一份的话，同组另一份文件正是当前生效文件时会被一起隐藏。
+         */
+        if (hidden && (hit.active || groups.some((a) => a.active))) {
+          throw new Error('当前生效中的账号不能隐藏，请先切换到别的账号');
+        }
         const group = [...new Set(groups.map((a) => a.fileName || a.name))];
         /*
          * 隐藏时记下「当时它是否可用」：
@@ -3063,8 +3177,19 @@ const server = createServer(async (req, res) => {
     }
 
     if (route === '/api/account/rebuild' && req.method === 'POST') {
+      let parsed;
       try {
-        const parsed = await readBody(req).then((raw) => (raw ? JSON.parse(raw) : {})).catch(() => ({}));
+        const raw = await readBody(req);
+        parsed = raw ? JSON.parse(raw) : {};
+      } catch (err) {
+        /*
+         * 解析失败不能当 `{}`：uid 变空会触发「按插件凭据重建全部缺失快照」的批量操作。
+         */
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        sendJson(res, 400, { ok: false, error: err instanceof SyntaxError ? '请求体不是合法 JSON' : String(err?.message || err) });
+        return;
+      }
+      try {
         const uid = typeof parsed?.uid === 'string' ? parsed.uid.trim() : '';
         const body = await bridgeAccountsRebuild(uid || undefined);
         if (body?.ok) {
@@ -3311,7 +3436,14 @@ const server = createServer(async (req, res) => {
         if (e.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
         throw e;
       }
-      await proxyChat(req, res, JSON.parse(raw));
+      let chatBody;
+      try {
+        chatBody = JSON.parse(raw);
+      } catch {
+        sendJson(res, 400, { error: '请求体不是合法 JSON' });
+        return;
+      }
+      await proxyChat(req, res, chatBody);
       return;
     }
 

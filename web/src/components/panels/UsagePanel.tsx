@@ -112,7 +112,9 @@ export const UsagePanel: React.FC = () => {
     () =>
       buckets.map((b) => {
         if (trendGran === 'hour') {
-          const hr = String(b.hour || b.label || '').slice(-2);
+          // 桥的小时桶字段是 `key`（`YYYY-MM-DD HH`）；旧实现读 hour/label 得空串，
+          // 24 个桶的横轴全变成「:00 / 时」。
+          const hr = String(b.key || b.hour || b.label || '').slice(-2);
           return en ? `${hr}:00` : `${hr} 时`;
         }
         const mmdd = String(b.day || b.label || '').slice(5);
@@ -311,7 +313,11 @@ export const UsagePanel: React.FC = () => {
   };
 
   const handleExportCsv = () => {
-    const src = usageDay || data;
+    /*
+     * 导出当前视图的数据：旧实现 `usageDay || data` 在切到「按周 / 24 小时」后
+     * 仍优先拿上一次按天的缓存（usageDay），导出的不是眼前这张图。
+     */
+    const src = data;
     if (!src || !src.models?.length) {
       setMsg(t('暂无可导出的用量数据。', 'No usage data to export.'), 'err');
       return;

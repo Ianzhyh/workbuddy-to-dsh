@@ -289,8 +289,15 @@ export function importSessions({
       });
     } catch (error) {
       result.failed += 1;
-      if (backupList.length) result.backups += backupList.length;
-      result.items.push(failedItem(s, error, backupList));
+      /*
+       * 备份阶段中途失败时，已生成的备份挂在 error.backups 上（局部 backupList 还是空的）——
+       * 丢掉它会让磁盘上真实存在的 .bak 在结果/面板里完全看不到。
+       */
+      const failedBackups = backupList.length
+        ? backupList
+        : (Array.isArray(error?.backups) ? error.backups.filter(Boolean) : (error?.backup ? [error.backup] : []));
+      if (failedBackups.length) result.backups += failedBackups.length;
+      result.items.push(failedItem(s, error, failedBackups));
     }
   }
 
@@ -317,7 +324,16 @@ function createManualSessionWriter({ dshHome } = {}) {
           sessionsRoot, dshId, [targetFile, item?.existingFile || existingFile], backupDir,
         );
       } catch (error) {
-        throw new Error(String(error?.message || error), { cause: error });
+        // 保留已生成的备份（error.backups），别 new Error 时丢掉
+        const wrapped = new Error(String(error?.message || error), { cause: error });
+        if (Array.isArray(error?.backups) && error.backups.length) {
+          wrapped.backups = error.backups.slice();
+          wrapped.backup = error.backups[0];
+        } else if (error?.backup) {
+          wrapped.backups = [error.backup];
+          wrapped.backup = error.backup;
+        }
+        throw wrapped;
       }
     }
     try {
