@@ -19,6 +19,8 @@
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-18
+
 ### Changed
 
 - **成本安全换号：5xx / 网络失败不再自动换号，换号上限默认 2 跳（差距收敛 P0-1）**：
@@ -43,6 +45,15 @@
   - 验证：真实数据 480 会话冷扫描，同步主线程最大间隔 **8503 ms**（心跳 0 次）→ 异步 **95 ms**（心跳 572 次，耗时 8.5s→8.7s），列表快照 `deepEqual`、缓存条数一致；Electron 打包 Node 24.22 下异步 6.3s / 最大间隔 109 ms；新增 `import-async.test.mjs` 8 例（同步/异步结果 deepEqual、缓存、取消、worker 降级、30,000 行大文件解析心跳、异步导入一致性与 yield 等）；路由测试 5/5；`test:plugin` **433 项 / 424 通过 / 0 失败 / 9 跳过**；DSH 环境 flow 12/12；真机探针通过；`release:check` 全绿（lib 328 / bridge 444 / plugin 424；vendor 55 文件）。方案与验收记录见 `docs/import-async-plan-2026-12-18.md`。
 
 ### Fixed
+
+- **全量缺陷修复（插件后端 / 桥 / 控制台 / 共享库 / 面板前端，2026-12-18 审查清单）**：
+  - **插件后端**：`resolveConfig` 的 `.env` 视图由 `apply` 显式传入（显式配置 > 进程 env > 项目 `.env` > 默认，`WORKBUDDY_ACCOUNT_FAILOVER_AFTER` 不再被默认 0 挡住）；`save_to` 给定时的 `present` 路径指向实际落盘文件；`resolveModel` 改用 `toAdapterModel`（`official === false` 模型不再丢元数据）；对话导入先占锁再读体并严格校验 JSON；桥 503 凭据异常归 `AUTH` 不再按 `TRANSPORT` 重试；桥归属校验先 `resolve` 归一化（防 `..` 绕过误杀）且仅 win32/darwin 折叠大小写；start/restart 前同步 `.state.json` 账号选择；`ensure` 等 `pendingRestart` 后再决定拉起；`setAutoSwitch(0)` 停看门狗；自动切号/工具重启桥统一清缓存+预热+广播；`ConsoleSupervisor` 已 abort 信号立即中止；签到成功后作废缓存；媒体落盘 `!body` 分支不再泄漏 fd；`autoStart=false` 时快照补 warmup；`readLimits` 区分 503 凭据异常与桥未运行；显式 start/restart 不再被 `autoStart=false` 拦截。
+  - **桥（账号与额度）**：`preferFreshDesktopAuth` 结果写入缓存、`memoryAuth` 临期仍返回最新 refresh token；池候选刷新只走保险箱/插件凭据库（不篡改当前账号，`activate:false` 写回插件凭据）；自动恢复按账号去重、`forceSwitch` 优先且不被在途 sweep 吞掉、损坏登录文件恢复后正确切换；合成快拒不再覆盖 `resetAt`；`model-busy` 按模型冷却回池；`collectPresentLoginEntries` 认 `WORKBUDDY_AUTH_FILE`；配额快照按账号节流；`refreshExpiresAt` 缺字段不写成 now；DPAPI 密钥排他创建；自动签到前续期过期凭据；插件刷新失败日志不带响应体；拥堵探测失败 60s 退避；`probeAccountByUid` 不再把 `credits:null` 当免费；`meta.json` 读取容忍 BOM；`recentRequests` 透出 `quotaResetAt`。
+  - **控制台**：`ImportPanel` 统一走 `api()`（补 `x-workbuddy-panel`）；自动切号看门狗读实时阈值；新增回环 Host 校验（防 DNS rebinding）；`/api/tps`、`/api/import` 加入 `PANEL_ONLY_GET`，桥侧 `/v1/quota[/all]`、`/v1/tps` 归管理面；overview pin 校正后重读桥账号；`/api/import`、`/api/auto-switch`、`/api/account/rebuild`、`/api/chat` 非法 JSON 不再吞成空对象；隐藏账号按整组判断是否含当前生效号；`upstream-modal` ack 失败后可重试；静态文件拒绝含 `:` 段（Windows ADS）；`cleanProbeEntry` 保留 token 数、`credit:null` 不再变 0；`upstream-watch` 每 6 小时复查、写状态失败如实报错、stdout 显式 utf8；`probePortPid` 非 0 退出视为未知；`sendJson` 已发头安全收尾；切回桥模式时自动过滤已下架的历史模型记录。
+  - **共享库/工具/配置**：双账号出池自动换号门禁修正；临期积分分支空 `uid` 不切回自己；`WORKBUDDY_LAN=1` 经控制台/插件拉起桥也绑 `0.0.0.0`；`reconcileAccountPin` 取钥抖动不清钉住；`credentialDir` 跟随数据目录并带闸门迁移（全新目录不搬、显式 `AUTH_FILE` 不搬 `source.json`）；`parseResetFromText` 支持微秒/带偏移空格时间；`client-connect` 幂等比较与 JSONC 注释丢失提示；`writeRegistration` 只替换 `llm-pi-ai` 分节保留其它配置；`.env` 重复键统一最后一条生效；`find-workbuddy`/`find-dsh`/桥名字扫描每盘独立预算；`log-rotate` 不再先删旧备份；`tray` 端口跟随 `.env`；`doctor --bundle` 读 `WORKBUDDY_CONTEXT_WINDOW`；`cua-bridge` 懒创建 readline。
+  - **面板前端**：超时预算对齐服务端（quota/checkin/tps/import/login/probe/safe-switch）；导入/状态加载失败不再卡在加载态；对话页档位与 `max_tokens` 校验等目录就绪；8 个失败分类与超时文案英文词条补齐；进行中请求耗时按 `startedAt` 实时计算；官方目录外模型禁用态与提示；下拉聚焦当前项；上移/下移按可见列表；`window.confirm` 缺失行为统一；非中断网络错误不再显示「已中断」且中断时回填输入；数字/时间格式跟随语言；StrictMode `alive` 复位。
+  - **其他同步修复**：桥 OpenAI 流式桥接工具名分片还原、`tool_choice` 别名同步、Anthropic/Responses 省略 `index` 的并行工具调用分槽、`custom_tool_call` namespace 还原、空参 `arguments` 规范化、JSON 请求体必须为对象（400）、`/v1/identity` 对非 local 脱敏、`/v1/quota/all` 缓存提升为模块级；导入的 Qoder 分支回溯、WorkBuddy reasoning 归属（兼容两种落盘顺序）、备份失败保留 `backups` 等；控制台 `ClientsPanel`/`ChatPlaygroundPanel`/`UsagePanel`/`ConsoleContext` 等交互修复。
+  - 测试：`lib/failover.test.mjs` 新增双账号/空 uid 用例、`plugin.test.mjs` 新增阈值优先级用例、`workbuddy-import.test.mjs` 新增真实 reasoning 顺序用例、`request-guard` 同步超时文案断言；`test:lib` 331 / `test:bridge` 449 / `test:plugin` 436（427 通过 / 9 跳过 / 0 失败）。
 
 - **对话导入：修复未配对工具调用/结果导致整条会话导入失败（审查 IMP-01）**：
   - 源会话被中断/rewind 后常见「调用没有结果、结果没有调用、重复 callId、结果跨 turn」；
@@ -132,6 +143,7 @@
 
 ### Docs
 
+- 新增 `docs/PLAN-gap-closure-2026-12-18.md`、`docs/PLAN-gap-closure-exec-2026-12-18.md`、`docs/DESIGN-core-guardrails-2026-12-18.md`：换号成本安全、积分口径兜底、三层能力授权等差距收敛的设计与执行计划。
 - 新增 `docs/import-review-2026-12-18.md`：对话导入功能（代码、流程、配置）全面审查问题清单，
   按严重度列出 5 项高、6 项中、9 项低问题，附代码位置、实测证据、影响、改进建议、验收标准与修复顺序；
   `docs/import-workbuddy.md` 顶部增加指向链接。
