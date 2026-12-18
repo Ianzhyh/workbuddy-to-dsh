@@ -1,4 +1,3 @@
-/* global document, window, fetch, sessionStorage, setTimeout, console */
 /**
  * 上游新提交提醒弹窗 —— 独立于 React 打包产物，挂在 </body> 前。
  * 只依赖原生 DOM / fetch，零依赖，与项目风格一致。
@@ -124,11 +123,20 @@
 
     var ack = mkBtn('我已经更新了', '', function () {
       // 持久确认：把当前 sha 记为新基准，直到上游下一次更新才提示
+      // 只有服务端确认 ok 才关闭；否则保持弹窗，用户下次轮询还能看到。
+      ack.disabled = true;
       fetch('/api/upstream-commits/ack', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-workbuddy-panel': '1' },
         body: '{}'
-      }).then(function () { close(); }).catch(function () { close(); });
+      }).then(function (r) {
+        return r.json().then(function (body) {
+          if (r.ok && body && body.ok) { close(); return; }
+          throw new Error((body && body.error) || ('HTTP ' + r.status));
+        });
+      }).catch(function () {
+        ack.disabled = false;
+      });
     });
 
     var view = mkBtn('查看提交', 'wb-primary', function () {

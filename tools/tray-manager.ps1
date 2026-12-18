@@ -254,7 +254,7 @@ function Check-Updates {
     $c = $info.commit
     $date = [string]$c.date
     $msg = [string]$c.message
-    $body = '发现上游新提交：`n`n提交日期：' + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n是否打开该提交页面？"
+    $body = "发现上游新提交：`n`n提交日期：" + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n是否打开该提交页面？"
     $ans = [System.Windows.Forms.MessageBox]::Show(
       $body, 'WorkBuddy Bridge · 发现新提交', 'YesNo', 'Question')
     if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Open-CommitUrl ([string]$c.url) }
@@ -264,7 +264,7 @@ function Check-Updates {
       $sha = ([string]$info.commit.sha).Substring(0, [Math]::Min(8, ([string]$info.commit.sha).Length))
     }
     [System.Windows.Forms.MessageBox]::Show(
-      ('当前已是最新版本。' + "`n`n最近提交：" + $sha + "`n检查时间：" + [string]$info.checkedAt + "`n`n" + $disc),
+      ("当前已是最新版本。" + "`n`n最近提交：" + $sha + "`n检查时间：" + [string]$info.checkedAt + "`n`n" + $disc),
       'WorkBuddy Bridge · 检测更新', 'OK', 'Information')
   }
 }
@@ -278,9 +278,7 @@ function Get-NodeAbsolutePath {
   $candidates = @(
     (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
     (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'),
-    (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe'),
-    'E:\nodejs\node.exe',
-    'E:\harness\resources\runtime\bin\node.exe'
+    (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
   )
   foreach ($c in $candidates) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
   return $null

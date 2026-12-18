@@ -24,6 +24,9 @@ hours1.json
 # 程序写入的运行时状态（如当前选中的账号）
 .state.json
 
+# 上游更新检查的本地基准（dashboard/upstream-watch.mjs 写入）
+dashboard/.upstream-state.json
+
 # 凭据：任何情况下都不得提交
 *.info
 *.info.bak-*

@@ -19,8 +19,6 @@ rem ---------- locate a usable Node.js (same order as the launcher) ----------
 set "NODE_EXE="
 where node >nul 2>nul
 if not errorlevel 1 set "NODE_EXE=node"
-if not defined NODE_EXE if exist "E:\harness\resources\runtime\bin\node.exe" set "NODE_EXE=E:\harness\resources\runtime\bin\node.exe"
-if not defined NODE_EXE if exist "E:\nodejs\node.exe" set "NODE_EXE=E:\nodejs\node.exe"
 if not defined NODE_EXE if exist "%ProgramFiles%\nodejs\node.exe" set "NODE_EXE=%ProgramFiles%\nodejs\node.exe"
 if not defined NODE_EXE if exist "%ProgramFiles(x86)%\nodejs\node.exe" set "NODE_EXE=%ProgramFiles(x86)%\nodejs\node.exe"
 if not defined NODE_EXE if exist "%LOCALAPPDATA%\Programs\nodejs\node.exe" set "NODE_EXE=%LOCALAPPDATA%\Programs\nodejs\node.exe"

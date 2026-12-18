@@ -1788,12 +1788,11 @@ const server = createServer(async (req, res) => {
     /* 托盘「检测更新」：立即联网检查一次并返回状态（会真正干活，需面板头）。 */
     if (route === '/api/upstream-commits/check' && req.method === 'POST') {
       try {
-        return sendJson(res, 200, checkUpstreamNow());
+        return sendJson(res, 200, await checkUpstreamNow());
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: String(err.message || err) });
       }
     }
-
     if (route === '/api/version' && (req.method === 'GET' || req.method === 'HEAD')) {
       return sendJson(res, 200, {
         ok: true,

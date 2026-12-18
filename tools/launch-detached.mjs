@@ -30,7 +30,10 @@ const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
   detached: true,
   windowsHide: true,
   stdio: ['ignore', outFd, errFd],
-  env: { ...process.env, DASHBOARD_OPEN_BROWSER: '1' },
+  // Do not force DASHBOARD_OPEN_BROWSER here: this launcher is used by silent
+  // background start (tray / logon autostart). The tray explicitly opens the
+  // console via tray-actions.mjs, so forcing it here would open the browser twice.
+  env: { ...process.env },
 });
 child.on('error', (err) => {
   process.stderr.write(`[launch] failed to spawn console: ${err.message}\n`);
