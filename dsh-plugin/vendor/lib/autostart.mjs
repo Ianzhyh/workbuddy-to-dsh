@@ -105,11 +105,68 @@ function runPsAsync(script, env, { spawnFn = spawn, platform = process.platform 
 }
 
 /**
- * 异步读取当前状态（与 readAutostart 同一口径 / 同一注册表值）。
- * `runAsync` 可注入（单测用）。
+ * 解析 `reg.exe query HKCU\...\Run` 的输出。
+ * 返回值语义：对象=解析成功；null=格式不认识或编码不确定，交回 PowerShell 兜底。
+ * 整个 Run 键的 VALUE 名是 ASCII（WorkBuddyBridgeTray），缺失时无需读数据；
+ * 路径含中文/非 ASCII 时 UTF-8 解码会出现替换符，此时回退 PowerShell 保证不把
+ * 路径读成乱码（历史上 GBK 乱码踩过坑）。
  */
-export async function readAutostartAsync({ platform = process.platform, runAsync = runPsAsync } = {}) {
+export function parseAutostartRegOutput(text) {
+  const raw = String(text || '');
+  if (!raw || raw.includes('\uFFFD')) return null;
+  if (!/HKEY_(CURRENT_USER|LOCAL_MACHINE|USERS)\\/i.test(raw)) return null;
+  const line = raw.split(/\r?\n/).find((l) => new RegExp(`^\\s*${AUTOSTART_VALUE_NAME}\\s+`, 'i').test(l));
+  if (!line) return { supported: true, enabled: false, command: '' };
+  const m = new RegExp(`^\\s*${AUTOSTART_VALUE_NAME}\\s+(REG_[A-Z_]+)\\s+(.*?)\\s*$`, 'i').exec(line);
+  if (!m) return null;
+  const command = m[2].trim();
+  return { supported: true, enabled: command !== '', command };
+}
+
+function runRegAsync({ spawnFn = spawn, platform = process.platform } = {}) {
+  if (platform !== 'win32') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnFn('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch { resolve(null); return; }
+    let out = '';
+    let done = false;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } finish(null); }, 3000);
+    child.stdout?.setEncoding?.('utf8');
+    child.stderr?.on('data', () => {});
+    child.stdout?.on('data', (chunk) => { if (out.length < 65536) out += chunk; });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? parseAutostartRegOutput(out) : null));
+  });
+}
+
+/**
+ * 异步读取当前状态（与 readAutostart 同一口径 / 同一注册表值）。
+ * 先尝试快速的 reg.exe 查询（~几十 ms）；返回 null（被拦截/缺失编码/格式陌生）
+ * 才回退 PowerShell 权威查询（~400ms），路径含中文时不会读乱码。
+ * `runAsync` / `runFastAsync` 可注入（单测用）；注入 runAsync 时默认不碰真实注册表。
+ */
+export async function readAutostartAsync({
+  platform = process.platform,
+  runAsync = runPsAsync,
+  runFastAsync = runAsync === runPsAsync ? runRegAsync : null,
+} = {}) {
   if (platform !== 'win32') return { supported: false, enabled: false, command: '' };
+  if (typeof runFastAsync === 'function') {
+    try {
+      const fast = await runFastAsync({ platform });
+      if (fast) return fast;
+    } catch { /* 快速路径失败，回退 PowerShell */ }
+  }
   const r = await runAsync(QUERY_SCRIPT, {}, { platform });
   if (!r || r.status !== 0) return { supported: true, enabled: false, command: '' };
   const command = String(r.stdout || '').trim();

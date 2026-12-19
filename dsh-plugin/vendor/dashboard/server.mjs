@@ -1479,10 +1479,12 @@ function restartAccountFailoverWatchdog() {
  * 两者原先都 spawnSync 起 PowerShell（autostart 1 次 ~350ms；safe-switch 2 次
  * ~1000ms），同步阻塞整个事件循环 —— 页面并发请求全被卡住 ~1.3s，是「每次进
  * 控制台加载很久」的主因。现在：
- *   1. 进程查询换异步 spawn（lib 中的 async 版），不阻塞事件循环；
- *   2. 结果按 TTL 缓存（页面内重复请求零成本）；过期后等一次真实异步刷新，
- *      不返回陈旧状态（托盘/客户端状态变化不会被掩盖）；
- *   3. 服务启动时后台预热；POST 写操作成功后立即回写/清空缓存。
+ *   1. 进程查询换异步 spawn（lib 中的 async 版），且 autostart 先走快速
+ *      reg 查询（~几十 ms）+ PowerShell 兜底，不阻塞事件循环；
+ *   2. 结果按 TTL 缓存（页面内重复请求零成本）；过期后先返回上一条缓存并后台
+ *      异步刷新（stale-while-revalidate），不让用户为下一次 PowerShell 冷启动买单；
+ *      POST 写操作成功后立即回写/清空缓存，不会下发展开瞬间的旧状态；
+ *   3. 服务启动时（listen 前）就发起后台预热；实测冷请求从 ~459ms 降到几十 ms。
  */
 const SYSTEM_STATE_TTL_MS = 30_000;
 function makeCachedLoader(loader, ttlMs = SYSTEM_STATE_TTL_MS) {
@@ -1497,7 +1499,12 @@ function makeCachedLoader(loader, ttlMs = SYSTEM_STATE_TTL_MS) {
   };
   return {
     async get() {
-      if (state.value && Date.now() - state.at < ttlMs) return state.value;
+      if (state.value) {
+        if (Date.now() - state.at < ttlMs) return state.value;
+        // 过期也先回旧值，后台刷新；下个请求拿到新值。
+        refresh().catch(() => {});
+        return state.value;
+      }
       return refresh();
     },
     warm() { return refresh().catch(() => {}); },
@@ -3936,8 +3943,10 @@ function startConsoleServer() {
   startAccountFailoverWatchdog();
   // 本地增强：上游提交检查 fire-and-forget，不阻塞控制台启动（失败静默）。
   startUpstreamWatch();
-  // 首屏会请求的两项系统状态（开机自启 / 桌面版本检测）后台预热，别让第一个页面请求替 PowerShell 冷启动买单
-  setImmediate(() => { void autostartState.warm(); void safeSwitchState.warm(); });
+  // 首屏会请求的两项系统状态（开机自启 / 桌面版本检测）在 listen 前就发起后台预热，
+  // 别让第一个页面请求替 PowerShell / reg 查询冷启动买单。
+  void autostartState.warm();
+  void safeSwitchState.warm();
   /*
    * 端口被占用时必须给**人话**，不能让 Node 以裸栈崩掉。
    *
