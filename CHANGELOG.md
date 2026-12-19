@@ -19,6 +19,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **性能：热点路径去重复阻塞（同机前后实测，详见 `docs/perf-audit-2026-12-19.md`）**：
+  - `selfUpdateCapability()` 缓存默认路径的 `git --version` 探测（`.git` 存在性仍现查；注入 `run` 不走缓存），函数级 **39.42 ms → 0.01 ms（≈3900×）**；`/api/upstream-commits`、`/api/upstream-commits/update/status` 不再每请求同步起 git 子进程。
+  - 桥 `readQuotaHistory()` 按文件指纹（路径 + 字节数 + mtimeMs）缓存已解析的积分快照行，外部改写/追加/删除即失效；4000 行基准 `/v1/quota` 中位 **75.03 → 49.27 ms**，契约仍是完整 7 天历史。
+  - 控制台 `/api/overview` 的 `quota.history` 仅保留首尾两条（`quotaForOverview`，console 不消费；插件账实核对走 `/workbuddy/quota` 完整历史）：真实响应 **1,440,770 → 21,804 B（≈66× 更小）**，整包序列化 **5.69 → 0.09–0.21 ms**。
+  - 导入热扫描：sqlite 索引按「主库 + WAL」指纹缓存；去掉逐行 `existsSync(targetFile)`（由既有目录枚举等价判定）；异步路径目录遍历并发化（保持顺序）且每批 16 个文件并发 prefetch stat 后按序处理。真实数据热扫描 **145.2 → 39.2 ms（≈3.7×）**，热扫描期间 10 ms 心跳最大间隔 10 ms；sync/async 结果 `deepEqual`。
+  - **算法复杂度（第二轮）**：`repairToolPairing` 重复 callId 改名由 O(k²)→O(k)（K=12000：**5270 → 13.4 ms，394×**）；`repairToolHistory` 工具结果配对由 `findIndex` O(K²)→`origId` 队列 Map O(K)（K=5000 开销 **51 → 11 ms**）；流式工具名前缀判定由 `keys.some` O(分片×K)→懒排序+二分 O(分片×log K)（K=2000 总耗时 **159 → 48 ms**）；`modelVisionSupport` 线性扫目录→引用缓存 Map O(1)；限流窗口 `shift()` 循环→单次 `splice` O(n)；`estimateTokens` 改 `charCodeAt` 下标循环（微基准 **~4×**，逐码点等价）。旧/新桥随机等价校验：80/80 历史出站 body、25/25 流式分片响应逐字节一致。
+  - **第三轮：余额差采样自适应 + 其余热点与左右互搏清理**：
+    - `withCreditDelta` 按模型自适应：每模型首次采样一次，上游回报 credit 后不再采样（真实账本 1662/1739 条由上游回报、仅 9 条走余额差）；缺 credit 时进入 5 次采样窗口。billing 延迟 150ms 基准：连续 4 次请求合计 **2613 → 689 ms**，账务调用 **16 → 4**，后续每请求 **~650 → ~7 ms（≈90×）**；余额差语义与 `creditSource:'balance-delta'` 保留。
+    - `/v1/usage` 解析结果与聚合结果缓存（随账本镜像变化/外部改写/清空失效）：连续轮询中位 **8.86 → 1.16 ms（7.6×）**。
+    - 左右互搏清理：`normalizePayload` 三次整份 `.map` 再丢弃 → 单趟遍历 + 写时复制；`repairToolHistory` 全合法时不再克隆 `tool_calls`/消息；`applyBridgedToolNames(_ToOpenAIPayload)` 无改名零分配；`messageText` 单趟循环；普通 120 条历史请求前置开销 **2–3 → 0–2 ms**。
+    - `adapter.mjs` 目录查找 `WeakMap` 索引 O(1)；控制台静态文件（首页 ~570KB）按 mtime/size/构建指纹缓存，重复刷新免读盘解码；`readDshStatus` 按输入文件/目录/bundle 路径指纹缓存（1.7 → 0.7ms）；`fileBuildHash` 按文件指纹缓存哈希（~0.5 → 0.006ms）。
+
+### Tests
+
+- 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
+- 本轮门禁：vendor:check / check:pack / check:types / lint 通过，test:lib 346、test:bridge 450、verify:standalone、verify:github 通过；test:plugin 在**当前工作区**因本机环境变量（`WORKBUDDY_APP_VERSION`）与工作区 `.env`+运行中桥出现 2 个既有环境相关失败，干净工作树/清掉该变量后对应通过（详见性能记录 §3）。
+
 ## [1.26.1] - 2026-12-19
 
 ### Added

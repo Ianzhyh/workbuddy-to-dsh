@@ -228,6 +228,27 @@ function consoleBuild() {
 }
 
 /**
+ * 静态文件内存缓存（按 mtimeMs + size 失效；index.html 另按构建指纹失效）。
+ *
+ * 首页 index.html ~570KB：每次刷新都同步 readFileSync + UTF-8 解码 + 替换
+ * 构建占位符，浏览器每次打开/刷新都要重来一遍。文件没变时直接复用已处理的
+ * Buffer（Buffer 不被修改，res.end 只读取）。
+ */
+const staticFileCache = new Map(); // full → { mtimeMs, size, build, body }
+function readStaticCached(full, rel) {
+  const st = statSync(full);
+  const buildKey = rel === 'index.html' ? consoleBuild() : '';
+  const hit = staticFileCache.get(full);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && hit.build === buildKey) return hit.body;
+  let body = readFileSync(full);
+  if (rel === 'index.html' && buildKey) {
+    body = Buffer.from(body.toString('utf8').replace('__WB_BUILD__', buildKey), 'utf8');
+  }
+  staticFileCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, build: buildKey, body });
+  return body;
+}
+
+/**
  * 读取请求体，超过 limit 立刻失败。
  *
  * **超限时不 destroy，调用方回完 413 再 resume() 把剩余字节读掉。**
@@ -1649,23 +1670,13 @@ function serveStatic(res, pathname) {
    */
   let body;
   try {
-    body = readFileSync(full);
+    body = readStaticCached(full, rel);
   } catch (error) {
     if (res.headersSent) { try { res.end(); } catch { /* 已断开 */ } return; }
     const code = error?.code === 'ENOENT' ? 404 : 503;
     res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end(code === 404 ? '404' : '503 静态文件暂时读不出来（被占用或权限不足），刷新重试');
     return;
-  }
-  /*
-   * 首页注入构建指纹。旧进程的页面没有这个标记（或标记不同），插件据此
-   * 判断 8792 上的是不是当前代码，并在升级后自动重启控制台。
-   */
-  if (rel === 'index.html') {
-    const build = consoleBuild();
-    if (build) {
-      body = Buffer.from(body.toString('utf8').replace('__WB_BUILD__', build), 'utf8');
-    }
   }
   res.writeHead(200, {
     'Content-Type': MIME[ext] || 'application/octet-stream',
@@ -2221,7 +2232,7 @@ const server = createServer(async (req, res) => {
         // 控制台自身版本：诊断报告头部要用，避免用户报障时说不清是哪个版本
         console: { version: consoleVersion(), build: consoleBuild(), pid: process.pid, node: process.version },
         credentials: creds,
-        quota,
+        quota: quotaForOverview(quota),
         dsh: {
           settingsExists: dsh.settingsExists,
           settingsHasRoute: dsh.settingsHasRoute,
@@ -3718,6 +3729,20 @@ function openBrowser(url) {
   } catch {
     /* 同上 */
   }
+}
+
+/**
+ * `/api/overview` 下发的积分块裁剪：保留首尾两条快照，丢掉中间的历史明细。
+ *
+ * 为什么能剪：`/api/overview` 每 20 秒被控制台轮询一次，而控制台前端**不消费**
+ * `quota.history`（插件面板的「账实核对」走 `/workbuddy/quota` 自己的接口，仍拿
+ * 完整历史）。真实数据 7 天快照约 763 条 ≈ 1.4MB —— 占整份 overview 响应体积的
+ * 99%，却对页面显示没有任何作用：白占桥→控制台→浏览器的序列化、传输与解析。
+ * 首尾两条足以让任何需要「余额变化 = 最早 − 最新」的消费方算出差额。
+ */
+export function quotaForOverview(quota) {
+  if (!quota || typeof quota !== 'object' || !Array.isArray(quota.history) || quota.history.length <= 2) return quota;
+  return { ...quota, history: [quota.history[0], quota.history[quota.history.length - 1]] };
 }
 
 /**

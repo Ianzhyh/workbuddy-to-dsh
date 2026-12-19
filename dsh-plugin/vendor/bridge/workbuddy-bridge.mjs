@@ -5840,15 +5840,26 @@ function applyBridgedToolNames(tools) {
   const map = new Map();
   if (!Array.isArray(tools)) return { tools, map };
   const seen = new Set();
-  const out = tools.map((tool) => {
-    if (!tool || typeof tool !== 'object') return tool;
-    const name = tool?.function?.name ?? tool?.name;
-    if (typeof name !== 'string' || !name) return tool;
-    const unique = aliasBridgedToolName(name, map, seen);
-    if (tool?.function?.name) return { ...tool, function: { ...tool.function, name: unique } };
-    return { ...tool, name: unique };
-  });
-  return { tools: out, map };
+  let out = null;
+  for (let i = 0; i < tools.length; i += 1) {
+    const tool = tools[i];
+    let nextTool = tool;
+    if (tool && typeof tool === 'object') {
+      const name = tool?.function?.name ?? tool?.name;
+      if (typeof name === 'string' && name) {
+        const unique = aliasBridgedToolName(name, map, seen);
+        /* 名字合法且未冲突时 aliasBridgedToolName 原样返回——不复制对象/数组 */
+        if (unique !== name) {
+          nextTool = tool?.function?.name
+            ? { ...tool, function: { ...tool.function, name: unique } }
+            : { ...tool, name: unique };
+        }
+      }
+    }
+    if (nextTool !== tool && !out) out = tools.slice(0, i);
+    if (out) out.push(nextTool);
+  }
+  return { tools: out || tools, map };
 }
 
 function restoreBridgedToolName(map, name) {
@@ -5860,19 +5871,37 @@ function applyBridgedToolNamesToOpenAIPayload(payload) {
   const bridged = applyBridgedToolNames(payload?.tools);
   const map = bridged.map;
   const next = { ...payload, tools: bridged.tools };
+  /*
+   * 只有真的出现需改名的 tool_call 时才复制 messages 数组/消息/调用数组；
+   * 常见情况（工具名合法且不重复）完全零拷贝。
+   */
   if (Array.isArray(payload?.messages)) {
-    next.messages = payload.messages.map((message) => {
-      if (!Array.isArray(message?.tool_calls)) return message;
-      return {
-        ...message,
-        tool_calls: message.tool_calls.map((call) => {
+    let messagesOut = null;
+    const msgs = payload.messages;
+    for (let i = 0; i < msgs.length; i += 1) {
+      const message = msgs[i];
+      let nextMessage = message;
+      if (Array.isArray(message?.tool_calls)) {
+        let callsOut = null;
+        const calls = message.tool_calls;
+        for (let j = 0; j < calls.length; j += 1) {
+          const call = calls[j];
           const name = call?.function?.name;
-          if (typeof name !== 'string' || !name) return call;
+          if (typeof name !== 'string' || !name) continue;
           const alias = aliasBridgedToolName(name, map);
-          return alias === name ? call : { ...call, function: { ...call.function, name: alias } };
-        }),
-      };
-    });
+          if (alias === name) {
+            if (callsOut) callsOut.push(call);
+          } else {
+            if (!callsOut) callsOut = calls.slice(0, j);
+            callsOut.push({ ...call, function: { ...call.function, name: alias } });
+          }
+        }
+        if (callsOut) nextMessage = { ...message, tool_calls: callsOut };
+      }
+      if (nextMessage !== message && !messagesOut) messagesOut = msgs.slice(0, i);
+      if (messagesOut) messagesOut.push(nextMessage);
+    }
+    if (messagesOut) next.messages = messagesOut;
   }
   /*
    * `tool_choice: {type:'function', function:{name:'<长名>'}}` 也要同步别名：
@@ -5898,8 +5927,26 @@ function applyBridgedToolNamesToOpenAIPayload(payload) {
  */
 function createBridgedToolNameRestorer(map) {
   if (!map || !map.size) return (block) => block;
-  const keys = [...map.keys()];
   const states = new Map(); // `${choice}:${toolIndex}` → { acc, done }
+  /*
+   * 判断「累积串是不是某个别名的前缀」：旧实现每个分片 keys.some(k => k.startsWith(acc))，
+   * 分片数 × 工具数 = O(分片 × K)；工具多、名字又被上游逐字拆开时明显变慢
+   * （基准 K=2000 时单请求多花 ~20ms）。别名表在本次响应内不变，第一次真遇到
+   * 半截名字时排序一次，之后二分定位下界再查 startsWith：O(log K · |acc|)。
+   * 不分片的普通响应（绝大多数）根本不触发排序。
+   */
+  let sortedKeys = null;
+  const isPrefixOfAny = (s) => {
+    if (sortedKeys === null) sortedKeys = [...map.keys()].sort();
+    let lo = 0;
+    let hi = sortedKeys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedKeys[mid] < s) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < sortedKeys.length && sortedKeys[lo].startsWith(s);
+  };
   return (block) => {
     if (typeof block !== 'string' || !block.includes('data:')) return block;
     const lines = block.split('\n');
@@ -5928,7 +5975,7 @@ function createBridgedToolNameRestorer(map) {
           call.function = { ...call.function, name: map.get(st.acc) };
           st.done = true;
           changed = true;
-        } else if (keys.some((k) => k.startsWith(st.acc))) {
+        } else if (isPrefixOfAny(st.acc)) {
           // 仍是某个别名的前缀：扣住 name（id/type/index 照发，客户端按 delta 拼接）
           delete call.function.name;
           changed = true;
@@ -5970,11 +6017,27 @@ function restoreBridgedToolNamesInResponse(response, map) {
  * 把它当 true 会让客户端收到上游 400；把它当 false 又可能误伤新模型。
  * 只有明确为 false 时才降级。
  */
+/** FEATURED 的按 id 索引（静态表；原先每次请求线性 find）。同一 id 取首项，与 .find 语义一致。 */
+const FEATURED_BY_ID = new Map();
+for (const f of FEATURED) if (f && !FEATURED_BY_ID.has(f.id)) FEATURED_BY_ID.set(f.id, f);
+/** 目录数组 → 按 id 的 Map（目录每次刷新是整份新数组，引用一变即重建；O(N) 一次，查询 O(1)）。 */
+let visionCatalogRef = [];
+let visionCatalogById = new Map();
+
+function visionCatalogEntry(id) {
+  const models = Array.isArray(catalogCache.models) ? catalogCache.models : [];
+  if (models !== visionCatalogRef) {
+    visionCatalogRef = models;
+    visionCatalogById = new Map();
+    for (const m of models) if (m && !visionCatalogById.has(m.id)) visionCatalogById.set(m.id, m);
+  }
+  return visionCatalogById.get(id);
+}
+
 function modelVisionSupport(modelId) {
   const id = String(modelId || '');
   if (!id) return null;
-  const catalog = Array.isArray(catalogCache.models) ? catalogCache.models : [];
-  const hit = catalog.find((m) => m && m.id === id);
+  const hit = visionCatalogEntry(id);
   if (hit) {
     // 只有上游**明确**给过 supportsImages 才下结论；缺失当未知（不敢降级，
     // 否则会把实际上能看图的模型错误降级成文本）。
@@ -5982,7 +6045,7 @@ function modelVisionSupport(modelId) {
     if (hit.images === true) return true;
     return null;
   }
-  const featured = FEATURED.find((f) => f.id === id);
+  const featured = FEATURED_BY_ID.get(id);
   if (featured) {
     if (featured.images === true) return true;
     if (featured.images === false) return false;
@@ -6076,6 +6139,14 @@ function repairToolHistory(messages) {
   const used = new Set();
   const out = [];
   let pending = []; // 当前 assistant 回合尚未收到 result 的调用
+  /*
+   * origId → 按出现顺序排队的 pending 条目 + 消费游标。
+   * 旧实现对每条 role:'tool' 在 pending 上 findIndex 线性扫描：一个回合 K 个
+   * 工具调用就是 O(K²)（K=5000 时 1250 万次比较，实测 overhead 30–41ms）；
+   * 按 origId 建队列后每次匹配 O(1)（总 O(K)）。游标只前进不回头：同 origId
+   * 的条目按入队顺序被消费，与 findIndex 找「第一条未完成」完全等价。
+   */
+  const pendingByOrig = new Map();
 
   const freshId = (original) => {
     const base = String(original || 'call').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'call';
@@ -6099,6 +6170,7 @@ function repairToolHistory(messages) {
       changed = true;
     }
     pending = [];
+    pendingByOrig.clear();
   };
 
   for (const m of messages) {
@@ -6121,29 +6193,57 @@ function repairToolHistory(messages) {
       flushMissing();
       if (!toolCalls.length) { out.push(m); continue; }
 
-      const rewrittenCalls = toolCalls.map((call) => {
+      /* 先判断这一组是否需要改名：同组内重复 id 也算需要改名（首项保留，后续 __dupN） */
+      let needsRename = false;
+      const seenInCalls = new Set();
+      for (const call of toolCalls) {
+        const original = typeof call?.id === 'string' ? call.id : '';
+        if (!original || used.has(original) || seenInCalls.has(original)) { needsRename = true; break; }
+        seenInCalls.add(original);
+      }
+      let rewrittenCalls = null;
+      for (let ci = 0; ci < toolCalls.length; ci += 1) {
+        const call = toolCalls[ci];
         const original = typeof call?.id === 'string' ? call.id : '';
         let id = original;
-        if (!id || used.has(id)) {
+        let renamed = false;
+        if (needsRename && (!id || used.has(id))) {
           id = freshId(original);
           renames += 1;
           changed = true;
+          renamed = true;
         } else {
           used.add(id);
         }
-        pending.push({ origId: original, newId: id, done: false });
-        return { ...call, id };
-      });
-      out.push({ ...m, tool_calls: rewrittenCalls });
+        const entry = { origId: original, newId: id, done: false };
+        pending.push(entry);
+        let queue = pendingByOrig.get(original);
+        if (!queue) { queue = { list: [], next: 0 }; pendingByOrig.set(original, queue); }
+        queue.list.push(entry);
+        if (renamed) {
+          if (!rewrittenCalls) rewrittenCalls = toolCalls.slice(0, ci);
+          rewrittenCalls.push({ ...call, id });
+        } else if (rewrittenCalls) {
+          rewrittenCalls.push(call);
+        }
+      }
+      out.push(rewrittenCalls ? { ...m, tool_calls: rewrittenCalls } : m);
       continue;
     }
 
     if (m.role === 'tool') {
       const original = m.tool_call_id;
-      const idx = pending.findIndex((p) => !p.done && p.origId === original);
-      if (idx >= 0) {
-        const p = pending[idx];
-        p.done = true;
+      const queue = pendingByOrig.get(original);
+      let p = null;
+      if (queue) {
+        while (queue.next < queue.list.length && queue.list[queue.next].done) queue.next += 1;
+        if (queue.next < queue.list.length) {
+          p = queue.list[queue.next];
+          queue.next += 1;
+          p.done = true;
+        }
+      }
+      if (p) {
         if (p.newId !== original) {
           changed = true;
           out.push({ ...m, tool_call_id: p.newId });
@@ -6203,23 +6303,15 @@ function normalizePayload(payload) {
     }
   }
 
-  // ── messages：工具历史自愈 → developer → system → 首条 system ─────────
+  // ── messages：工具历史自愈 → 去 reasoning → developer→system → 审核模板 → 首条 system ──
+  /*
+   * 单趟遍历 + 写时复制。旧实现连续三次 `.map`，每次都分配整份新数组/改过的
+   * 消息副本，最后「没有任何改动」时又把这些新数组全部丢掉、返回原对象 ——
+   * 每个请求都在做一遍无用拷贝。现在只在真正命中时才克隆单个消息。
+   */
   const originalMessages = next.messages;
   if (!Array.isArray(originalMessages) || originalMessages.length === 0) return next;
   const repaired = repairToolHistory(originalMessages);
-  const messages = repaired.messages;
-  let strippedReasoning = 0;
-  const messageList = STRIP_ASSISTANT_REASONING_ENABLED
-    ? messages.map((m) => {
-      if (!m || m.role !== 'assistant') return m;
-      if (m.reasoning_content === undefined && m.reasoning === undefined) return m;
-      strippedReasoning++;
-      const rest = { ...m };
-      delete rest.reasoning_content;
-      delete rest.reasoning;
-      return rest;
-    })
-    : messages;
   if (repaired.changed) {
     log(`normalize: repaired tool history (renamed=${repaired.renames}`
       + ` synthesized=${repaired.synthesized} dropped=${repaired.dropped})`);
@@ -6231,35 +6323,46 @@ function normalizePayload(payload) {
       dropped: repaired.dropped,
     };
   }
+  let strippedReasoning = 0;
+  let rewritten = 0;
+  let auditFixedSystem = 0;
+  let auditFixedAssistant = 0;
+  const repairedMessages = repaired.messages;
+  const sanitized = new Array(repairedMessages.length);
+  for (let i = 0; i < repairedMessages.length; i += 1) {
+    const m = repairedMessages[i];
+    if (!m || typeof m !== 'object') { sanitized[i] = m; continue; }
+    let copy = null;
+    const ensure = () => (copy || (copy = { ...m }));
+    if (STRIP_ASSISTANT_REASONING_ENABLED && m.role === 'assistant'
+      && (m.reasoning_content !== undefined || m.reasoning !== undefined)) {
+      strippedReasoning += 1;
+      const rest = ensure();
+      delete rest.reasoning_content;
+      delete rest.reasoning;
+    }
+    const role = copy ? copy.role : m.role;
+    if (role === 'developer' || role === 'Developer') {
+      rewritten += 1;
+      ensure().role = 'system';
+    }
+    const finalRole = copy ? copy.role : m.role;
+    const isSystem = finalRole === 'system' || finalRole === 'System';
+    const isAssistant = finalRole === 'assistant' && SANITIZE_ASSISTANT_HISTORY;
+    if (isSystem || isAssistant) {
+      const curContent = copy ? copy.content : m.content;
+      const nextContent = rewriteAuditContent(curContent, { assistant: isAssistant });
+      if (nextContent !== curContent) {
+        ensure().content = nextContent;
+        if (isSystem) auditFixedSystem += 1;
+        else auditFixedAssistant += 1;
+      }
+    }
+    sanitized[i] = copy || m;
+  }
   if (strippedReasoning) {
     log(`normalize: stripped assistant reasoning from ${strippedReasoning} message(s)`);
   }
-
-  let rewritten = 0;
-  const fixed = messageList.map((m) => {
-    if (m && (m.role === 'developer' || m.role === 'Developer')) {
-      rewritten++;
-      return { ...m, role: 'system' };
-    }
-    return m;
-  });
-
-  // ── 内容审核模板的最小改写（system + 可选 assistant；命中才动）───────────
-  let auditFixedSystem = 0;
-  let auditFixedAssistant = 0;
-  const sanitized = fixed.map((m) => {
-    if (!m) return m;
-    const isSystem = m.role === 'system' || m.role === 'System';
-    const isAssistant = m.role === 'assistant' && SANITIZE_ASSISTANT_HISTORY;
-    if (!isSystem && !isAssistant) return m;
-    const nextContent = rewriteAuditContent(m.content, { assistant: isAssistant });
-    if (nextContent !== m.content) {
-      if (isSystem) auditFixedSystem++;
-      else auditFixedAssistant++;
-      return { ...m, content: nextContent };
-    }
-    return m;
-  });
 
   let prepended = 0;
   const first = sanitized[0];
@@ -6299,10 +6402,11 @@ const trace = () => randomUUID().replace(/-/g, '');
 function messageText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content
-    .filter((part) => part && typeof part === 'object' && typeof part.text === 'string')
-    .map((part) => part.text)
-    .join('\n');
+  const parts = [];
+  for (const part of content) {
+    if (part && typeof part === 'object' && typeof part.text === 'string') parts.push(part.text);
+  }
+  return parts.join('\n');
 }
 
 function resolveConversationId(req, payload) {
@@ -6644,7 +6748,48 @@ async function quotaBalance(auth) {
  * @returns {Promise<any>}
  */
 let CREDIT_DELTA_INFLIGHT = 0;
-async function withCreditDelta(auth, fn) {
+/*
+ * 余额差采样按模型自适应（解决「为兜底 0.5% 的缺 credit 行，让 99.5% 的请求
+ * 多等两次账务接口往返」的左右互搏）：
+ *   · unknown —— 每个模型在本进程首次出现时照旧采样一次：既保留原有兜底，
+ *     又能观察上游是否回报 credit；
+ *   · credit  —— 观测到上游回报 credit 后不再采样（主流路径零额外请求）；
+ *   · sample  —— 观测到上游缺 credit 后，接下来 5 次采样兜底；窗口内再次缺失
+ *     则续满，连续 5 次都回报 credit 则回到 credit。
+ * 采样开启时前后值语义与原先完全一致（独占窗口、非负才写入）。
+ */
+const CREDIT_SAMPLE_WINDOW = 5;
+const creditSamplePolicy = new Map(); // model -> { state:'unknown'|'credit'|'sample', remaining }
+
+function creditSampleGate(model) {
+  const key = String(model || '');
+  const policy = creditSamplePolicy.get(key);
+  if (!policy || policy.state === 'unknown') return true;
+  if (policy.state === 'credit') return false;
+  /* sample 窗口：本次仍采样，消费一次名额；名额用尽回落到 credit */
+  if (policy.remaining <= 1) {
+    policy.state = 'credit';
+    policy.remaining = 0;
+  } else {
+    policy.remaining -= 1;
+  }
+  return true;
+}
+
+function noteCreditOutcome(model, { ok, hasCredit }) {
+  if (!ok) return;
+  const key = String(model || '');
+  if (!key) return;
+  const policy = creditSamplePolicy.get(key);
+  if (hasCredit) {
+    if (!policy) creditSamplePolicy.set(key, { state: 'credit', remaining: 0 });
+    else if (policy.state === 'unknown') { policy.state = 'credit'; policy.remaining = 0; }
+    return;
+  }
+  creditSamplePolicy.set(key, { state: 'sample', remaining: CREDIT_SAMPLE_WINDOW });
+}
+
+async function withCreditDelta(auth, model, fn) {
   const store = requestScope.getStore();
   // 已经在上游回报里拿到 credit 的路径不需要采样；没有 ALS 也无法写结果。
   if (!store || !auth || typeof auth !== 'object') return fn();
@@ -6653,6 +6798,7 @@ async function withCreditDelta(auth, fn) {
     CREDIT_DELTA_INFLIGHT += 1;
     try { return await fn(); } finally { CREDIT_DELTA_INFLIGHT -= 1; }
   }
+  if (!creditSampleGate(model)) return fn();
   CREDIT_DELTA_INFLIGHT += 1;
   try {
     const before = await quotaBalance(auth);
@@ -7681,10 +7827,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** 现在能不能放行？不能则返回还需等待的毫秒数。 */
 function rateWaitMs(now, bucket) {
   let wait = 0;
-  if (RATE_LIMIT_RPM > 0) {
-    const cutoff = now - 60_000;
-    while (bucket.recent.length && bucket.recent[0] <= cutoff) bucket.recent.shift();
-    if (bucket.recent.length >= RATE_LIMIT_RPM) {
+    if (RATE_LIMIT_RPM > 0) {
+      const cutoff = now - 60_000;
+      /* 一次性裁掉窗口外的旧时间戳：原先 while + shift() 每次搬整个数组，O(n²) → O(n) */
+      let drop = 0;
+      while (drop < bucket.recent.length && bucket.recent[drop] <= cutoff) drop += 1;
+      if (drop) bucket.recent.splice(0, drop);
+      if (bucket.recent.length >= RATE_LIMIT_RPM) {
       wait = Math.max(wait, bucket.recent[0] + 60_000 - now + 1);
     }
   }
@@ -10085,9 +10234,19 @@ function estimateTokens(text) {
   const s = String(text ?? '');
   let ascii = 0;
   let wide = 0;
-  for (const ch of s) {
-    if (ch.codePointAt(0) > 0x7f) wide += 1;
-    else ascii += 1;
+  /*
+   * 等价于 `for (const ch of s)` 的码点语义（UTF-16 代理对算 1 个宽字符、孤立代理
+   * 算 1 个宽字符），但用 charCodeAt 下标循环避免字符串迭代器开销 —— 每请求
+   * 巨型 system prompt 上实测约快 2–3 倍，结果逐字符一致。
+   */
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) { ascii += 1; continue; }
+    wide += 1;
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xDC00 && d <= 0xDFFF) i += 1;
+    }
   }
   return Math.ceil(ascii / 4) + wide;
 }
@@ -12488,6 +12647,15 @@ async function relayResponsesStream(up, res, model, routes = null, options = {})
  */
 const MAX_USAGE_LINES = 2000;
 let usageLines = null;
+/*
+ * 解析结果与聚合结果缓存（避免 /v1/usage 每次轮询都重新 JSON.parse 2000 行 + 重算）：
+ *   · usageRowsCache 随镜像任何变化（落盘追加 / 截断 / 外部重载 / 清空）失效；
+ *   · usageSummaryCache 以「代数 + days + 是否小时视图 + 桶锚点」为键，
+ *     同一整点/同一本地日内的重复轮询直接命中。
+ */
+let usageRowsCache = null;
+let usageRowsGeneration = 0;
+let usageSummaryCache = { key: '', value: null };
 /**
  * 上次与账本文件同步后的**指纹**（字节数 + mtimeMs），用来发现「文件被外部改动」。
  *
@@ -12536,6 +12704,8 @@ function loadUsageLines(file) {
   usageLines = text.split('\n').filter(Boolean);
   usageBytes = Buffer.byteLength(text);
   usageMtimeMs = usageStat(file).mtimeMs;
+  usageRowsCache = null;
+  usageRowsGeneration += 1;
 }
 
 /**
@@ -12646,6 +12816,16 @@ function recordRequest(entry) {
     // 面板「体检」是主动探测，失败是预期结果之一；单独标记，避免计入待办。
     if (requestScope.getStore()?.probe === true) entry = { ...entry, probe: true };
     /*
+     * 学习该模型的上游是否回报 credit：回报过的模型后续不再做余额差采样；
+     * 缺 credit 的成功请求把该模型拉回 sample 窗口（余额差兜底只在真需要时付费）。
+     */
+    if (entry.probe !== true && entry.kind === undefined && typeof entry.model === 'string' && entry.model) {
+      noteCreditOutcome(entry.model, {
+        ok: entry.ok !== false,
+        hasCredit: typeof entry.credit === 'number' && entry.creditSource !== 'balance-delta',
+      });
+    }
+    /*
      * 失败原文在**写入侧**就压平并截断。
      *
      * 上游的错误体常常是一整段 HTML（网关 401/502 页面），动辄几 KB 且带换行。
@@ -12677,6 +12857,8 @@ function recordRequest(entry) {
 
     const line = JSON.stringify({ t: Date.now(), ...entry });
     usageLines.push(line);
+    usageRowsCache = null;
+    usageRowsGeneration += 1;
     if (usageLines.length > MAX_USAGE_LINES) {
       usageLines = usageLines.slice(-Math.floor(MAX_USAGE_LINES / 2));
       const text = `${usageLines.join('\n')}\n`;
@@ -12715,6 +12897,8 @@ function resetUsageLedger() {
   usageLines = [];
   usageBytes = 0;
   usageMtimeMs = usageStat(file).mtimeMs;
+  usageRowsCache = null;
+  usageRowsGeneration += 1;
 }
 
 // ── 配额快照（账实核对用）────────────────────────────────────────────────
@@ -12769,14 +12953,52 @@ function recordQuotaSnapshot(quota, auth) {
     log('quota snapshot failed', e.message); // 快照失败绝不影响余额查询
   }
 }
+/*
+ * 快照历史的解析缓存：文件指纹（字节数 + mtimeMs）不变就复用已解析的行。
+ *
+ * `/v1/quota` 每次都会拼上最近 7 天的快照历史；真实账本 3000+ 行 / 2.6MB 时
+ * 每请求重新 readFile + 逐行 JSON.parse 实测 ~14ms，而面板/控制台是轮询读取。
+ * 语义与 readUsageRows 的镜像一致：文件被追加、改写、截断或删除，指纹变化即重读。
+ */
+let quotaHistoryCache = { file: '', size: -1, mtimeMs: -1, rows: [] };
+
+function quotaHistoryStat(file) {
+  try {
+    const st = statSync(file);
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function readQuotaHistoryRows(file) {
+  const st = quotaHistoryStat(file);
+  if (!st) {
+    if (quotaHistoryCache.file === file) quotaHistoryCache = { file: '', size: -1, mtimeMs: -1, rows: [] };
+    return [];
+  }
+  if (quotaHistoryCache.file === file
+    && quotaHistoryCache.size === st.size
+    && quotaHistoryCache.mtimeMs === st.mtimeMs) {
+    return quotaHistoryCache.rows;
+  }
+  let rows = [];
+  try {
+    rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => {
+      try { return JSON.parse(line); } catch { return null; }
+    }).filter((row) => row && typeof row.t === 'number');
+  } catch {
+    rows = [];
+  }
+  quotaHistoryCache = { file, size: st.size, mtimeMs: st.mtimeMs, rows };
+  return rows;
+}
+
 function readQuotaHistory(days = 7) {
   const since = Date.now() - Math.max(1, Math.min(Number(days) || 7, 90)) * 86400000;
   try {
     const file = quotaHistoryFile();
-    if (!existsSync(file)) return [];
-    return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => {
-      try { return JSON.parse(line); } catch { return null; }
-    }).filter((row) => row && typeof row.t === 'number' && row.t >= since);
+    return readQuotaHistoryRows(file).filter((row) => row.t >= since);
   } catch {
     return [];
   }
@@ -12799,9 +13021,11 @@ function readQuotaHistory(days = 7) {
 function readUsageRows() {
   try {
     syncUsageMirror(usageFile());
-    return usageLines
+    if (usageRowsCache) return usageRowsCache;
+    usageRowsCache = usageLines
       .map((line) => { try { return JSON.parse(line); } catch { return null; } })
       .filter((r) => r && typeof r.t === 'number');
+    return usageRowsCache;
   } catch {
     return [];
   }
@@ -12912,6 +13136,11 @@ function summarizeUsage(days = 7, opts = {}) {
     return a.getTime();
   })();
   const since = wantHours ? hourAnchor - 23 * 3600000 : dayAnchor;
+
+  // 先跟磁盘指纹对齐（一次 statSync）：外部清空/改写账本仍即时生效；内容没变就直接复用上次聚合结果。
+  try { syncUsageMirror(usageFile()); } catch { /* readUsageRows 会兜底 */ }
+  const summaryKey = `${usageRowsGeneration}|${days}|${wantHours ? 1 : 0}|${wantHours ? hourAnchor : dayAnchor}`;
+  if (usageSummaryCache.key === summaryKey) return usageSummaryCache.value;
 
   const rows = readUsageRows();
 
@@ -13183,7 +13412,7 @@ function summarizeUsage(days = 7, opts = {}) {
     if (hit) hit.failed = fm.failed;
   }
 
-  return {
+  const summary = {
     windowDays: days,
     total,
     models: [...byModel.values()].sort((a, b) => b.calls - a.calls),
@@ -13202,6 +13431,8 @@ function summarizeUsage(days = 7, opts = {}) {
     // 按模型的失败计数，与成功模型排行分开；byKind 便于直接看是通道还是限流
     failureByModel: [...failureByModel.values()].sort((a, b) => b.failed - a.failed),
   };
+  usageSummaryCache = { key: summaryKey, value: summary };
+  return summary;
 }
 
 // ── Model list ───────────────────────────────────────────────────────────
@@ -17781,7 +18012,7 @@ if (url.pathname === '/v1/quota') {
          */
         const creditAuth = await resolveAuth().catch(() => null);
         const poolCtxChat = await buildPoolCtx(creditAuth, model);
-        const attempt = await withCreditDelta(creditAuth, () => (
+        const attempt = await withCreditDelta(creditAuth, model, () => (
           callUpstreamWithChannelFallback(upstream, model, conversationId, ac.signal, poolCtxChat)
         ));
         const up = attempt.res;
@@ -18437,7 +18668,7 @@ if (url.pathname === '/v1/quota') {
         }
         const creditAuthMessages = await resolveAuth().catch(() => null);
         const poolCtxMessages = await buildPoolCtx(creditAuthMessages, model);
-        const attempt = await withCreditDelta(creditAuthMessages, () => (
+        const attempt = await withCreditDelta(creditAuthMessages, model, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,
@@ -18733,7 +18964,7 @@ if (url.pathname === '/v1/quota') {
         }
         const creditAuthA = await resolveAuth().catch(() => null);
         const poolCtxResponses = await buildPoolCtx(creditAuthA, model);
-        const attempt = await withCreditDelta(creditAuthA, () => (
+        const attempt = await withCreditDelta(creditAuthA, model, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,

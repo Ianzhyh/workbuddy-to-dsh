@@ -29,9 +29,35 @@ import { parseSummaryInWorker } from './worker-client.mjs';
  * @param {string} [dbPath]
  * @returns {Map<string, {cwd: string, title: string, userId: string}>}
  */
+/**
+ * sqlite 索引解析缓存：键为 dbPath，按「主库 + WAL」指纹（字节数 + mtimeMs）失效。
+ *
+ * 每次盘点都要开库查整张 sessions 表（本机两库合计 ~25ms，且同步阻塞主线程）；
+ * 而库只在客户端自身写会话时变化 —— 指纹不变就直接复用已解析的 Map。
+ */
+const SESSION_INDEX_CACHE = new Map();
+
+function dbFingerprint(dbPath) {
+  const part = (p) => {
+    try {
+      const st = statSync(p);
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return '-';
+    }
+  };
+  return `${part(dbPath)}|${part(`${dbPath}-wal`)}`;
+}
+
 export function readSessionIndex(dbPath = WB_DB) {
+  if (!dbPath || !existsSync(dbPath)) {
+    if (dbPath) SESSION_INDEX_CACHE.delete(dbPath);
+    return new Map();
+  }
+  const fp = dbFingerprint(dbPath);
+  const hit = SESSION_INDEX_CACHE.get(dbPath);
+  if (hit && hit.fp === fp) return new Map(hit.index);
   const idx = new Map();
-  if (!dbPath || !existsSync(dbPath)) return idx;
   let sqlite;
   try {
     sqlite = createRequire(import.meta.url)('node:sqlite');
@@ -51,7 +77,8 @@ export function readSessionIndex(dbPath = WB_DB) {
   } catch {
     /* DB 锁 / 损坏 / 没有该表：退化为 jsonl 提取 */
   }
-  return idx;
+  SESSION_INDEX_CACHE.set(dbPath, { fp, index: idx });
+  return new Map(idx);
 }
 
 /* ────────────────────────── 扫描缓存 ────────────────────────── */
@@ -152,12 +179,17 @@ function abortReason(signal) {
  * 异步取摘要：缓存命中不碰 worker；未命中先交给 worker 解析，worker 不可用/失败时
  * 退回进程内异步读 + 同一解析器（结果一致，但回退期间解析仍占用主线程）。
  */
-async function scanSummaryEntryAsync(kind, file, state) {
+async function scanSummaryEntryAsync(kind, file, state, preStat) {
   if (state.signal?.aborted) throw abortReason(state.signal);
-  let st;
-  try {
-    st = await fsp.stat(file);
-  } catch {
+  let st = preStat;
+  if (st === undefined) {
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      st = null;
+    }
+  }
+  if (!st) {
     IMPORT_SCAN_CACHE.delete(file);
     return null;
   }
@@ -242,8 +274,8 @@ function scanExistingSessionFiles(sessionsDir) {
 }
 
 /**
- * 扫描计划：目录枚举 + 各客户端 sqlite 索引（只读元数据，同步执行耗时毫秒级）。
- * 同步与异步盘点共用这份计划，避免目录结构/过滤规则漂移。
+ * 扫描计划（同步版）：目录枚举 + 各客户端 sqlite 索引。
+ * 异步版见 planScanAsync（同规则、顺序与产出，仅把目录遍历/stat 改并发异步）。
  */
 function planScan({ minMsgs = 1, clientId, userId, sources = CLIENT_SOURCES, sessionsDir = dshSessionsDir() } = {}) {
   const clients = sources.filter(
@@ -311,6 +343,77 @@ function planScan({ minMsgs = 1, clientId, userId, sources = CLIENT_SOURCES, ses
   return { tasks, existingSessionFiles, sessionsDir, minMsgs, userId };
 }
 
+/** 异步版目录枚举（与同步版同序遍历）：readdir 交线程池并发，主线程不再被串行阻塞。 */
+async function scanExistingSessionFilesAsync(sessionsDir) {
+  const map = new Map();
+  let projects;
+  try { projects = await fsp.readdir(sessionsDir, { withFileTypes: true }); } catch { return map; }
+  const pdirs = projects.filter((p) => p.isDirectory()).map((p) => join(sessionsDir, p.name));
+  const subsByProj = await Promise.all(pdirs.map((pdir) => fsp.readdir(pdir, { withFileTypes: true }).catch(() => [])));
+  const dirs = [];
+  subsByProj.forEach((subs, i) => {
+    for (const sub of subs) if (sub.isDirectory()) dirs.push({ sdir: join(pdirs[i], sub.name), id: sub.name });
+  });
+  const filesByDir = await Promise.all(dirs.map((x) => fsp.readdir(x.sdir).catch(() => [])));
+  filesByDir.forEach((all, i) => {
+    const files = all.filter((f) => /^session(\.v\d+)?\.jsonl(\.zstd)?$/.test(f));
+    if (!files.length) return;
+    const { sdir, id } = dirs[i];
+    if (!map.has(id)) map.set(id, []);
+    for (const f of files) map.get(id).push(join(sdir, f));
+  });
+  return map;
+}
+
+async function collectEntriesAsync(client) {
+  const entries = [];
+  if (client.kind === 'codex') {
+    const walk = async (d, depth = 0) => {
+      if (depth > 4) return;
+      let es;
+      try { es = await fsp.readdir(d, { withFileTypes: true }); } catch { return; }
+      for (const e of es) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) await walk(p, depth + 1);
+        else if (e.name.endsWith('.jsonl')) entries.push({ file: p, project: 'codex' });
+      }
+    };
+    await walk(client.projects);
+    return entries;
+  }
+  let projects = [];
+  try { projects = (await fsp.readdir(client.projects, { withFileTypes: true })).filter((d) => d.isDirectory()); } catch { /* 不存在/无权限 */ }
+  const groups = await Promise.all(projects.map(async (p) => {
+    const dir = join(client.projects, p.name);
+    try {
+      return (await fsp.readdir(dir)).filter((f) => f.endsWith('.jsonl') && !f.includes('file-rollback'))
+        .map((f) => ({ file: join(dir, f), project: p.name }));
+    } catch { return []; }
+  }));
+  for (const group of groups) for (const e of group) entries.push(e);
+  return entries;
+}
+
+/** 异步盘点计划：与 planScan 产出完全一致（同一 buildScanRow / 过滤规则 / 顺序）。 */
+async function planScanAsync(opts = {}) {
+  const { minMsgs = 1, clientId, userId, sources = CLIENT_SOURCES, sessionsDir = dshSessionsDir() } = opts;
+  const clients = sources.filter((c) => existsSync(c.projects) && (!clientId || c.id === clientId));
+  const existingSessionFiles = await scanExistingSessionFilesAsync(sessionsDir);
+  const tasks = [];
+  for (const client of clients) {
+    const index = client.kind === 'workbuddy' ? readSessionIndex(client.db) : new Map();
+    const entries = await collectEntriesAsync(client);
+    for (const { file, project } of entries) {
+      const base = basename(file, '.jsonl');
+      const sessionId = client.kind === 'codex'
+        ? (/^rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(base)?.[1] || base)
+        : base;
+      tasks.push({ client, index, file, project, sessionId });
+    }
+  }
+  return { tasks, existingSessionFiles, sessionsDir, minMsgs, userId };
+}
+
 /** 组装盘点行（同步/异步共用，字段与 exists/existingFile 判定完全一致）。 */
 function buildScanRow({ client, index, file, project, sessionId }, summary, size, existingSessionFiles, sessionsDir) {
   const meta = index.get(sessionId);
@@ -327,9 +430,9 @@ function buildScanRow({ client, index, file, project, sessionId }, summary, size
     idSegment,
     'session.v4.jsonl.zstd',
   );
-  const targetExists = existsSync(targetFile);
+  /* 不再逐行 existsSync(targetFile)：scanExistingSessionFiles 已按 idSegment 目录收齐全部会话文件，命中即非空 */
   const storedFiles = existingSessionFiles.get(idSegment) || [];
-  const existingFile = storedFiles[0] || (targetExists ? targetFile : '');
+  const existingFile = storedFiles[0] || '';
   return {
     key: `${client.id}:${sessionId}`,
     sessionId,
@@ -341,7 +444,7 @@ function buildScanRow({ client, index, file, project, sessionId }, summary, size
     clientName: client.name,
     kind: client.kind,
     msgs: summary.count,
-    exists: storedFiles.length > 0 || targetExists,
+    exists: Boolean(existingFile),
     ...(existingFile ? { existingFile } : {}),
     size,
     targetFile,
@@ -387,25 +490,32 @@ export function listWorkBuddySessions(opts = {}) {
 export async function listWorkBuddySessionsAsync(scanOpts = {}, { signal, onProgress, useWorker = true } = {}) {
   if (signal?.aborted) throw abortReason(signal);
   if (IMPORT_SCAN_CACHE.size > SCAN_CACHE_LIMIT / 2) pruneImportScanCache();
-  const plan = planScan(scanOpts || {});
+  const plan = await planScanAsync(scanOpts || {});
   const state = { signal, useWorker: useWorker !== false, workerFailed: false, fallbackReason: '' };
   const out = [];
   const total = plan.tasks.length;
   let done = 0;
 
-  for (const task of plan.tasks) {
-    if (signal?.aborted) throw abortReason(signal);
-    const entry = await scanSummaryEntryAsync(task.client.kind, task.file, state);
-    done += 1;
-    if (typeof onProgress === 'function') {
-      try {
-        onProgress({ done, total, current: task.file });
-      } catch { /* 进度回调失败不影响扫描 */ }
+  /* 每批 16 个文件并发 stat（线程池），再按原顺序串行处理 —— 顺序/缓存/进度语义与逐个 stat 一致 */
+  const STAT_BATCH = 16;
+  for (let base = 0; base < total; base += STAT_BATCH) {
+    const batch = plan.tasks.slice(base, base + STAT_BATCH);
+    const stats = await Promise.all(batch.map((t) => fsp.stat(t.file).catch(() => null)));
+    for (let j = 0; j < batch.length; j += 1) {
+      const task = batch[j];
+      if (signal?.aborted) throw abortReason(signal);
+      const entry = await scanSummaryEntryAsync(task.client.kind, task.file, state, stats[j]);
+      done += 1;
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({ done, total, current: task.file });
+        } catch { /* 进度回调失败不影响扫描 */ }
+      }
+      if (!entry || !entry.summary || !entry.summary.count || entry.summary.count < plan.minMsgs) continue;
+      const meta = task.index.get(task.sessionId);
+      if (plan.userId && (meta?.userId || '') !== plan.userId) continue;
+      out.push(buildScanRow(task, entry.summary, entry.size, plan.existingSessionFiles, plan.sessionsDir));
     }
-    if (!entry || !entry.summary || !entry.summary.count || entry.summary.count < plan.minMsgs) continue;
-    const meta = task.index.get(task.sessionId);
-    if (plan.userId && (meta?.userId || '') !== plan.userId) continue;
-    out.push(buildScanRow(task, entry.summary, entry.size, plan.existingSessionFiles, plan.sessionsDir));
   }
 
   return out.sort((a, b) => b.msgs - a.msgs);

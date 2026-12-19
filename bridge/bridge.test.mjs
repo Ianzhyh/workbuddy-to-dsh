@@ -6837,6 +6837,88 @@ test('桥：重复 tool_call id / 空 assistant / 孤儿 tool result 会被自�
   }
 });
 
+test('桥：同一 assistant 里重复 callId 的多个调用按顺序与结果配对（队列语义回归）', { timeout: 90_000 }, async () => {
+  const stub = await startStubUpstream(['repair-dup-model']);
+  const bridge = await startBridge(
+    { CODEBUDDY_ENDPOINT: stub.base, WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1' },
+    { auth: READABLE_FAKE_AUTH },
+  );
+  try {
+    const call = (id, name) => ({ id, type: 'function', function: { name, arguments: '{}' } });
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'repair-dup-model',
+        stream: false,
+        messages: [
+          { role: 'system', content: 'You are a helpful assistant.' },
+          { role: 'user', content: 'go' },
+          { role: 'assistant', content: null, tool_calls: [call('dup', 'a'), call('dup', 'b')] },
+          { role: 'tool', tool_call_id: 'dup', content: 'first' },
+          { role: 'tool', tool_call_id: 'dup', content: 'second' },
+          { role: 'user', content: 'next' },
+        ],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    const outbound = JSON.parse(stub.seen[0].body).messages;
+    const calls = outbound.find((m) => m.role === 'assistant' && m.tool_calls).tool_calls;
+    assert.equal(calls[0].id, 'dup', '首次出现的 id 保持原样');
+    assert.notEqual(calls[1].id, 'dup', '重复 id 必须改名');
+    const results = outbound.filter((m) => m.role === 'tool');
+    assert.deepEqual(results.map((m) => m.tool_call_id), [calls[0].id, calls[1].id],
+      '同 origId 的多个结果必须按队列顺序依次跟随改名后的调用（Map 队列与旧 findIndex 等价）');
+    assert.deepEqual(results.map((m) => m.content), ['first', 'second']);
+  } finally {
+    await bridge.stop();
+    try { await stub.close(); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：OpenAI 流式长工具名逐段下发时必须还原原名（前缀判定不能漏）', { timeout: 30_000 }, async () => {
+  const longName = `mcp__algo_stream__${'x'.repeat(60)}_tool`;
+  assert.ok(longName.length > 64, '用例需要超长工具名才能触发桥接别名');
+  const alias = `wb_${longName.slice(0, 48)}_${createHash('sha256').update(longName).digest('hex').slice(0, 12)}`;
+  const pieces = alias.match(/.{1,4}/g) || [alias];
+  const frames = pieces.map((piece, i) => {
+    const call = i === 0
+      ? { index: 0, id: 'call_stream_1', type: 'function', function: { name: piece } }
+      : { index: 0, function: { name: piece } };
+    return `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}`;
+  });
+  frames.push('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":6}}');
+  frames.push('data: [DONE]');
+  const sse = `${frames.join('\n\n')}\n\n`;
+  const stub = await startStubUpstream(['stub-model'], { chatRaw: sse, chatType: 'text/event-stream' });
+  const bridge = await startBridge({ CODEBUDDY_ENDPOINT: stub.base }, { auth: READABLE_FAKE_AUTH });
+  try {
+    const res = await fetch(`${bridge.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'stub-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: longName, parameters: { type: 'object', properties: {} } } }],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(text.includes(longName), `客户端必须拿到原始长工具名；实际输出片段：${text.slice(0, 600)}`);
+    assert.ok(!text.includes(alias), '桥接别名不能漏给客户端');
+  } finally {
+    await bridge.stop();
+    try { await stub.close(); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
 test('桥：assistant 发了 tool_calls 但缺 result 时自动补一条错误结果', { timeout: 90_000 }, async () => {
   const stub = await startStubUpstream(['repair-missing-model']);
   const bridge = await startBridge(

@@ -19,6 +19,22 @@
 import { toAdapterModel, toAdapterModels, isChatModel } from './models.mjs';
 
 /**
+ * 目录数组 → id 索引（WeakMap 按数组引用缓存，目录刷新换新数组即自然失效）。
+ * 原先每请求/每次解析模型都对 catalogCache.models 做 `.find` 线性扫描。
+ */
+const CATALOG_INDEX = new WeakMap();
+function catalogFind(models, id) {
+  if (!Array.isArray(models)) return undefined;
+  let index = CATALOG_INDEX.get(models);
+  if (!index) {
+    index = new Map();
+    for (const m of models) if (m && !index.has(m.id)) index.set(m.id, m);
+    CATALOG_INDEX.set(models, index);
+  }
+  return index.get(id);
+}
+
+/**
  * 思考强度的档位显示名（id → name）。
  *
  * 档位集合与**国际版桌面端产物**一致（`EXTENDED_THINKING_LEVELS`）。
@@ -1196,7 +1212,7 @@ export class WorkBuddyAdapter {
       this.log?.('resolveModel catalog failed; using minimal model info', String(error?.message || error));
       return { provider, id: model, name: model };
     }
-    const hit = catalog.find((m) => m && m.id === model);
+    const hit = catalogFind(catalog, model);
     if (!hit) return { provider, id: model, name: model };
     /*
      * 直接用单模型映射：`toAdapterModels` 会按「官方目录外（official === false）默认不进
@@ -1343,7 +1359,7 @@ export class WorkBuddyAdapter {
         : (Number(perModel.maxTokens) > 0 ? Number(perModel.maxTokens) : this.defaults.maxTokens);
       // 最后一道按模型上限收敛：dsh 可能把旧的/手填的更大的值当“显式值”传进来，
       // 直接发给上游只会 400。目录还没加载时不知道上限，保持原值不猜。
-      const rawHit = this.catalogCache.models.find((m) => m && m.id === model);
+      const rawHit = catalogFind(this.catalogCache.models, model);
       const modelMaxOutput = Number(rawHit?.max_output_tokens) || 0;
       const fittedMaxTokens = modelMaxOutput && typeof maxTokens === 'number' && maxTokens > modelMaxOutput
         ? modelMaxOutput

@@ -75,18 +75,46 @@ function runGit(root, args, { run = spawn, timeout = 60000 } = {}) {
   });
 }
 
+/**
+ * `git --version` 探测结果（仅缓存默认 spawnSync 路径）。
+ *
+ * 每次 `selfUpdateCapability()` 都同步起一次 git 子进程，Windows 本机实测
+ * 40–67ms —— 而 `/api/upstream-commits`、`/api/upstream-commits/update/status`
+ * 每次请求都会调用它。探测的只是「本机有没有可用的 git」，进程生命周期内
+ * 不会变；`.git` 目录存在性仍然每次现查（一次 stat，微秒级），所以「目录
+ * 刚被 clone 成仓库 / .git 被删」仍即时生效。
+ *
+ * 注入 `run` 的路径**绝不走缓存**：测试靠注入假 git 验证「git 不可用」分支，
+ * 缓存会把前一次真实探测的结果串进去。
+ */
+let gitVersionProbe = null;
+
+function defaultGitAvailable(run) {
+  if (run !== spawnSync) {
+    try {
+      const r = run('git', ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      return Boolean(r && r.status === 0);
+    } catch {
+      return false;
+    }
+  }
+  if (gitVersionProbe === null) {
+    try {
+      const r = run('git', ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+      gitVersionProbe = Boolean(r && r.status === 0);
+    } catch {
+      gitVersionProbe = false;
+    }
+  }
+  return gitVersionProbe;
+}
+
 /** 当前目录是否具备一键更新条件（给界面显示按钮/禁用提示）。 */
 export function selfUpdateCapability(root, { run = spawnSync, exists = existsSync } = {}) {
   if (!root || !exists(join(root, '.git'))) {
     return { supported: false, reason: '当前目录不是 git 仓库（可能是解压包安装），无法一键更新，请手动下载最新版本' };
   }
-  let r;
-  try {
-    r = run('git', ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-  } catch {
-    r = null;
-  }
-  if (!r || r.status !== 0) {
+  if (!defaultGitAvailable(run)) {
     return { supported: false, reason: '未找到 git 命令，无法一键更新；可点「查看提交」手动下载' };
   }
   return { supported: true, reason: '' };

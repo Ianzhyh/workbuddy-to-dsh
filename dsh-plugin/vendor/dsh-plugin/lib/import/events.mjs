@@ -31,17 +31,27 @@ export function repairToolPairing(msgs) {
   const list = [];
   const stats = { orphanResults: 0, syntheticResults: 0, duplicateCalls: 0 };
   const usedIds = new Set();
+  /*
+   * 每个 base 的重复序号游标：旧实现对重复 callId 每次都从 `__dup1` 重新线性
+   * 试探 usedIds，同一 id 出现 k 次就是 O(k²)；游标只前进，合计 O(k)。
+   */
+  const dupNext = new Map();
   const matchedIds = new Set();
   let pending = new Map();
 
   const allocateId = (raw, fallbackIndex) => {
     const base = raw || `call_import_${fallbackIndex}`;
-    let id = base;
-    let n = 1;
-    while (usedIds.has(id)) {
-      id = `${base}__dup${n}`;
-      n += 1;
+    if (!usedIds.has(base)) {
+      usedIds.add(base);
+      return base;
     }
+    let n = dupNext.get(base) || 1;
+    let id = `${base}__dup${n}`;
+    while (usedIds.has(id)) {
+      n += 1;
+      id = `${base}__dup${n}`;
+    }
+    dupNext.set(base, n + 1);
     usedIds.add(id);
     return id;
   };

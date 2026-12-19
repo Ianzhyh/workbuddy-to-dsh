@@ -435,7 +435,51 @@ export function bundleHealth(bundles) {
  * DSH Desktop 0.2.0 会把 (1) 合并进 (2) 并把原文件归档为
  * `settings.yaml.imported`，因此 (1) 消失属正常流程，不能据此判失败。
  */
+/**
+ * readDshStatus 的结果缓存（按所有输入文件/目录的路径+大小+mtime 指纹失效）。
+ *
+ * 控制台 `/api/overview` 每 20 秒轮询都会调用它（实测 1.7ms：读 4 个小文件 +
+ * 逐 bundle 探测 node_modules / asar）。文件或目录（含每个声明 bundle 的安装路径）
+ * 指纹不变时直接返回上次结果；`writeRegistration` / 用户改配置 / 安装插件都会改变
+ * 指纹而重新计算。返回浅拷贝，避免调用方改坏缓存里的顶层字段。
+ */
+let dshStatusCache = { key: '', value: null };
+
 export function readDshStatus() {
+  const pkgPath = join(config.dsh.profileDir, 'package.json');
+  const runtime = config.dsh.runtime || '';
+  const asarPath = runtime ? join(dirname(runtime), 'app.asar') : '';
+  let bundleNames = [];
+  try {
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      bundleNames = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles.map(String) : [];
+    }
+  } catch { /* 包文件坏了：指纹里会体现为读取失败，照常计算并返回 bundlesError */ }
+  const probePaths = [
+    config.dsh.home, config.dsh.settingsPath, join(config.dsh.profileDir, 'cordis.patch.yml'),
+    config.dsh.credentialsPath, pkgPath, config.dsh.profileDir, runtime,
+    runtime ? join(runtime, 'node_modules') : '',
+    join(config.dsh.home, 'profiles', 'node_modules'),
+    asarPath, asarPath ? `${asarPath}.unpacked` : '',
+    process.env.DSH_HOME || '',
+    ...bundleNames.flatMap((n) => [
+      join(config.dsh.profileDir, 'node_modules', n),
+      runtime ? join(runtime, 'node_modules', n) : '',
+    ]),
+  ];
+  const sig = (p) => {
+    if (!p) return '-';
+    try {
+      const st = lstatSync(p);
+      return `${st.size}:${st.mtimeMs}`;
+    } catch {
+      return '-';
+    }
+  };
+  const cacheKey = `${JSON.stringify(probePaths)}#${probePaths.map(sig).join('|')}`;
+  if (dshStatusCache.key === cacheKey) return { ...dshStatusCache.value };
+
   const out = {
     home: config.dsh.home,
     settingsPath: config.dsh.settingsPath,
@@ -526,7 +570,6 @@ export function readDshStatus() {
   const install = dshInstallLayout(config.dsh.runtime);
   out.bundlesLayout = install.layout;
   out.bundlesAsar = install.asarPath;
-  const pkgPath = join(config.dsh.profileDir, 'package.json');
   if (existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
@@ -556,7 +599,8 @@ export function readDshStatus() {
       ? 'cordis.patch.yml'
       : out.nativeRoute ? '插件原生路由（运行时注册）' : '';
 
-  return out;
+  dshStatusCache = { key: cacheKey, value: out };
+  return { ...out };
 }
 
 /**
