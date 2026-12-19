@@ -85,6 +85,7 @@ import { inspectDesktopEditionsAsync, prepareDesktopSafeSwitch } from '../lib/de
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessionsAsync, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
+import { compactQuotaHistory } from '../dsh-plugin/lib/quota-view.mjs';
 /*
  * 用量上限（跨账号）—— **与 dsh 插件共用一份规则**。
  *
@@ -3902,8 +3903,9 @@ function openBrowser(url) {
  * 首尾两条足以让任何需要「余额变化 = 最早 − 最新」的消费方算出差额。
  */
 export function quotaForOverview(quota) {
-  if (!quota || typeof quota !== 'object' || !Array.isArray(quota.history) || quota.history.length <= 2) return quota;
-  return { ...quota, history: [quota.history[0], quota.history[quota.history.length - 1]] };
+  // 与插件 `/workbuddy/status` 共用同一份裁剪口径（dsh-plugin/lib/quota-view.mjs），
+  // 保留导出名给既有调用/测试。
+  return compactQuotaHistory(quota);
 }
 
 /**

@@ -97,7 +97,7 @@
   "scripts": {
     "start": "node dashboard/server.mjs",
     "web:dev": "npm --prefix web run dev",
-    "web:build": "npm --prefix web run build",
+    "web:build": "npm --prefix web run build && node dsh-plugin/scripts/vendor.mjs",
     "bridge": "node bridge/launch.mjs",
     "connect": "node tools/connect.mjs",
     "doctor": "node tools/doctor.mjs",

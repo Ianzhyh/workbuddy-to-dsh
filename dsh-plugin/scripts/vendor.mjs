@@ -43,6 +43,7 @@ const ENTRIES = [
   ['dsh-plugin/lib/workbuddy-import.mjs', 'dsh-plugin/lib/workbuddy-import.mjs'],
   ['dsh-plugin/lib/import', 'dsh-plugin/lib/import'],
   ['dsh-plugin/lib/workbuddy-accounts.mjs', 'dsh-plugin/lib/workbuddy-accounts.mjs'],
+  ['dsh-plugin/lib/quota-view.mjs', 'dsh-plugin/lib/quota-view.mjs'],
   ['dsh-plugin/lib/client-parsers.mjs', 'dsh-plugin/lib/client-parsers.mjs'],
   ['LICENSE', 'LICENSE'],
   ['NOTICE.md', 'NOTICE.md'],
