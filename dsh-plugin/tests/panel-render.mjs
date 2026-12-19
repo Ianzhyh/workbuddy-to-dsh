@@ -170,7 +170,7 @@ try {
     };
   })())`));
   if (a11y.tablist !== 1) problems.push(`标签栏缺少 role=tablist（实际 ${a11y.tablist}）`);
-  if (a11y.tabs !== 10) problems.push(`role=tab 的数量不对：${a11y.tabs}`);
+  if (a11y.tabs !== 11) problems.push(`role=tab 的数量不对：${a11y.tabs}`);
   if (!a11y.selected) problems.push('没有 aria-selected=true 的标签');
   if (a11y.selectedTabIndex !== 0) problems.push(`当前标签的 tabIndex 应为 0：${a11y.selectedTabIndex}`);
   if (!a11y.panel || a11y.panel.labelledby !== a11y.selected) {

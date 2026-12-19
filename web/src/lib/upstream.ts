@@ -23,6 +23,31 @@ export function setUpstreamNotify(enabled: boolean): void {
   } catch {
     /* 老环境没有 CustomEvent 构造器 */
   }
+  // 服务端持久化：插件面板的「更新」页读的是同一份偏好
+  void api('/api/upstream-commits/prefs', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ notify: enabled }),
+    timeoutMs: 4000,
+  }).catch(() => { /* 网络失败时本地偏好仍生效 */ });
+}
+
+/** 从服务端同步提醒偏好（插件面板 / 另一浏览器改过时保持两边一致）。 */
+export async function syncUpstreamNotifyFromServer(): Promise<boolean> {
+  const r = await api<{ ok?: boolean; notify?: boolean }>('/api/upstream-commits/prefs', { timeoutMs: 4000 });
+  if (r._httpOk && r.ok && typeof r.notify === 'boolean') {
+    const prev = getUpstreamNotify();
+    try {
+      localStorage.setItem(UPSTREAM_NOTIFY_KEY, r.notify ? '1' : '0');
+    } catch { /* ignore */ }
+    if (prev !== r.notify) {
+      try {
+        window.dispatchEvent(new CustomEvent(UPSTREAM_NOTIFY_EVENT, { detail: { enabled: r.notify } }));
+      } catch { /* ignore */ }
+    }
+    return r.notify;
+  }
+  return getUpstreamNotify();
 }
 
 export interface UpstreamCommit {

@@ -1482,6 +1482,32 @@ test('tray-actions check-update：输出纯 ASCII JSON（避免 PS 5.1 按 GBK �
   }
 });
 
+test('插件端更新页：按 Release 检查更新，面板有「更新」标签与 Release 提示', async () => {
+  const { parseReleaseFeed, compareVersions } = await import('../lib/release-update.mjs');
+  const xml = '<feed><entry><id>tag:github.com,2008:Repository/1/v1.27.0</id><updated>2026-12-19T00:00:00Z</updated>'
+    + '<link rel="alternate" type="text/html" href="https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.27.0"/>'
+    + '<title>v1.27.0</title><content type="html">&lt;h2&gt;更新&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;修复 A&lt;/li&gt;&lt;/ul&gt;</content></entry></feed>';
+  const info = parseReleaseFeed(xml, { currentVersion: '1.26.0' });
+  assert.equal(info.tag, 'v1.27.0');
+  assert.equal(info.version, '1.27.0');
+  assert.equal(info.hasUpdate, true);
+  assert.equal(info.assetName, 'dsh-plugin-workbuddy-1.27.0.tgz');
+  assert.match(info.assetUrl, /releases\/download\/v1\.27\.0\/dsh-plugin-workbuddy-1\.27\.0\.tgz$/);
+  assert.match(info.notes, /修复 A/);
+  assert.equal(compareVersions('1.27.0', '1.26.0') > 0, true);
+  assert.equal(compareVersions('v1.26.0', '1.26.0'), 0);
+
+  const routesSrc = readFileSync(join(PLUGIN_ROOT, 'lib', 'routes.mjs'), 'utf8');
+  assert.match(routesSrc, /path: '\/workbuddy\/update\/release'/, '缺少插件 Release 更新检查路由');
+  const client = readFileSync(join(PLUGIN_ROOT, 'lib', 'client.js'), 'utf8');
+  assert.match(client, /\{ id: 'update', label: '更新' \}/, '面板 TABS 缺少「更新」标签');
+  assert.match(client, /function UpdatePanel\(props\)/, '缺少 UpdatePanel 组件');
+  assert.match(client, /useJson\('\/workbuddy\/update\/release'/, '更新页必须按 Release 检查');
+  assert.match(client, /github:Ianzhyh\/workbuddy-to-dsh/, '更新页必须给出升级命令');
+  assert.match(client, /tab === 'update' \? h\(UpdatePanel/, '更新标签未挂到面板渲染');
+  assert.match(client, /newRelease \? h\(Card/, '概览页缺少新 Release 提示条');
+});
+
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {
   const { createRouteTable } = await import('../lib/routes.mjs');
   const consoleSupervisor = {

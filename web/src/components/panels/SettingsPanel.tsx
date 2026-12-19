@@ -24,6 +24,7 @@ import {
   formatUpstreamDate,
   getUpstreamNotify,
   setUpstreamNotify,
+  syncUpstreamNotifyFromServer,
   type UpdateHistoryEntry,
   type UpdateJob,
   type UpstreamPreview,
@@ -107,6 +108,7 @@ export const SettingsPanel: React.FC = () => {
     void loadStatus();
     void loadAutostart();
     void loadUpdateState();
+    void syncUpstreamNotifyFromServer().then((v) => setNotify(v));
   }, [loadStatus, loadAutostart, loadUpdateState]);
 
   const toggleNotify = (next: boolean) => {

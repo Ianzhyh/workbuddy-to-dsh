@@ -913,6 +913,15 @@ body.dark .wb-root,
 .wb-skeleton.is-row{height:30px;border-radius:9px}
 @keyframes wb-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .wb-check>input[type="checkbox"]:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#6366f1);outline-offset:2px;border-radius:3px}
+.wb-progress-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
+.wb-progress{height:6px;border-radius:999px;background:var(--dsw-alias-border-l2,light-dark(#0000001a,#ffffff1f));overflow:hidden;margin:6px 0}
+.wb-progress>span{display:block;height:100%;border-radius:999px;background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));transition:width .3s ease}
+.wb-list{margin:6px 0 0;padding-left:16px;font-size:12px;line-height:1.7;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
+.wb-list li{margin:2px 0;overflow-wrap:anywhere}
+.wb-bad{color:light-dark(#a40e26,#ffb3ad)}
+.wb-inset{padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-module-platform,light-dark(#f6f7f8,#1b1d20));border:.5px solid var(--dsw-alias-border-l1,light-dark(#00000010,#ffffff1a));color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));overflow-wrap:anywhere}
+.wb-code-row{display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap}
+.wb-code-row code{flex:1 1 auto;min-width:0;padding:6px 8px;border-radius:8px;background:var(--dsw-alias-bg-module-platform,light-dark(#f6f7f8,#1b1d20));border:.5px solid var(--dsw-alias-border-l1,light-dark(#00000010,#ffffff1a));font-size:11.5px;overflow-wrap:anywhere}
 /*
  * 统一降级：设置页挂在 .wb-root 下；对话页组件不在 .wb-root 里，用 wb-chat-* /
  * wb-turn-cost 前缀单独兜住。**不要写裸星号选择器** —— 这页 CSS 是全局注入的，
@@ -3066,6 +3075,7 @@ body.dark .wb-root,
       '诊断': 'Diagnose',
       '导入': 'Import',
       '日志': 'Log',
+      '更新': 'Update',
 
       // ── 动作结果 ──
       '桥操作失败：': 'Bridge action failed: ',
@@ -5482,6 +5492,10 @@ body.dark .wb-root,
       // 签到状态也自己问一次（宿主快照里那份是后台刷新的，可能还没值）；
       // 5 分钟一次足够，且这个接口会打到上游，不宜勤问。
       const { data: checkinData } = useJson('/workbuddy/checkin', { interval: 300000 });
+      const { data: releaseInfo } = useJson('/workbuddy/update/release', { interval: 300000, timeoutMs: 30000 });
+      let releaseNotifyOn = true;
+      try { releaseNotifyOn = localStorage.getItem('wb.releaseNotify') !== '0'; } catch { /* 隐私模式 */ }
+      const newRelease = releaseNotifyOn && releaseInfo && releaseInfo.ok && releaseInfo.hasUpdate && releaseInfo.latest ? releaseInfo.latest : null;
       const checkinStatus = (checkinData?.status ? checkinData.status : checkinData) || status?.checkin?.status;
       /*
        * 凭据状态在 503 的 health body 里也有（desktop.available / plugin.count）——
@@ -6058,6 +6072,14 @@ body.dark .wb-root,
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
         welcome,
+        newRelease ? h(Card, { title: en ? 'New release available' : '发现新版本' },
+          h('p', { className: 'wb-note' },
+            en ? 'New plugin release ' : '插件新版本 ',
+            h(Raw, { text: String(newRelease.tag || '') }),
+            newRelease.publishedAt ? h('span', null, ' · ', h(Raw, { text: String(newRelease.publishedAt).slice(0, 10) })) : null),
+          h('div', { className: 'wb-actions', style: { marginTop: '8px' } },
+            h(Btn, { primary: true, sm: true, onClick: () => onOpenTab('update') }, en ? 'Go to Update' : '前往更新'),
+            newRelease.url ? h('a', { className: 'wb-btn is-sm', href: newRelease.url, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, en ? 'View release' : '查看 Release') : null)) : null,
         // 余额是概览的首要读数；搜索接入排在它之后，仍保持独立一栏。
         unauthenticated ? null : h(QuotaCard, { status, reload, busy, onOpenTab }),
         searchCard,
@@ -11121,6 +11143,7 @@ const probeOne = async (id) => {
       { id: 'models', label: '模型' },
       { id: 'chat', label: '对话测试' },
       { id: 'log', label: '日志' },
+      { id: 'update', label: '更新' },
       /* 放在最后：导入是一次性任务，不该占用常用页签的位置 */
       { id: 'import', label: '导入' },
     ];
@@ -11869,6 +11892,124 @@ const probeOne = async (id) => {
         }, (en ? 'Sign-in failed: ' : '登录失败：') + error) : null);
     }
 
+    /**
+     * 「更新」标签页：插件面板的 Release 更新中心。
+     *
+     * 插件本体由 dsh 的插件机制安装（市场 / dsh plugin add / Release 附带 tgz），
+     * 所以这里按 GitHub Releases 比较版本（当前 package.json 版本 vs 最新 Release
+     * 的 tag vX.Y.Z），而不是看 main 上的开发提交 —— main 提交级更新是控制台/托盘
+     * 对源码检出目录的「一键更新」；两条路径口径不同，互不混淆。
+     */
+    function UpdatePanel(props) {
+      const en = useLang() === 'en';
+      const L = (zh, enText) => (en ? enText : zh);
+      const pluginVersion = (props && props.status && props.status.runtime && props.status.runtime.version) || '';
+      const { data: fetched, error: loadError, loading } = useJson('/workbuddy/update/release', { interval: 300000, timeoutMs: 30000 });
+      const [override, setOverride] = useState(null);
+      const [checking, setChecking] = useState(false);
+      const [note, setNote] = useState(null);
+      const [copied, setCopied] = useState('');
+      const [notify, setNotify] = useState(() => {
+        try { return localStorage.getItem('wb.releaseNotify') !== '0'; } catch { return true; }
+      });
+      const data = override || fetched;
+      const latest = data && data.latest ? data.latest : null;
+      const hasUpdate = !!(data && data.ok && data.hasUpdate && latest);
+      const currentVersion = (data && data.currentVersion) || pluginVersion;
+      const upgradeCommand = 'dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh';
+      const tgzCommand = latest && latest.assetName ? 'dsh plugin --profile desktop add ./' + latest.assetName : '';
+
+      const handleCheck = async () => {
+        setChecking(true);
+        setNote(null);
+        try {
+          const r = await getJson('/workbuddy/update/release?force=1', { timeoutMs: 35000, retries: 0 });
+          if (r.status === 200 && r.data) {
+            setOverride(r.data);
+            if (r.data.ok) {
+              setNote({
+                bad: false,
+                text: r.data.hasUpdate && r.data.latest
+                  ? L('发现新版本 ' + r.data.latest.tag + '。', 'New release ' + r.data.latest.tag + '.')
+                  : L('当前已是最新版本。', 'Already up to date.'),
+              });
+            } else {
+              setNote({ bad: true, text: L('检查更新失败：', 'Check failed: ') + (r.data.error || ('HTTP ' + r.status)) });
+            }
+          } else {
+            setNote({ bad: true, text: L('检查更新失败：', 'Check failed: ') + ('HTTP ' + r.status) });
+          }
+        } finally {
+          setChecking(false);
+        }
+      };
+
+      const toggleNotify = (next) => {
+        setNotify(next);
+        try { localStorage.setItem('wb.releaseNotify', next ? '1' : '0'); } catch { /* 隐私模式仅本次生效 */ }
+        setNote({ bad: false, text: next ? L('已开启新版本提醒（概览页顶部提示）。', 'Release reminders enabled (notice on Overview).') : L('已关闭新版本提醒。', 'Release reminders disabled.') });
+      };
+
+      const copyCommand = (text, key) => {
+        copyText(text).then((ok) => {
+          setCopied(ok ? key : '');
+          setNote({ bad: !ok, text: ok ? L('已复制到剪贴板。', 'Copied to clipboard.') : L('复制失败，请手动选择文本复制。', 'Copy failed; select and copy manually.') });
+          if (ok) setTimeout(() => setCopied(''), 2500);
+        });
+      };
+
+      const fmtTime = (iso) => {
+        const d = new Date(String(iso || ''));
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleString(en ? 'en-US' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      };
+
+      return h(Fragment, null,
+        h(Card, { title: L('插件版本与 Release 更新', 'Plugin version & release updates') },
+          h('p', { className: 'wb-note' },
+            L('插件端按 GitHub Releases 检查新版本（tag vX.Y.Z + 发布的 tgz 包），不是看 main 上的开发提交。当前插件版本 v' + (pluginVersion || '—') + '。',
+              'The plugin checks GitHub Releases for new versions (tag vX.Y.Z + published tgz), not development commits on main. Current plugin version: v' + (pluginVersion || '—') + '.')),
+          h('label', { className: 'wb-check', style: { marginTop: '6px' } },
+            h('input', { type: 'checkbox', checked: notify, onChange: (e) => toggleNotify(e.target.checked) }),
+            L('有新 Release 时在概览页顶部提示', 'Show a notice on Overview when a new release is available')),
+          loading && !data ? h(Loading, { text: L('正在检查最新 Release…', 'Checking the latest release…') }) : null,
+          loadError && !data ? h(Alert, { bad: true }, String(loadError)) : null,
+          data ? h('div', { style: { marginTop: '8px' } },
+            h(Row, { label: L('当前版本', 'Current version') }, h('span', { className: 'mono' }, currentVersion ? 'v' + currentVersion : '—')),
+            latest ? h(Fragment, null,
+              h(Row, { label: L('最新 Release', 'Latest release') },
+                h('span', { className: 'wb-value' },
+                  h('span', { className: 'mono' }, latest.tag || ''),
+                  ' ',
+                  h(Pill, { tone: hasUpdate ? 'warn' : 'ok', text: hasUpdate ? L('有新版本', 'Update available') : L('已是最新', 'Up to date') }))),
+              latest.publishedAt ? h(Row, { label: L('发布时间', 'Published') }, fmtTime(latest.publishedAt)) : null,
+              latest.notes ? h('div', { className: 'wb-inset', style: { marginTop: '6px', whiteSpace: 'pre-wrap', maxHeight: '180px', overflow: 'auto', fontSize: '12px' } },
+                h(Raw, { text: String(latest.notes) })) : null) : null,
+            data.error ? h(Alert, { bad: !data.ok || !!data.stale }, L('检查更新失败：', 'Check failed: ') + String(data.error)) : null,
+            data.checkedAt ? h('p', { className: 'wb-note' }, L('上次检查：', 'Last checked: ') + fmtTime(data.checkedAt)) : null) : null,
+          h('div', { className: 'wb-actions', style: { marginTop: '10px' } },
+            h(Btn, { sm: true, disabled: checking, onClick: () => void handleCheck() }, checking ? L('检查中…', 'Checking…') : L('立即检查', 'Check now')),
+            latest && latest.url ? h('a', { className: 'wb-btn is-sm', href: latest.url, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('查看 Release', 'View release')) : null,
+            latest && latest.assetUrl ? h('a', { className: 'wb-btn is-sm', href: latest.assetUrl, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('下载 tgz', 'Download tgz')) : null)),
+        note ? h(Alert, { bad: !!note.bad }, note.text) : null,
+        h(Card, { title: L('如何升级', 'How to upgrade') },
+          h('p', { className: 'wb-note' },
+            L('升级由 dsh 的插件机制完成：在终端执行下面的命令重新安装（即升级到最新 Release），完成后重启 dsh。',
+              'Upgrades are handled by dsh plugin management: run the command below to reinstall (upgrading to the latest release), then restart dsh.')),
+          h('div', { className: 'wb-code-row' },
+            h('code', { className: 'mono' }, h(Raw, { text: upgradeCommand })),
+            h(Btn, { sm: true, onClick: () => copyCommand(upgradeCommand, 'gh') }, copied === 'gh' ? L('已复制', 'Copied') : L('复制命令', 'Copy command'))),
+          tgzCommand ? h(Fragment, null,
+            h('p', { className: 'wb-note', style: { marginTop: '8px' } },
+              L('或下载 Release 附带的 tgz 后本地安装：', 'Or download the tgz attached to the release and install locally:')),
+            h('div', { className: 'wb-code-row' },
+              h('code', { className: 'mono' }, h(Raw, { text: tgzCommand })),
+              h(Btn, { sm: true, onClick: () => copyCommand(tgzCommand, 'tgz') }, copied === 'tgz' ? L('已复制', 'Copied') : L('复制命令', 'Copy command')))) : null,
+          h('p', { className: 'wb-note', style: { marginTop: '8px' } },
+            L('提示：控制台与托盘的「一键更新」针对源码检出目录（git fetch main）；插件本体升级请走上面的 Release 方式，升级后重启 dsh 才能加载新的插件宿主代码。',
+              'Note: "Update now" in the console/tray targets a source checkout (git fetch main). Upgrade the plugin itself via the release method above, then restart dsh to load the new plugin host code.'))));
+    }
+
     function WorkBuddyPanel() {
       /*
        * 订阅语言：切换时这一个 setState 会让整棵面板重渲染，文案在 render 里现算。
@@ -12190,6 +12331,7 @@ const probeOne = async (id) => {
             accountKey,
           }) : null,
           tab === 'import' ? h(ImportPanel, null) : null,
+          tab === 'update' ? h(UpdatePanel, panelProps) : null,
           tab === 'log' ? h(LogPanel, { status }) : null) : null);
     }
 

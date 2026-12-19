@@ -869,6 +869,24 @@ export function buildRoutes(data) {
     '/workbuddy/console-api/diagnose': FIXTURES.consoleDiagnose,
     '/workbuddy/console-api/probe-results': FIXTURES.consoleProbe,
     '/workbuddy/console-api/checkin': FIXTURES.consoleCheckin,
+    // 插件端 Release 更新检查（插件「更新」页 + 概览新版本提示）
+    '/workbuddy/update/release': {
+      ok: true,
+      currentVersion: '1.26.0',
+      latest: {
+        tag: 'v1.27.0',
+        version: '1.27.0',
+        publishedAt: new Date(now).toISOString(),
+        url: 'https://example.invalid/releases/tag/v1.27.0',
+        notes: 'Demo release notes for v1.27.0',
+        assetName: 'dsh-plugin-workbuddy-1.27.0.tgz',
+        assetUrl: 'https://example.invalid/releases/download/v1.27.0/dsh-plugin-workbuddy-1.27.0.tgz',
+        hasUpdate: true,
+      },
+      hasUpdate: true,
+      checkedAt: new Date(now).toISOString(),
+      error: '',
+    },
     // 对话测试：一个两帧的流（含 usage），用来验证渲染 + 逐轮元数据 + 事件流解析
     '/workbuddy/console-api/chat': {
       sse: [

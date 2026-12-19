@@ -1979,6 +1979,26 @@ const server = createServer(async (req, res) => {
     if (route === '/api/upstream-commits/ack' && req.method === 'POST') {
       return sendJson(res, 200, acknowledgeUpstream());
     }
+    /* 更新提醒开关（服务端持久化，控制台弹窗与插件面板共用同一份偏好）。 */
+    if (route === '/api/upstream-commits/prefs' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(res, 200, { ok: true, notify: readState().upstreamNotify !== false });
+    }
+    if (route === '/api/upstream-commits/prefs' && req.method === 'POST') {
+      let body;
+      try {
+        body = JSON.parse(await readBody(req, 32 * 1024));
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
+      }
+      const notify = body?.notify !== false;
+      try {
+        writeState({ upstreamNotify: notify });
+      } catch (err) {
+        return sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+      }
+      return sendJson(res, 200, { ok: true, notify });
+    }
     /* 托盘「检测更新」：立即联网检查一次并返回状态（会真正干活，需面板头）。 */
     if (route === '/api/upstream-commits/check' && req.method === 'POST') {
       try {

@@ -9,6 +9,7 @@ import {
   fetchUpstreamPreview,
   formatUpstreamDate,
   getUpstreamNotify,
+  syncUpstreamNotifyFromServer,
   type UpdateJob,
   type UpstreamPreview,
   type UpstreamStatus,
@@ -78,6 +79,7 @@ export const UpstreamUpdateModal: React.FC = () => {
     const sync = () => setNotify(getUpstreamNotify());
     window.addEventListener(UPSTREAM_NOTIFY_EVENT, sync);
     window.addEventListener('storage', sync);
+    void syncUpstreamNotifyFromServer();
     return () => {
       window.removeEventListener(UPSTREAM_NOTIFY_EVENT, sync);
       window.removeEventListener('storage', sync);

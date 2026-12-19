@@ -49,7 +49,7 @@ const fail = (m) => { console.error('✗ ' + m); failures += 1; };
 const pass = (m) => console.log('✓ ' + m);
 
 /** 面板的 ${TAB_COUNT} 个标签页（顺序与 client.js 的 TABS 一致）。 */
-const TAB_COUNT = 10;
+const TAB_COUNT = 11;
 
 /**
  * 桩数据里**保留**中文的字符串：已知的促销徽章标签。
@@ -478,33 +478,6 @@ async function runPass(variant, port, cdpPort) {
     else if (chatData.bubble.includes('这是一段模型回答：里面包含全角冒号')) pass('英文模式下模型回答保持原文（全角冒号未被改写）');
     else fail(`模型回答被改写：${JSON.stringify(chatData.bubble.slice(0, 200))}`);
 
-    const slots = await q(`(async () => {
-      const quotaHost = document.createElement('div');
-      document.body.appendChild(quotaHost);
-      const quotaRoot = ReactDOM.createRoot(quotaHost);
-      quotaRoot.render(React.createElement(window.__module.ChatQuotaPill));
-      await new Promise((r) => setTimeout(r, 700));
-      const quotaText = (quotaHost.querySelector('[data-workbuddy-quota]') || {}).textContent || '';
-      quotaRoot.unmount();
-      quotaHost.remove();
-
-      const orig = window.__routes['/workbuddy/status'];
-      window.__setRoute('/workbuddy/status', { bridge: { state: 'unauthenticated', health: { credential: { loginRegion: 'global' } } } });
-      const loginHost = document.createElement('div');
-      document.body.appendChild(loginHost);
-      const loginRoot = ReactDOM.createRoot(loginHost);
-      loginRoot.render(React.createElement(window.__module.ChatLoginButton));
-      await new Promise((r) => setTimeout(r, 650));
-      const loginText = (loginHost.querySelector('.wb-chat-login-inline') || {}).textContent || '';
-      loginRoot.unmount();
-      loginHost.remove();
-      window.__setRoute('/workbuddy/status', orig);
-      return { quotaText, loginText };
-    })()`);
-    if (/^Credits\b/.test(slots.quotaText.trim())) pass('英文模式下积分胶囊显示 Credits');
-    else fail(`积分胶囊未跟随语言：${JSON.stringify(slots.quotaText)}`);
-    if (slots.loginText.includes('Connect WorkBuddy')) pass('英文模式下登录按钮显示 Connect WorkBuddy');
-    else fail(`登录按钮未跟随语言：${JSON.stringify(slots.loginText)}`);
 
     if (thin.length) fail(`这些标签页内容过少，可能是没渲染（0 残留不可信）：${thin.join(', ')}`);
     else pass(`${TAB_COUNT} 个标签页内容都足够厚（防「没渲染 = 0 残留」的假绿）`);
@@ -534,6 +507,41 @@ async function runPass(variant, port, cdpPort) {
       else fail(`切回中文后指示框没重新量：${f.sel} 偏差 dw=${f.dw}`);
     }
 
+    /*
+     * 积分胶囊 / 登录按钮的英文断言放到最后：这段会临时把全局
+     * `/workbuddy/status` 桩改成 unauthenticated 再恢复；如果主面板恰好在这
+     * 几百毫秒内轮询到坏桩，它要等下一个 8 秒周期才恢复，放在前面会让后面
+     * 的「切回中文还原」断言误判。切回英文跑完这里不再检查主面板内容。
+     */
+    await q(`document.querySelector('.wb-lang').click()`);
+    await sleep(600);
+    const slots = await q(`(async () => {
+      const quotaHost = document.createElement('div');
+      document.body.appendChild(quotaHost);
+      const quotaRoot = ReactDOM.createRoot(quotaHost);
+      quotaRoot.render(React.createElement(window.__module.ChatQuotaPill));
+      await new Promise((r) => setTimeout(r, 700));
+      const quotaText = (quotaHost.querySelector('[data-workbuddy-quota]') || {}).textContent || '';
+      quotaRoot.unmount();
+      quotaHost.remove();
+
+      const orig = window.__routes['/workbuddy/status'];
+      window.__setRoute('/workbuddy/status', { bridge: { state: 'unauthenticated', health: { credential: { loginRegion: 'global' } } } });
+      const loginHost = document.createElement('div');
+      document.body.appendChild(loginHost);
+      const loginRoot = ReactDOM.createRoot(loginHost);
+      loginRoot.render(React.createElement(window.__module.ChatLoginButton));
+      await new Promise((r) => setTimeout(r, 650));
+      const loginText = (loginHost.querySelector('.wb-chat-login-inline') || {}).textContent || '';
+      loginRoot.unmount();
+      loginHost.remove();
+      window.__setRoute('/workbuddy/status', orig);
+      return { quotaText, loginText };
+    })()`);
+    if (/^Credits\b/.test(slots.quotaText.trim())) pass('英文模式下积分胶囊显示 Credits');
+    else fail(`积分胶囊未跟随语言：${JSON.stringify(slots.quotaText)}`);
+    if (slots.loginText.includes('Connect WorkBuddy')) pass('英文模式下登录按钮显示 Connect WorkBuddy');
+    else fail(`登录按钮未跟随语言：${JSON.stringify(slots.loginText)}`);
     const errs = await q(`window.__errors || []`);
     if (!errs.length) pass('无页面运行时报错');
     else fail('页面报错：' + errs.join(' | '));

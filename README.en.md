@@ -139,7 +139,10 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
    fast-forward, auto-restart; never jumps to GitHub). Before updating you get a preview
    of the incoming commits and diff stat, live stage/progress feedback, an update history,
    a manual "Roll back to previous version" action, and automatic rollback if the new
-   console fails to start.
+   console fails to start. (Console/tray updates track commits on `main` for source
+   checkouts; the plugin panel's **Update** tab checks GitHub **Releases** instead —
+   current plugin version vs the latest release tag, with release notes, tgz download and
+   a copyable upgrade command; restart dsh after upgrading.)
 3. Open the **Client setup** tab for one-click client configuration or Base URL & token:
    - OpenAI-compatible: `http://127.0.0.1:8790/v1`
    - Anthropic: `http://127.0.0.1:8790` (no `/v1`)

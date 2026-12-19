@@ -2942,6 +2942,7 @@ export function apply(ctx, rawConfig = {}) {
     useService('webServer', (webServer) => {
       const routes = createRouteTable({
         snapshot,
+        pluginVersion: PLUGIN_VERSION,
         supervisor,
         consoleSupervisor,
         client,

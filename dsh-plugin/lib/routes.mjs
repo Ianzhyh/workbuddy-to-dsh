@@ -17,6 +17,7 @@ import { toDirectory } from './models.mjs';
 import { createConsoleApiHandler, CONSOLE_API_PREFIX } from './consoleApi.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessionsAsync, runImportRequest } from './workbuddy-import.mjs';
 import { readAccountNicknames } from './workbuddy-accounts.mjs';
+import { checkReleaseUpdate } from './release-update.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
@@ -130,6 +131,10 @@ export function createRouteTable(deps) {
   importRequest = runImportRequest,
   /** 会话盘点（GET `/workbuddy/import`；默认走 off-thread 异步扫描，测试可注入）。 */
   listSessions = listWorkBuddySessionsAsync,
+  /** 插件端 Release 更新检查（测试可注入；默认按 GitHub Releases 判断）。 */
+  releaseUpdate = checkReleaseUpdate,
+  /** 当前插件版本（package.json version；由 index.js 传入）。 */
+  pluginVersion = '',
   readDefaultModel = () => null,
     saveDefaultModel = async () => { throw new Error('default model editing is unavailable'); },
     /** 用量上限快照：哪个账号的哪个模型触顶了（见 /workbuddy/limits）。 */
@@ -208,6 +213,27 @@ export function createRouteTable(deps) {
         } catch (error) {
           log('panel status failed', error);
           sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/workbuddy/update/release',
+      async handler(req, res) {
+        if (readOnly(req, res)) return;
+        try {
+          const url = new URL(req.url, 'http://127.0.0.1');
+          const force = url.searchParams.get('force') === '1';
+          const result = await releaseUpdate({ currentVersion: pluginVersion, force });
+          sendJson(res, 200, result);
+        } catch (error) {
+          sendJson(res, 200, {
+            ok: false,
+            currentVersion: pluginVersion,
+            latest: null,
+            hasUpdate: false,
+            error: String(error?.message || error),
+          });
         }
       },
     },
