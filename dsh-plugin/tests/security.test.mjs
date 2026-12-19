@@ -154,6 +154,23 @@ test('安全：控制台拒绝外来 Origin、拒绝备份文件、带基础安�
     const readOk = await fetch(`${base}/api/overview`);
     assert.equal(readOk.status, 200, '无 Origin 的读操作必须照常');
 
+    // ③b 浏览器跨站简单 GET（<img> 不带 Origin，但带 Sec-Fetch-Site: cross-site）：
+    //     会触发真实上游查询的 /api/checkin* 必须被挡掉，不能 200 干活。
+    //     实测（2026-12-20）：修复前 live `/api/checkin` 与 `/api/checkin/accounts`
+    //     带这个头均返回 200 并真的打上游。
+    for (const path of ['/api/checkin', '/api/checkin/accounts']) {
+      const crossSite = await fetch(`${base}${path}`, {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      });
+      assert.equal(crossSite.status, 403,
+        `跨站浏览器 GET ${path} 必须 403（修复前会 200 并触发上游副作用）`);
+      await crossSite.text();
+    }
+    // 页面本身仍可从外部链接打开（只挡 /api/*，不挡静态首页）
+    const crossSitePage = await fetch(`${base}/`, { headers: { 'sec-fetch-site': 'cross-site' } });
+    assert.equal(crossSitePage.status, 200, '外部链接打开控制台首页不应被误伤');
+    await crossSitePage.text();
+
     // ④ 静态备份文件不得可下载
     const bak = await fetch(`${base}/index.html.bak`);
     assert.equal(bak.status, 404, '备份文件必须 404（不要把工作副本当发布物发出去）');

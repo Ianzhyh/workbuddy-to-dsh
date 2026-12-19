@@ -1996,6 +1996,17 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 403, { ok: false, error: 'invalid Host header (this console serves loopback clients only)' });
     }
     /*
+     * 浏览器跨站简单 GET（<img>/<script>/<link>）**不带 Origin**，但现代浏览器会带
+     * `Sec-Fetch-Site: cross-site`。originAllowed 对无 Origin 的请求是放行的 → 任意
+     * 网页都能用 `<img src="http://127.0.0.1:8792/api/checkin">` 触发真实上游查询
+     * （实测修复前 `/api/checkin`、`/api/checkin/accounts` 带该头均 200 且打上游）。
+     * 这里拒绝 /api/* 的跨站浏览器请求；命令行/脚本不带该头不受影响，且只挡接口
+     * 不挡静态首页（外部链接仍可正常打开控制台）。
+     */
+    if (route.startsWith('/api/') && String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+      return sendJson(res, 403, { ok: false, error: 'cross-site browser request rejected (this console serves its own page only)' });
+    }
+    /*
      * 只有**通过来源校验**的请求才算活动。原先放在 origin 检查之前：任意网页
      * 只要能让浏览器发几个被 403 的跨站请求，就能无限延后闲置退出
      * （控制台白白常驻 80+MB，而用户根本没在用）。
