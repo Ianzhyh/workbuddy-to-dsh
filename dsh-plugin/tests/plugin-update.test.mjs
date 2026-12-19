@@ -5,6 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,9 @@ import {
   applyEntries,
   createPluginUpdater,
   detectInstallLayout,
+  downloadWithCurl,
   extractPackageEntries,
+  parseChecksumFile,
   prepareApply,
   readTar,
   releaseDownloadTarget,
@@ -203,6 +206,7 @@ test('安装包（plugin）一键更新：写入新文件、保留运行期数�
     currentVersion: '1.0.0',
     stateDir,
     releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: false }),
     download: async (url, dest, { onProgress }) => {
       writeFileSync(dest, tgz);
       onProgress({ bytes: tgz.length, total: tgz.length, speedBps: 1024 });
@@ -274,7 +278,8 @@ test('安装包更新失败：中途出错自动回滚已写文件并标记 fail
     currentVersion: '1.0.0',
     stateDir,
     releaseUpdate: async () => pluginRelease('2.0.0'),
-    download: async (url, dest) => { writeFileSync(dest, makeTgz(files)); return { bytes: 1, total: 1 }; },
+    fetchChecksum: async () => ({ found: false }),
+    download: async (url, dest) => { const buf = makeTgz(files); writeFileSync(dest, buf); return { bytes: buf.length, total: buf.length }; },
   });
   updater.startUpdate();
   const job = await updater.whenIdle();
@@ -299,6 +304,7 @@ test('已是最新版本：不发下载请求，任务直接完成并标记 upTo
     currentVersion: '1.0.0',
     stateDir: join(root, 'state'),
     releaseUpdate: async () => ({ ok: true, currentVersion: '1.0.0', hasUpdate: false, latest: { tag: 'v1.0.0', version: '1.0.0' } }),
+    fetchChecksum: async () => ({ found: false }),
     download: async () => { downloads += 1; throw new Error('不该下载'); },
   });
   updater.startUpdate();
@@ -321,6 +327,7 @@ test('单飞：更新进行中再次 startUpdate 返回 busy', async (t) => {
     currentVersion: '1.0.0',
     stateDir: join(root, 'state'),
     releaseUpdate: async () => { await gate; return { ok: true, hasUpdate: false, currentVersion: '1.0.0', latest: null }; },
+    fetchChecksum: async () => ({ found: false }),
     download: async () => { throw new Error('x'); },
   });
   assert.equal(updater.startUpdate().ok, true);
@@ -362,6 +369,7 @@ test('bundle 安装：用 tag 源码归档按 files 白名单更新安装根，�
     currentVersion: '1.0.0',
     stateDir: join(root, 'state'),
     releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: false }),
     download: async (url, dest) => { seenUrl = url; writeFileSync(dest, archive); return { bytes: archive.length, total: archive.length }; },
   });
   updater.startUpdate();
@@ -478,6 +486,225 @@ test('更新路由：status / apply / rollback 的鉴权与参数转发', async 
   });
   assert.equal(r.payload.ok, true);
   assert.deepEqual(calls, ['apply', ['rollback', 'upd-1']]);
+});
+
+// ── 更新包完整性（SHA256）与半包拒绝 ────────────────────────────────────
+
+const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
+
+function v1PluginInstall(t, tag) {
+  const root = tempDir(t, tag);
+  const pluginDir = join(root, 'install');
+  const stateDir = join(root, 'state');
+  writePkg(pluginDir, { name: 'dsh-plugin-workbuddy', version: '1.0.0' }, {
+    'lib/index.js': '// index 1.0.0\n',
+    'lib/client.js': '// client 1.0.0\n',
+    'cordis.patch.yml': 'plugins: []\n',
+  });
+  return { root, pluginDir, stateDir };
+}
+
+function assertUntouchedV1(pluginDir) {
+  assert.equal(JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version, '1.0.0');
+  assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// index 1.0.0\n');
+  assert.equal(existsSync(join(pluginDir, 'lib/new-only.js')), false, '失败后不得残留新版本文件');
+}
+
+test('SHA256 更新完整性：校验值匹配时验过并记录 expected/actual', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-ok');
+  const tgz = makeTgz(PLUGIN_FILES('2.0.0'));
+  const expected = sha256Hex(tgz);
+  let checksumUrl = '';
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async (url) => { checksumUrl = url; return { found: true, sha256: expected }; },
+    download: async (url, dest) => { writeFileSync(dest, tgz); return { bytes: tgz.length, total: tgz.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'done', `校验值匹配应成功：${job.error}`);
+  assert.equal(job.detail.checksumVerified, true);
+  assert.equal(job.detail.sha256, expected);
+  assert.equal(job.detail.checksumExpected, expected);
+  assert.match(checksumUrl, /dsh-plugin-workbuddy-2\.0\.0\.tgz\.sha256$/);
+  assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// index 2.0.0\n');
+  assert.equal(updater.status().history[0].checksumVerified, true);
+});
+
+test('SHA256 更新完整性：篡改包（内容被换）必须拒绝安装且旧版本文件不动', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-tamper');
+  const original = makeTgz(PLUGIN_FILES('2.0.0'));
+  const tampered = makeTgz({ ...PLUGIN_FILES('2.0.0'), 'lib/index.js': '// tampered payload\n' });
+  assert.notEqual(sha256Hex(original), sha256Hex(tampered));
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: sha256Hex(original) }),
+    download: async (url, dest) => { writeFileSync(dest, tampered); return { bytes: tampered.length, total: tampered.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'failed', '篡改包必须拒绝安装');
+  assert.match(String(job.error), /SHA256|校验/i, `错误必须明确说明校验失败：${job.error}`);
+  assertUntouchedV1(pluginDir);
+  assert.equal(updater.status().history[0].status, 'failed');
+  assert.equal(updater.status().history[0].rollbackable, false);
+});
+
+test('SHA256 更新完整性：下载到半包/截断包必须拒绝安装且明确报错', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-trunc');
+  const full = makeTgz(PLUGIN_FILES('2.0.0'));
+  const half = full.subarray(0, Math.floor(full.length / 2));
+  assert.ok(half.length > 0 && half.length < full.length);
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: sha256Hex(full) }),
+    download: async (url, dest) => { writeFileSync(dest, half); return { bytes: half.length, total: full.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'failed', '半包绝不能进入安装');
+  assert.match(String(job.error), /SHA256|校验|不完整|截断/i, `错误必须明确：${job.error}`);
+  assertUntouchedV1(pluginDir);
+});
+
+test('SHA256 更新完整性：校验值不匹配（期望值本身不对）必须拒绝并带 expected/actual', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-mismatch');
+  const tgz = makeTgz(PLUGIN_FILES('2.0.0'));
+  const wrong = '0'.repeat(64);
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: wrong }),
+    download: async (url, dest) => { writeFileSync(dest, tgz); return { bytes: tgz.length, total: tgz.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'failed');
+  assert.match(String(job.error), new RegExp(`SHA256.*${wrong}.*${sha256Hex(tgz)}`, 'i'), `错误应同时给出期望与实际值：${job.error}`);
+  assertUntouchedV1(pluginDir);
+});
+
+test('SHA256 更新完整性：旧版本 Release 无校验值时允许更新但如实提示未校验', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-legacy');
+  const tgz = makeTgz(PLUGIN_FILES('2.0.0'));
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: false }),
+    download: async (url, dest) => { writeFileSync(dest, tgz); return { bytes: tgz.length, total: tgz.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'done', `旧版本无校验值应允许继续：${job.error}`);
+  assert.equal(job.detail.checksumVerified, false);
+  assert.match(String(job.detail.checksumNote), /SHA256|校验/);
+  assert.equal(job.detail.sha256, sha256Hex(tgz));
+  assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// index 2.0.0\n');
+  const h = updater.status().history[0];
+  assert.equal(h.checksumVerified, false);
+  assert.match(String(h.checksumNote), /SHA256|校验/);
+});
+
+test('SHA256 更新完整性：无法获取校验值（非 404）时必须拒绝安装', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'sha-fetch-fail');
+  const tgz = makeTgz(PLUGIN_FILES('2.0.0'));
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => { throw new Error('HTTP 500'); },
+    download: async (url, dest) => { writeFileSync(dest, tgz); return { bytes: tgz.length, total: tgz.length }; },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'failed');
+  assert.match(String(job.error), /校验.*(获取|拒绝)|无法获取.*校验/);
+  assertUntouchedV1(pluginDir);
+});
+
+test('SHA256 更新完整性：parseChecksumFile 支持裸哈希与 sha256sum 双列格式，拒绝非法内容', async () => {
+  const hex = 'a'.repeat(64);
+  assert.equal(parseChecksumFile(hex), hex);
+  assert.equal(parseChecksumFile(`  ${hex.toUpperCase()}  dsh-plugin-workbuddy-2.0.0.tgz\n`), hex);
+  assert.equal(parseChecksumFile(`sha256:${hex}\n`), hex);
+  assert.throws(() => parseChecksumFile(''), /校验值/);
+  assert.throws(() => parseChecksumFile('a'.repeat(63)), /校验值/);
+  assert.throws(() => parseChecksumFile('z'.repeat(64)), /校验值/);
+});
+
+test('downloadWithCurl：首次连接中断后自动用 Range 断点续传补齐文件', async (t) => {
+  const { createServer } = await import('node:http');
+  const payload = Buffer.alloc(8192);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31) % 251;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, range: String(req.headers.range || '') });
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-length': String(payload.length), 'accept-ranges': 'bytes' });
+      res.end();
+      return;
+    }
+    const m = /^bytes=(\d+)-$/.exec(String(req.headers.range || ''));
+    if (m) {
+      const start = Number(m[1]);
+      res.writeHead(206, {
+        'content-length': String(payload.length - start),
+        'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}`,
+        'accept-ranges': 'bytes',
+      });
+      res.end(payload.subarray(start));
+      return;
+    }
+    res.writeHead(200, { 'content-length': String(payload.length), 'accept-ranges': 'bytes' });
+    res.write(payload.subarray(0, 1024));
+    setTimeout(() => { try { res.socket.destroy(); } catch { /* ignore */ } }, 20);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { try { server.closeAllConnections?.(); } catch { /* ignore */ } server.close(resolve); }));
+  const { port } = server.address();
+  const dest = join(tempDir(t, 'curl-resume'), 'full.bin');
+  const dl = await downloadWithCurl(`http://127.0.0.1:${port}/pkg.tgz`, dest, { timeoutMs: 10_000, retries: 2, retryDelayMs: 100 });
+  assert.equal(dl.bytes, payload.length);
+  assert.deepEqual(readFileSync(dest), payload, '续传后的文件必须与原始内容逐字节一致');
+  assert.ok(requests.some((r) => r.method === 'GET' && /^bytes=1024-$/.test(r.range)),
+    `第二次 GET 必须带 Range 从断点续传，实际请求：${JSON.stringify(requests)}`);
+});
+
+test('downloadWithCurl：服务端声明的 Content-Length 大于实际发送（半包）时必须失败而不是当成功', async (t) => {
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    const full = Buffer.from('x'.repeat(4096));
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-length': String(full.length), 'content-type': 'application/octet-stream' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-length': String(full.length), 'content-type': 'application/octet-stream' });
+    res.write(full.subarray(0, 512));
+    res.socket.destroy();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const dest = join(tempDir(t, 'curl-half'), 'half.bin');
+  await assert.rejects(
+    downloadWithCurl(`http://127.0.0.1:${port}/pkg.tgz`, dest, { timeoutMs: 10_000 }),
+    /下载失败|不完整|重新传输|transfer closed|partial file/i,
+  );
 });
 
 test('applyEntries / rollbackManifest：unchanged 文件不重写，added 文件回滚时删除', async (t) => {

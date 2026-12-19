@@ -12128,6 +12128,9 @@ const probeOne = async (id) => {
               : (isSource
                 ? L('源码已更新到 ' + String(job.detail.toSha || '').slice(0, 8) + '，重启 dsh 后生效。', 'Source updated to ' + String(job.detail.toSha || '').slice(0, 8) + '; restart dsh to activate it.')
                 : L('已更新到 v' + (job.detail.toVersion || '') + '，重启 dsh 后生效。', 'Updated to v' + (job.detail.toVersion || '') + '; restart dsh to activate it.'))) : null,
+          (jobDone && job.kind !== 'rollback' && job.detail && job.detail.checksumVerified === false)
+            ? h(Alert, { bad: false }, L('提示：该 Release 未提供 SHA256 校验值（旧版本包），本次更新跳过了完整性校验。', 'Notice: this release has no SHA256 checksum (older package); integrity verification was skipped for this update.'))
+            : null,
           note ? h(Alert, { bad: !!note.bad }, note.text) : null,
           h('div', { className: 'wb-actions', style: { marginTop: '12px' } },
             isSource
@@ -12157,6 +12160,7 @@ const probeOne = async (id) => {
                   h(Pill, { tone: entry.status === 'done' ? 'ok' : 'bad', text: jobLabel(entry) }),
                   h('span', { className: 'wb-update-hver mono' }, entryVersion(entry))),
                 h('div', { className: 'wb-update-hside' },
+                  entry.checksumVerified === false ? h('span', { className: 'wb-update-htime' }, L('未校验 SHA256', 'SHA256 skipped')) : null,
                   h('span', { className: 'wb-update-htime' }, fmtTime(entry.finishedAt || entry.at)),
                   entry.rollbackable ? h(Btn, { sm: true, disabled: jobRunning, onClick: () => void handleRollback(entry.id) }, L('回滚', 'Roll back')) : null))))
             : h('p', { className: 'wb-note', style: { marginTop: 0 } }, L('还没有更新记录。', 'No updates yet.'))),

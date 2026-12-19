@@ -73,6 +73,7 @@ export function parseReleaseFeed(xml, { currentVersion = '', maxNotes = 1200 } =
   const url = linkMatch ? decodeXml(linkMatch[1]) : `${REPO_URL()}/releases/tag/${tag}`;
   const assetName = version ? `dsh-plugin-workbuddy-${version}.tgz` : '';
   const assetUrl = version ? `https://github.com/${REPO}/releases/download/${tag}/${assetName}` : '';
+  const checksumUrl = assetUrl ? `${assetUrl}.sha256` : '';
   const hasUpdate = Boolean(version && currentVersion && compareVersions(version, currentVersion) > 0);
   return {
     tag,
@@ -82,12 +83,84 @@ export function parseReleaseFeed(xml, { currentVersion = '', maxNotes = 1200 } =
     notes,
     assetName,
     assetUrl,
+    checksumUrl,
     hasUpdate,
   };
 }
 
 function REPO_URL() {
   return `https://github.com/${REPO}`;
+}
+
+/**
+ * 解析 Release 校验值文件（sidecar 资产 `<asset>.sha256`）。
+ *
+ * 兼容三种常见写法：裸 64 位十六进制、`sha256sum` 双列（`<hex>  <file>`）、
+ * `sha256:<hex>`；忽略 BOM/空行/大小写。格式不对直接抛错 —— 宁可拒绝更新，
+ * 也不能把坏校验值当"没有校验值"放过去。
+ */
+export function parseChecksumFile(text) {
+  const line = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  const body = line.replace(/^sha256:/i, '').trim();
+  const m = /^([0-9a-fA-F]{64})(?:\s+\*?\S+)?$/.exec(body);
+  if (!m) throw new Error('SHA256 校验值格式无效（应为 64 位十六进制，可带文件名）');
+  return m[1].toLowerCase();
+}
+
+/**
+ * 取 Release 校验值 sidecar。
+ *
+ * - HTTP 200 → `{ found: true, sha256 }`；
+ * - HTTP 404 → `{ found: false }`（旧版本 Release 没发校验值，允许继续但调用方必须提示）；
+ * - 其它状态 / 网络失败 / 内容非法 → 抛错（不能确认完整性就不装）。
+ */
+export function fetchReleaseChecksum(url, { spawnImpl = spawn, timeoutMs = 15000 } = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const target = String(url || '').trim();
+    if (!/^https?:\/\//i.test(target)) {
+      reject(new Error('校验值地址无效'));
+      return;
+    }
+    const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
+    const args = ['-sS', '-L', '--connect-timeout', '10', '--max-time', String(Math.max(5, Math.ceil(timeoutMs / 1000))), '-w', '\n%{http_code}'];
+    if (process.platform === 'win32') args.push('--ssl-no-revoke');
+    args.push(target);
+    let child;
+    try {
+      child = spawnImpl(curl, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      reject(new Error(`无法启动 ${curl} 获取校验值：${err?.message || err}`));
+      return;
+    }
+    let out = '';
+    let errOut = '';
+    let done = false;
+    const finish = (fn, value) => { if (done) return; done = true; fn(value); };
+    child.stdout?.setEncoding?.('utf8');
+    child.stderr?.setEncoding?.('utf8');
+    child.stdout?.on('data', (chunk) => {
+      out += chunk;
+      if (out.length > (1 << 17)) { try { child.kill(); } catch { /* ignore */ } }
+    });
+    child.stderr?.on('data', (chunk) => { if (errOut.length < 4096) errOut += chunk; });
+    child.on('error', (err) => finish(reject, new Error(`无法启动 ${curl} 获取校验值：${err?.message || err}`)));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish(reject, new Error(`获取校验值失败（${curl} exit ${code}）：${trim(errOut) || '无响应'}`));
+        return;
+      }
+      const cut = out.lastIndexOf('\n');
+      const status = Number(cut >= 0 ? out.slice(cut + 1).trim() : out.trim()) || 0;
+      const body = cut >= 0 ? out.slice(0, cut) : '';
+      if (status === 404) { finish(resolvePromise, { found: false }); return; }
+      if (status !== 200) { finish(reject, new Error(`获取校验值失败（HTTP ${status || '未知'}）`)); return; }
+      try {
+        finish(resolvePromise, { found: true, sha256: parseChecksumFile(body) });
+      } catch (err) {
+        finish(reject, err);
+      }
+    });
+  });
 }
 
 /** 用系统 curl 取 releases.atom（与 upstream-watch 同口径）。 */

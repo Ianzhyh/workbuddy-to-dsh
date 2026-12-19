@@ -33,7 +33,9 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { checkReleaseUpdate } from './release-update.mjs';
+import { checkReleaseUpdate, fetchReleaseChecksum, parseChecksumFile } from './release-update.mjs';
+
+export { parseChecksumFile };
 
 const REPO = 'Ianzhyh/workbuddy-to-dsh';
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
@@ -112,12 +114,19 @@ export function releaseDownloadTarget(layout, latest) {
   const version = String(latest.version || tag.replace(/^v/i, ''));
   if (layout.mode === 'package' && layout.packageKind === 'plugin') {
     if (!latest.assetUrl) throw new Error('该 Release 没有上传插件 tgz 资产');
-    return { url: latest.assetUrl, assetName: latest.assetName || `dsh-plugin-workbuddy-${version}.tgz` };
+    const url = latest.assetUrl;
+    return {
+      url,
+      assetName: latest.assetName || `dsh-plugin-workbuddy-${version}.tgz`,
+      checksumUrl: latest.checksumUrl || `${url}.sha256`,
+    };
   }
   if (layout.mode === 'package' && layout.packageKind === 'bundle') {
+    const url = `https://github.com/${REPO}/archive/refs/tags/${encodeURIComponent(tag)}.tar.gz`;
     return {
-      url: `https://github.com/${REPO}/archive/refs/tags/${encodeURIComponent(tag)}.tar.gz`,
+      url,
       assetName: `${layout.packageName}-${version}.tar.gz`,
+      checksumUrl: latest.checksumUrl || `${url}.sha256`,
     };
   }
   throw new Error('源码检出目录请走 git 更新');
@@ -270,7 +279,13 @@ export function validatePackageEntries(entries, { expectedName = '', expectedVer
  * 用系统 curl 下载（与本仓库其它 GitHub 请求同一套 TLS 兼容：Windows schannel
  * 跳过吊销检查），边下边轮询临时文件大小汇报进度。
  */
-export function downloadWithCurl(url, destFile, { onProgress = () => {}, timeoutMs = 300000, spawnImpl = spawn } = {}) {
+export function downloadWithCurl(url, destFile, {
+  onProgress = () => {},
+  timeoutMs = 300000,
+  spawnImpl = spawn,
+  retries = 2,
+  retryDelayMs = 300,
+} = {}) {
   return new Promise((resolvePromise, reject) => {
     const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
     const base = ['-fsSL', '--connect-timeout', '15', '--max-time', String(Math.max(10, Math.ceil(timeoutMs / 1000)))];
@@ -279,41 +294,67 @@ export function downloadWithCurl(url, destFile, { onProgress = () => {}, timeout
     const done = (fn, value) => { if (settled) return; settled = true; fn(value); };
 
     const startDownload = (total) => {
-      let child;
-      try {
-        child = spawnImpl(curl, [...base, '-o', destFile, url], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
-      } catch (error) {
-        done(reject, new Error(`无法启动 ${curl}: ${error?.message || error}`));
-        return;
-      }
-      let stderr = '';
-      child.stderr?.setEncoding?.('utf8');
-      child.stderr?.on('data', (c) => { if (stderr.length < 4096) stderr += c; });
-      let lastBytes = 0;
-      let lastAt = Date.now();
-      const timer = setInterval(() => {
-        let bytes = 0;
-        try { bytes = statSync(destFile).size; } catch { /* 还没开始写 */ }
-        const t = Date.now();
-        const dt = Math.max(1, t - lastAt);
-        const speedBps = Math.max(0, Math.round(((bytes - lastBytes) * 1000) / dt));
-        lastBytes = bytes;
-        lastAt = t;
-        try { onProgress({ bytes, total, speedBps }); } catch { /* 进度回调异常不影响下载 */ }
-      }, 150);
-      timer.unref?.();
-      child.on('error', (error) => { clearInterval(timer); done(reject, new Error(`无法启动 ${curl}: ${error?.message || error}`)); });
-      child.on('close', (code) => {
-        clearInterval(timer);
-        let bytes = 0;
-        try { bytes = statSync(destFile).size; } catch { /* ignore */ }
-        if (code !== 0 || !bytes) {
-          done(reject, new Error(`${curl} 下载失败（exit ${code}）：${trimErr(stderr) || '无响应'}`));
+      const runAttempt = (attempt) => {
+        let existing = 0;
+        try { existing = statSync(destFile).size; } catch { /* 首次还没文件 */ }
+        // 仅对中断后的半包续传（-C -）；第一次永远从头下，避免宿主机上残留的旧 dest 干扰。
+        const resume = attempt > 1 && existing > 0;
+        const args = [...base, ...(resume ? ['-C', '-'] : []), '-o', destFile, url];
+        let child;
+        try {
+          child = spawnImpl(curl, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        } catch (error) {
+          done(reject, new Error(`无法启动 ${curl}: ${error?.message || error}`, { cause: error }));
           return;
         }
-        try { onProgress({ bytes, total: total || bytes, speedBps: 0 }); } catch { /* ignore */ }
-        done(resolvePromise, { bytes, total: total || bytes });
-      });
+        let stderr = '';
+        let attemptSettled = false;
+        const finishAttempt = (fn) => { if (attemptSettled) return; attemptSettled = true; fn(); };
+        child.stderr?.setEncoding?.('utf8');
+        child.stderr?.on('data', (c) => { if (stderr.length < 4096) stderr += c; });
+        let lastBytes = existing;
+        let lastAt = Date.now();
+        const timer = setInterval(() => {
+          let bytes = 0;
+          try { bytes = statSync(destFile).size; } catch { /* 还没开始写 */ }
+          const t = Date.now();
+          const dt = Math.max(1, t - lastAt);
+          const speedBps = Math.max(0, Math.round(((bytes - lastBytes) * 1000) / dt));
+          lastBytes = bytes;
+          lastAt = t;
+          try { onProgress({ bytes, total, speedBps }); } catch { /* 进度回调异常不影响下载 */ }
+        }, 150);
+        timer.unref?.();
+        child.on('error', (error) => {
+          clearInterval(timer);
+          finishAttempt(() => done(reject, new Error(`无法启动 ${curl}: ${error?.message || error}`, { cause: error })));
+        });
+        child.on('close', (code) => {
+          finishAttempt(() => {
+            clearInterval(timer);
+            let bytes = 0;
+            try { bytes = statSync(destFile).size; } catch { /* ignore */ }
+            if (code === 0 && bytes && (total <= 0 || bytes === total)) {
+              try { onProgress({ bytes, total: total || bytes, speedBps: 0 }); } catch { /* ignore */ }
+              done(resolvePromise, { bytes, total: total || bytes });
+              return;
+            }
+            // HTTP 4xx/5xx（curl -f exit 22）不是网络抖动，重试也不会变好。
+            const canRetry = attempt <= retries && code !== 22 && !(code === 0 && !bytes);
+            if (canRetry) {
+              // 服务器不支持 Range（exit 33）：删掉半包，下一次从头下。
+              if (code === 33) { try { rmSync(destFile, { force: true }); } catch { /* ignore */ } }
+              setTimeout(() => runAttempt(attempt + 1), retryDelayMs);
+              return;
+            }
+            const reason = code !== 0
+              ? `${curl} 下载失败（exit ${code}）：${trimErr(stderr) || '无响应'}`
+              : `下载不完整：收到 ${bytes} / 期望 ${total} 字节`;
+            done(reject, new Error(`${reason}${attempt > 1 ? `（已重试 ${attempt - 1} 次）` : ''}，已拒绝（请重试）`));
+          });
+        });
+      };
+      runAttempt(1);
     };
 
     // 先 HEAD 取 Content-Length（拿不到就退化成"只显示已下载字节"）
@@ -468,6 +509,7 @@ export function createPluginUpdater(options = {}) {
   const tmpRoot = join(stateDir, 'tmp');
   const releaseUpdate = options.releaseUpdate || checkReleaseUpdate;
   const download = options.download || downloadWithCurl;
+  const fetchChecksum = options.fetchChecksum || fetchReleaseChecksum;
   const now = options.now || (() => Date.now());
   const log = options.log || (() => {});
   const selfUpdateLoader = options.selfUpdateLoader || ((root) => {
@@ -617,10 +659,39 @@ export function createPluginUpdater(options = {}) {
       });
       const archiveBuf = readFileSync(archivePath);
       j.detail.bytes = Number(dl && dl.bytes) || archiveBuf.length;
-      j.detail.totalBytes = Math.max(j.detail.totalBytes || 0, j.detail.bytes);
+      const declaredTotal = Number(dl && dl.total) || Number(j.detail.totalBytes) || 0;
+      j.detail.totalBytes = Math.max(j.detail.totalBytes || 0, j.detail.bytes, declaredTotal);
+      if (declaredTotal > 0 && archiveBuf.length !== declaredTotal) {
+        throw new Error(`下载不完整：收到 ${archiveBuf.length} / 期望 ${declaredTotal} 字节，拒绝安装（请重试）`);
+      }
       j.stage = 'verifying';
       j.progress = 62;
-      j.detail.sha256 = createHash('sha256').update(archiveBuf).digest('hex');
+      const actualSha256 = createHash('sha256').update(archiveBuf).digest('hex');
+      j.detail.sha256 = actualSha256;
+      let checksumResult = { found: false };
+      if (target.checksumUrl) {
+        try {
+          checksumResult = await fetchChecksum(target.checksumUrl, {
+            timeoutMs: Math.min(Number(options.downloadTimeoutMs) || 30000, 30000),
+          });
+        } catch (error) {
+          throw new Error(`无法获取 SHA256 校验值，拒绝安装：${trimErr(error?.message || error)}`, { cause: error });
+        }
+      }
+      if (checksumResult && checksumResult.found) {
+        let expected = '';
+        try { expected = parseChecksumFile(checksumResult.sha256 || ''); } catch (error) {
+          throw new Error(`SHA256 校验值格式无效，拒绝安装：${trimErr(error?.message || error)}`, { cause: error });
+        }
+        j.detail.checksumExpected = expected;
+        if (actualSha256 !== expected) {
+          throw new Error(`SHA256 校验失败：期望 ${expected}，实际 ${actualSha256}`);
+        }
+        j.detail.checksumVerified = true;
+      } else {
+        j.detail.checksumVerified = false;
+        j.detail.checksumNote = '该更新资产未提供 SHA256 校验值（旧版本包），本次跳过完整性校验';
+      }
       const entries = extractPackageEntries(archiveBuf, { kind: layout.packageKind });
       validatePackageEntries(entries, {
         expectedName: layout.packageName,
@@ -650,6 +721,8 @@ export function createPluginUpdater(options = {}) {
         status: 'done', fromVersion: runningVersion, toVersion: targetVersion,
         backupId: j.id, at: j.startedAt, finishedAt: nowIso(),
         sha256: j.detail.sha256 || '', assetName: target.assetName,
+        checksumVerified: j.detail.checksumVerified === true,
+        ...(j.detail.checksumNote ? { checksumNote: j.detail.checksumNote } : {}),
       });
       pruneBackups();
       layout = detectInstallLayout({ pluginDir });

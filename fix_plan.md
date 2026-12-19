@@ -104,3 +104,22 @@
 - 抽查提交：`8810351`（测试隔离）、`53ec398`（bench）、`8280895`（Sec-Fetch-Site 闸门 + vendor 同步）、`aa01400`（402 e2e + 属性测试）、`8854c07`（共享 quota 裁剪 + web:build 自动 vendor）、`756e5c4`（验收记录）改动范围与说明一致，无夹带。
 - 跨站 GET 亲手复核：上一轮记录的 PID 45660 已不存在（该轮结束后进程未持久），控制台先起不来；本轮重新启动真实控制台（PID 516）后实测：`GET /` 200（619740B），`/api/checkin`、`/api/checkin/accounts`、`/api/accounts` 带 `Sec-Fetch-Site: cross-site` 均 403，带外来 `Origin` 403，`/api/overview` 200（18498B）。结论与上一轮一致，差异仅在 live PID 不持久。
 - 上一轮 #8 写「未发现可安全删除的大块死代码」但当时没有扫描工具/引用证据，属于**未经验证的判断**；本轮第 3 项用扫描工具补证据，最终以工具清单为准，不替上一轮圆。
+
+## 5. 第二轮任务（硬骨头）
+
+| # | 事项 | 证据 / 结果 | 状态 |
+|---|---|---|---|
+| 1 | 更新完整性：SHA256 sidecar 校验 + 半包拒绝 + 断点续传 | 先红后绿：篡改包/截断包/校验值不匹配/旧包无校验值/取校验值失败/匹配通过/parse/真实 curl 断点续传 + 半包拒绝共 20/20 通过；`release-update.test.mjs` 4/4；`test:plugin` 463 pass / 0 fail / 9 skipped；lint/type 通过。协议：Release 资产旁发布 `<asset>.sha256`（兼容裸哈希、`sha256sum` 双列、`sha256:<hex>`）；200 必须验、不匹配拒绝；404 视为旧包允许但 job.detail.checksumVerified=false + checksumNote 并在 UI 提示；其它状态/网络/格式错误拒绝；下载 Content-Length 不符拒绝；curl 临时中断自动 `-C -` 续传（本次只在单次更新内重试，不跨进程缓存半包）。 | ✅ 完成 |
+| 2 | 更新健康回滚端到端 | 待做 | 待做 |
+| 3 | 死代码扫描工具与证据清单 | 待做 | 待做 |
+| 4 | rankPoolCandidates 属性测试 | 待做 | 待做 |
+| 5 | /api/system/autostart 冷接口 | 待做 | 待做 |
+| 6 | /api/* 自定义头防护盘点/评估 | 待做 | 待做 |
+| 7 | .env 配置注入风险面评估 | 待做 | 待做 |
+| 8 | anti-slop 清理与最终回答 | 待做 | 待做 |
+
+### 第 1 项验收记录（2026-12-20）
+- 实现：`dsh-plugin/lib/release-update.mjs`（`parseReleaseFeed.checksumUrl`、`parseChecksumFile`、`fetchReleaseChecksum`）；`dsh-plugin/lib/plugin-update.mjs`（`checksumUrl` 目标、下载完整性、SHA 校验、结果/历史字段、`downloadWithCurl` 重试与 `-C -` 续传）；`dsh-plugin/lib/client.js`（旧包未校验提示 + 历史行标记）。
+- 红测证据：实现前 `SHA256 校验`/`downloadWithCurl` 用例失败（篡改包/不匹配包此前 `done` 且装上；截断包报错不含校验信息；无校验提示 `undefined`；校验值抛错仍 `done`）。
+- 绿测证据：`node --test dsh-plugin/tests/plugin-update.test.mjs` 20/20；`node --test dsh-plugin/tests/release-update.test.mjs` 4/4；断点续传实测本地 HTTP 服务首次只发 1024B 后断连，第二次 GET `Range: bytes=1024-` 返回 206，最终 8192B 逐字节一致。
+- 发布侧说明：仓库没有自动发布 workflow，Release 由人工 `gh release create` 上传；发版时须同时上传 `<asset>.sha256` sidecar。客户端在缺失时按旧包处理并明确提示，不阻断更新。

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkReleaseUpdate, compareVersions, parseReleaseFeed, resetReleaseCache } from '../lib/release-update.mjs';
+import { createServer } from 'node:http';
+import { checkReleaseUpdate, compareVersions, fetchReleaseChecksum, parseReleaseFeed, resetReleaseCache } from '../lib/release-update.mjs';
 
 const SAMPLE_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -30,6 +31,7 @@ test('parseReleaseFeed：取第一条 Release，给出 tag/version/资产链接/
   assert.equal(info.url, 'https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.27.0');
   assert.equal(info.assetName, 'dsh-plugin-workbuddy-1.27.0.tgz');
   assert.equal(info.assetUrl, 'https://github.com/Ianzhyh/workbuddy-to-dsh/releases/download/v1.27.0/dsh-plugin-workbuddy-1.27.0.tgz');
+  assert.equal(info.checksumUrl, info.assetUrl + '.sha256');
   assert.match(info.notes, /修复 A & 优化 B/);
   assert.equal(info.notes.includes('<'), false, '说明应是去掉 HTML 标签的纯文本');
 
@@ -74,4 +76,21 @@ test('checkReleaseUpdate：缓存、force 强制刷新、失败回退缓存与�
   assert.equal(failed.ok, false);
   assert.equal(failed.hasUpdate, false);
   assert.match(failed.error, /offline/);
+});
+
+test('fetchReleaseChecksum：200 返回校验值、404 明确标记 found:false、500 抛错', async (t) => {
+  const hex = 'b'.repeat(64);
+  const server = createServer((req, res) => {
+    if (req.url === '/ok.sha256') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end(`${hex}  pkg.tgz\n`); return; }
+    if (req.url === '/missing.sha256') { res.writeHead(404, { 'content-type': 'text/plain' }); res.end('Not Found'); return; }
+    if (req.url === '/broken.sha256') { res.writeHead(500, { 'content-type': 'text/plain' }); res.end('boom'); return; }
+    res.writeHead(200, { 'content-type': 'text/plain' }); res.end('not-a-hash');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.deepEqual(await fetchReleaseChecksum(`${base}/ok.sha256`), { found: true, sha256: hex });
+  assert.deepEqual(await fetchReleaseChecksum(`${base}/missing.sha256`), { found: false });
+  await assert.rejects(fetchReleaseChecksum(`${base}/broken.sha256`), /HTTP 500/);
+  await assert.rejects(fetchReleaseChecksum(`${base}/invalid.sha256`), /格式无效/);
 });
