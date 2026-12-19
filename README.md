@@ -296,6 +296,20 @@ node tools/doctor.mjs
 node tools/backup.mjs          # --restore <目录> --yes 恢复
 ```
 
+### Windows：托盘常驻（不想留着黑窗口）
+
+双击根目录的 **`启动托盘.cmd`**（日常使用推荐这个）：
+
+- 控制台和托盘都在后台静默运行，不留黑窗口；浏览器会自动打开控制台（`http://127.0.0.1:8792/`）
+- 托盘图标可能在任务栏右下角「^」隐藏区里，启动时会弹一条气泡提示告诉你去哪找
+- **双击图标** = 打开控制台；**右键图标**：打开控制台 / 查看实时日志 / 检测更新 / 服务状态（重启、停止）/ **开机自动启动** / 退出托盘（服务继续运行）
+- 勾选一次「开机自动启动」后，以后登录 Windows 会自动在后台起控制台 + 托盘，不用再双击任何文件（只写当前用户的注册表，不需要管理员）
+- 托盘「检测更新」/ 控制台里的「发现新的提交」弹窗 / 双击 `check-updates.cmd`：三处共用同一份基准（`dashboard/.upstream-state.json`），首次运行只记基准不打扰，出现新提交才提示
+
+`启动.cmd` 仍然是前台控制台模式（关窗口即停控制台），两种入口可以混用：重复启动不会叠加服务或托盘图标。
+
+> 日志：`dashboard/server.log`、`dashboard/server.err.log`、`dashboard/tray.log`、`dashboard/tray.trace.log`。
+
 ### 把安装交给 Agent
 
 不想照着文档一步步来？把下面这段话**整段粘给任意 AI Agent**（WorkBuddy 对话、
@@ -729,7 +743,9 @@ docker run -d -p 8790:8790 -p 8792:8792 \
 ## 目录结构
 
 ```
-启动.cmd                   一键启动（Windows，双击即可）
+启动.cmd                   一键启动（Windows，双击即可；前台控制台）
+启动托盘.cmd               Windows 托盘静默启动（后台常驻 + 自动打开控制台）
+check-updates.cmd          Windows 手动检测上游更新
 config.mjs                 统一配置（唯一真源）
 .env.example               配置样例
 bridge/
@@ -758,6 +774,13 @@ tools/
   doctor.mjs               命令行自检（doctor --json 可选）
   backup.mjs               运行期数据备份 / 恢复（含 SHA-256 清单）
   verify-atrest.mjs        凭据解密自检
+  tray-start.mjs           托盘模式一键启动（启动托盘.cmd 调用）
+  tray-manager.ps1         Windows 托盘图标与右键菜单（PowerShell 5.1）
+  tray-actions.mjs         托盘动作（打开控制台 / 实时日志 / 检测更新）
+  launch-detached.mjs      静默后台启动控制台（无黑窗）
+  launch-tray.mjs          启动托盘宿主
+  autostart.mjs            开机自启入口（登录时静默起控制台 + 托盘）
+  check-upstream.mjs       上游更新检查 CLI（check-updates.cmd 调用）
   dev/                     开发期探查脚本，日常无需使用
 scripts/
   start.sh                 一键启动（macOS / Linux；仅源码自建，凭据解密未实测）

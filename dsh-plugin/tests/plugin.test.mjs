@@ -1391,6 +1391,28 @@ test('PR #38 适配：真产物 index.html 与源模板都必须挂上游更新�
   assert.equal((built.match(/<\/body>/gi) || []).length, 1, '构建产物里 </body> 出现了多次（内联脚本可能被塞进注释/字符串）');
 });
 
+test('Windows 托盘一键入口：启动托盘.cmd 纯 ASCII、脚本与文档/打包白名单齐全', () => {
+  const root = join(PLUGIN_ROOT, '..');
+  const cmdBuf = readFileSync(join(root, '启动托盘.cmd'));
+  // cmd.exe 先按系统 ANSI 码页解析 .cmd 再执行 chcp —— 多字节字符会把命令本身弄坏
+  assert.ok([...cmdBuf].every((b) => b < 128), '启动托盘.cmd 必须纯 ASCII');
+  const cmd = cmdBuf.toString('utf8');
+  assert.match(cmd, /chcp 65001/);
+  assert.match(cmd, /tools\\tray-start\.mjs/);
+  const starter = readFileSync(join(root, 'tools', 'tray-start.mjs'), 'utf8');
+  for (const dep of ['launch-detached.mjs', 'launch-tray.mjs', 'tray-actions.mjs']) {
+    assert.ok(starter.includes(dep), `tray-start.mjs 必须调用 ${dep}`);
+  }
+  assert.match(starter, /\/api\/version/, '必须先等控制台端口真的就绪再开浏览器');
+  const ps1 = readFileSync(join(root, 'tools', 'tray-manager.ps1'));
+  assert.deepEqual([...ps1.subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'tray-manager.ps1 必须保留 UTF-8 BOM（否则中文菜单乱码/解析失败）');
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.ok(pkg.files.includes('tools/tray-start.mjs'), 'package.json files 白名单缺 tools/tray-start.mjs');
+  assert.ok(pkg.files.includes('启动托盘.cmd'), 'package.json files 白名单缺 启动托盘.cmd');
+  const readme = readFileSync(join(root, 'README.md'), 'utf8');
+  assert.ok(readme.includes('启动托盘.cmd'), 'README 必须告诉普通用户双击 启动托盘.cmd');
+});
+
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {
   const { createRouteTable } = await import('../lib/routes.mjs');
   const consoleSupervisor = {

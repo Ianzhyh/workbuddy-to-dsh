@@ -184,6 +184,23 @@ function Test-PortFast([int]$port) {
   finally { $c.Close() }
 }
 function Test-Server { return (Test-PortFast $DashboardPort) }
+function Wait-ServerReady([int]$TimeoutMs = 10000) {
+  $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+  while ((Get-Date) -lt $deadline) {
+    if (Test-PortFast $DashboardPort) { return $true }
+    Start-Sleep -Milliseconds 150
+  }
+  return (Test-PortFast $DashboardPort)
+}
+function Show-Balloon([string]$title, [string]$text, [string]$icon = 'Info') {
+  try {
+    if ($script:tray) {
+      $ic = [System.Windows.Forms.ToolTipIcon]::Info
+      if ($icon -eq 'Warning') { $ic = [System.Windows.Forms.ToolTipIcon]::Warning }
+      $script:tray.ShowBalloonTip(4500, $title, $text, $ic)
+    }
+  } catch { Write-TrayTrace ('balloon failed: ' + $_.Exception.Message) }
+}
 
 function Get-PortOwner([int]$port) {
   try {
@@ -216,7 +233,16 @@ function Show-Console {
     [void][WbTrayWin32]::ShowWindow($h, [WbTrayWin32]::SW_RESTORE)
     [void][WbTrayWin32]::SetForegroundWindow($h)
   } else {
+    $wasUp = Test-Server
     Start-Server
+    # 等端口真的监听再开浏览器：旧实现拉起后立刻 open，冷启动慢时会先看到
+    # 「无法访问此网站」，用户以为坏了又点一次。
+    if (-not $wasUp -and -not (Wait-ServerReady 10000)) {
+      [System.Windows.Forms.MessageBox]::Show(
+        "控制台启动失败，请查看日志：`n$Root\dashboard\server.err.log",
+        'WorkBuddy Bridge', 'OK', 'Warning')
+      return
+    }
     Push-Location $Root
     try { & $NodeExe $Actions open | Out-Null } catch { } finally { Pop-Location }
   }
@@ -233,7 +259,15 @@ function Open-CommitUrl([string]$url) {
   try { & $NodeExe $Actions open-url $url | Out-Null } catch { } finally { Pop-Location }
 }
 function Check-Updates {
+  $wasUp = Test-Server
   Start-Server
+  # 冷启动时控制台要几百毫秒才监听；不等就调 check-update 会拿到连接失败
+  if (-not $wasUp -and -not (Wait-ServerReady 10000)) {
+    [System.Windows.Forms.MessageBox]::Show(
+      "控制台服务启动失败，请查看日志：`n$Root\dashboard\server.err.log",
+      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
+    return
+  }
   Push-Location $Root
   try {
     $raw = (& $NodeExe $Actions check-update 2>$null | Out-String).Trim()
@@ -373,12 +407,15 @@ $script:itemAutoStart.add_Click({
       if (-not (Test-Path -LiteralPath $script:RunKeyPath)) { New-Item -Path $script:RunKeyPath -Force | Out-Null }
       Set-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunValueName -Value $cmd -Type String
       Write-TrayTrace ('autostart enabled: ' + $cmd)
+      Show-Balloon '已开启开机自动启动' '下次登录 Windows 时会在后台自动启动控制台和托盘，不需要手动双击。'
     } else {
       Remove-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunValueName -ErrorAction SilentlyContinue
       Write-TrayTrace 'autostart disabled'
+      Show-Balloon '已关闭开机自动启动' '下次登录 Windows 时不再自动启动，需要时双击 启动.cmd 或 启动托盘.cmd。'
     }
   } catch {
     Write-TrayTrace ('autostart toggle failed: ' + $_.Exception.Message)
+    Show-Balloon '开机自动启动设置失败' ('原因：' + $_.Exception.Message) 'Warning'
   }
 })
 
@@ -436,6 +473,9 @@ $tray.Visible = $true
 $tray.add_DoubleClick({ Show-Console })
 $script:tray = $tray
 Write-TrayTrace 'tray icon created'
+# 首次可见时给一条气泡提示：托盘图标常被 Windows 收进「^」隐藏区，不提示很多人找不到
+Show-Balloon 'WorkBuddy 桥已在后台运行' "双击图标打开控制台；右键可检测更新、开启开机自启、重启或停止服务。`n找不到图标时，点任务栏右下角的「^」展开隐藏图标。"
+
 
 # ---------------- minimize-to-tray polling (500ms, WMI-free) ----------------
 $timer = New-Object System.Windows.Forms.Timer
