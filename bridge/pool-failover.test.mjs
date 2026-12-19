@@ -65,6 +65,7 @@ async function startUpstream(accountForToken, { refreshMode = 'revoked', validRe
         if (beh === '401-html') { res.writeHead(401, { 'content-type': 'text/html' }); return res.end('<html><head><title>401 Authorization Required</title></head><body><center>401</center></body></html>'); }
         if (beh === '401-json-12153') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 12153, msg: '12153: Offline user session not found' })); }
         if (beh === '429-6004') { res.writeHead(429, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 6004, msg: 'usage exceeds frequency limit, will reset at 2026-12-18 10:00:00' })); }
+        if (beh === '402-credit') { res.writeHead(402, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ code: 14018, msg: 'insufficient balance' })); }
         if (beh === '500') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end('{"error":"boom"}'); }
         if (beh === 'destroy') { req.socket.destroy(); return; }
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -222,6 +223,28 @@ test('透明换号：主账号遇到 429/6004 → 同请求内换到同区第二
     assert.ok(a1, '主账号的失败应写入健康存储');
     assert.ok(['rate-limited', 'out-of-credit', 'quota'].includes(a1.outcome) || /rate|credit|quota/i.test(String(a1.outcome)), `outcome=${a1.outcome}`);
     assert.ok(a1.excludedBy, '限流/耗尽期间出池');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('透明换号：主账号 402 积分不足 → 同请求内切到同区第二账号成功，健康记 out-of-credit', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-402-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '402-credit', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const bodyText = await r.text();
+    assert.equal(r.status, 200, `402 积分不足应同请求换号成功；实际 ${r.status}: ${bodyText.slice(0, 300)}\n${bridge.out().slice(-1200)}`);
+    assert.deepEqual(upstream.chatSeen.map((x) => x.who).slice(0, 2), ['a1', 'a2'], '先主账号 a1，402 后只切同区 a2');
+    assert.equal(r.headers.get('x-workbuddy-failover'), '2', '响应头应如实写尝试次数（含首次）');
+    const hs = await healthStoreOf(bridge.baseUrl);
+    const a1 = hs.accounts.find((x) => x.key === accountHealthKey('cn', 'uid-aaaa-1111'));
+    assert.ok(a1, '402 失败必须写健康存储');
+    assert.ok(['out-of-credit', 'quota'].includes(String(a1.outcome)) || /credit|quota/i.test(String(a1.outcome)), `outcome=${a1.outcome}`);
+    assert.ok(a1.excludedBy, '积分耗尽期间应从池里排除');
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });
 
