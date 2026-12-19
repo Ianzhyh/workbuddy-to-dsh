@@ -8266,7 +8266,7 @@ async function buildPoolCtx(initialAuth, model) {
        *   3 天内临期积分优先（更早到期的优先，其次数量多）→ 总余额高 → 更晚过期 → 手动顺序。
        * 没有余额快照的账号不参与余额比较，仍按原顺序（更晚过期优先）兜底。
        */
-      const ranked = rankPoolCandidates(candidates, { now: Date.now() });
+      const ranked = rankPoolCandidates(candidates, { now: Date.now(), region });
       if (ranked.length) {
         log('pool ctx: candidates=' + ranked.length, ranked.map((x) => x.uid.slice(0, 8)).join(','));
       }

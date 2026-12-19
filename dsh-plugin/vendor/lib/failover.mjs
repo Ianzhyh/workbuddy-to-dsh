@@ -253,12 +253,22 @@ export function rankAccounts(accounts, { now = Date.now(), excludeUid = '' } = {
  *   4. 凭据更晚过期优先；
  *   5. 原始顺序（手动顺序），保证可复现。
  *
+ * 跨区隔离也在这里兜底（防御纵深）：调用方桥已按 c.region 过滤过，但传入
+ * `region` 时本函数会再按候选凭据/顶层 region/domain 过滤一次，绝不让国际版
+ * 候选进入国内版选择（或反过来）；未知区域不拦（兼容老夹具）。
+ *
  * @param {any[]} candidates 每项 `{ uid?, expiresAt?, health?, quota?, c? }`；`c` 为桥内层凭据
- * @param {{ now?: number }} [options]
+ * @param {{ now?: number, region?: string }} [options]
  * @returns {any[]} 新数组（不修改入参）
  */
-export function rankPoolCandidates(candidates, { now = Date.now() } = {}) {
-  const list = Array.isArray(candidates) ? candidates : [];
+export function rankPoolCandidates(candidates, { now = Date.now(), region = '' } = {}) {
+  const wantRegion = String(region || '').toLowerCase() === 'intl' ? 'global' : String(region || '').toLowerCase();
+  const list = (Array.isArray(candidates) ? candidates : []).filter((cand) => {
+    if (!wantRegion) return true;
+    const inner = cand && cand.c && typeof cand.c === 'object' ? cand.c : null;
+    const r = accountRegionOf(cand) || (inner ? accountRegionOf(inner) : '');
+    return !r || r === wantRegion;
+  });
   const keyed = list.map((cand, index) => {
     const inner = cand && cand.c && typeof cand.c === 'object' ? cand.c : (cand || {});
     const q = cand && cand.quota && typeof cand.quota === 'object' ? cand.quota : null;
