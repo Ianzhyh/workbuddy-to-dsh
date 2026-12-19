@@ -19,6 +19,12 @@
 
 ## [Unreleased]
 
+## [1.26.1] - 2026-12-19
+
+### Fixed
+
+- **账号钉住校正不再因「取不到 AtRest 密钥」整体停摆（修 CI 红）**：`reconcileAccountPin` 的 `keyError` 早退改为只在钉住文件/桌面文件是加密信封（`encrypted === true`）时生效 —— 明文登录文件自己就能验签取 uid，照常校正；「钉住文件不存在」提到密钥判断之前。修复 1.26.0 在未安装 WorkBuddy 的环境（GitHub Actions Windows/Ubuntu/macOS runner、仅明文登录文件）里 10 个 `account-pin` 用例全红的问题；`reconcileAccountPin` 增加可选 `deps.list` 注入并补两条回归用例。
+
 ## [1.26.0] - 2026-12-18
 
 ### Changed
