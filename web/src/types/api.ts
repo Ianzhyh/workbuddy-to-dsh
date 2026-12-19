@@ -51,6 +51,20 @@ export interface BridgeInfo {
   } | null;
   autoCheckin?: AutoCheckinState | null;
   autoCheckinEnabled?: boolean;
+  /** 账号池凭据后台续期状态（时间戳 / 计数 / 错误类型，不含凭据）。 */
+  renewal?: {
+    enabled?: boolean;
+    lastTickAt?: number;
+    lastAttemptAt?: number;
+    lastSuccessAt?: number;
+    nextAttemptAt?: number;
+    failures?: number;
+    lastErrorKind?: string;
+    checked?: number;
+    refreshed?: number;
+    leadMs?: number;
+    maxLeadMs?: number;
+  } | null;
 }
 
 export interface QuotaPackage {
@@ -145,10 +159,12 @@ export interface ModelItem {
   vendor?: string;
   owned_by?: string;
   context_window?: number;
+  context_window_auto?: number;
   context_window_default?: number;
   context_window_max?: number;
   context_window_options?: number[];
   max_output_tokens?: number;
+  max_output_tokens_effective?: number;
   credits?: number;
   free?: boolean;
   badge?: string;
@@ -184,9 +200,22 @@ export interface ModelsDefaultInfo {
   invalid?: string;
 }
 
+export interface ModelBudgetParams {
+  temperature?: number;
+  maxTokens?: number;
+  reasoningEffort?: string;
+}
+
+export interface ModelPrefs {
+  contextWindowByModel: Record<string, number>;
+  paramsByModel: Record<string, ModelBudgetParams>;
+}
+
 export interface ModelsResponse {
   models: ModelItem[];
   modelsDefault?: ModelsDefaultInfo | null;
+  /** 按模型上下文 / 输出预算（与 dsh 插件面板同一份文件；缺省 = 自动最高） */
+  modelPrefs?: ModelPrefs;
   staleMs?: number | null;
   error?: string;
 }

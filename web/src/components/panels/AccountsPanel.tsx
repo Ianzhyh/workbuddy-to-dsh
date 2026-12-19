@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useConsole } from '../../context/ConsoleContext';
 import { api, copyToClipboard, fmtDateTime, fmtDuration, fmtNum } from '../../lib/api';
+import { wireAccountPointerDrag } from '../../lib/accountDrag';
 import { useI18n } from '../../lib/i18n';
 import type {
   AccountArchiveEntry,
@@ -62,8 +63,9 @@ export const AccountsPanel: React.FC = () => {
   const [showHidden, setShowHidden] = useState(false);
   const [acctBusy, setAcctBusy] = useState(false);
   const [autoSwitchBusy, setAutoSwitchBusy] = useState(false);
-  const [dragName, setDragName] = useState<string | null>(null);
-  const [dragOverName, setDragOverName] = useState<string | null>(null);
+  const [listEpoch, setListEpoch] = useState(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const placeRef = useRef<(file: string, target: string, before: boolean) => void>(() => {});
 
   // Plugin browser OAuth device flow
   const [loginRegion, setLoginRegion] = useState<'cn' | 'global'>('cn');
@@ -214,9 +216,41 @@ export const AccountsPanel: React.FC = () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ order: fullOrder }),
     });
-    if (r.ok) await loadAccounts();
-    else setMsg(t('排序保存失败：', 'Failed to save order: ') + (r.error || ''), 'err');
+    if (r.ok) {
+      await loadAccounts();
+      return true;
+    }
+    setMsg(t('排序保存失败：', 'Failed to save order: ') + (r.error || ''), 'err');
+    // 指针拖拽已直接改过 DOM 顺序：保存失败时重挂列表，让 React 用旧顺序重建，
+    // 避免视觉顺序与状态不一致（下一次轮询/操作又把行挪回去）。
+    setListEpoch((n) => n + 1);
+    void loadAccounts();
+    return false;
   };
+
+  const visibleOrderKey = visibleDesktop.map((a) => a.name).join('\u0001');
+  placeRef.current = (file, target, before) => {
+    const names = visibleDesktop.map((a) => a.name);
+    const from = names.indexOf(file);
+    if (from < 0) return;
+    const [moved] = names.splice(from, 1);
+    if (target) {
+      const to = names.indexOf(target);
+      if (to >= 0) names.splice(before ? to : to + 1, 0, moved);
+      else names.push(moved);
+    } else {
+      names.push(moved);
+    }
+    void commitOrder(names);
+  };
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return undefined;
+    return wireAccountPointerDrag(el, (file, target, before) => placeRef.current(file, target, before));
+    // visibleOrderKey 只在顺序/可见集合变化时改变：普通余额轮询不会打断正在进行的拖拽
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleOrderKey, listEpoch, accounts === null]);
 
   const handleMove = async (idx: number, dir: -1 | 1) => {
     const target = idx + dir;
@@ -574,7 +608,7 @@ export const AccountsPanel: React.FC = () => {
   const currentAfter = autoSwitch?.after ?? 0;
 
   return (
-    <div data-section="overview" className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
+    <div id="sec-accounts" data-section="overview" className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
       {/* Left 7 cols: Accounts & Auto-Switch */}
       <Panel
         className="xl:col-span-7"
@@ -660,8 +694,8 @@ export const AccountsPanel: React.FC = () => {
           </div>
         )}
 
-        {/* Account List */}
-        <div id="accountList" className="space-y-2.5">
+        {/* Account List（flex + gap 让拖拽占位符与行共用同一套间距） */}
+        <div id="accountList" key={listEpoch} ref={listRef} className="flex flex-col gap-2.5">
           {!accounts ? (
             <SkeletonBlock lines={3} />
           ) : visibleDesktop.length === 0 && pluginOnlyCreds.length === 0 && archivedRows.length === 0 ? (
@@ -692,31 +726,11 @@ export const AccountsPanel: React.FC = () => {
                 return (
                   <div
                     key={a.name}
-                    draggable
-                    onDragStart={() => setDragName(a.name)}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOverName(a.name);
-                    }}
-                    onDragLeave={() => setDragOverName(null)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setDragOverName(null);
-                      if (!dragName || dragName === a.name) return;
-                      const names = visibleDesktop.map((x) => x.name);
-                      const from = names.indexOf(dragName);
-                      const to = names.indexOf(a.name);
-                      if (from >= 0 && to >= 0) {
-                        const [moved] = names.splice(from, 1);
-                        names.splice(to, 0, moved);
-                        void commitOrder(names);
-                      }
-                      setDragName(null);
-                    }}
-                    className="group rounded-[12px] p-3.5 transition-all"
+                    data-account={a.name}
+                    className="wb-account group rounded-[12px] p-3.5 transition-all"
                     style={{
                       background: isEffective ? 'var(--surface-elevated)' : 'var(--surface-tint)',
-                      border: `1px solid ${dragOverName === a.name ? 'var(--primary)' : isEffective ? 'var(--primary-border)' : 'var(--border-subtle)'}`,
+                      border: `1px solid ${isEffective ? 'var(--primary-border)' : 'var(--border-subtle)'}`,
                       boxShadow: isEffective ? 'var(--shadow-xs), var(--specular)' : 'none',
                       opacity: a.hidden ? 0.65 : 1,
                     }}
@@ -725,7 +739,12 @@ export const AccountsPanel: React.FC = () => {
                       <div className="flex items-start gap-2 min-w-0 flex-1">
                         <span
                           title={t('拖动排序', 'Drag to reorder')}
-                          className="mt-0.5 cursor-grab opacity-45 group-hover:opacity-90"
+                          aria-label={t('拖动排序', 'Drag to reorder')}
+                          role="button"
+                          tabIndex={-1}
+                          draggable={false}
+                          data-account={a.name}
+                          className="wb-grip mt-0.5 opacity-45 group-hover:opacity-90"
                           style={{ color: 'var(--muted)' }}
                         >
                           <GripVertical className="h-4 w-4" />
@@ -1411,19 +1430,25 @@ export const AccountsPanel: React.FC = () => {
                     {t('暂无已保存的插件凭据。点击上方「开始登录」即可通过浏览器添加。', 'No saved plugin credentials yet. Click "Sign in" above to add one.')}
                   </div>
                 ) : (
-                  <div className="wb-inset overflow-hidden divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="wb-inset overflow-hidden">
                     {pluginCreds.map((c, idx) => {
                       const eff = c.active && activeSource === 'plugin';
                       const name = c.nickname || `UID ${c.uid.slice(0, 8)}…`;
                       return (
                         <div
                           key={c.uid}
-                          className="px-3.5 py-2.5 flex items-center justify-between gap-2.5"
+                          className="relative px-3.5 py-2.5 flex items-center justify-between gap-2.5"
                           style={{
-                            borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
                             background: eff ? 'var(--surface-elevated)' : 'transparent',
                           }}
                         >
+                          {idx > 0 && (
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute left-3.5 right-3.5 top-0 h-px"
+                              style={{ background: 'var(--border)' }}
+                            />
+                          )}
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span

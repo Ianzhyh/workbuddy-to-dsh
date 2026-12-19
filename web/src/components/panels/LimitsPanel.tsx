@@ -106,6 +106,7 @@ export const LimitsPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-limits"
       section="overview"
       title={t('用量上限', 'Usage limits')}
       subtitle={t('哪个账号的哪个模型触顶了（不只看当前账号）', 'Which account hit its limit, and on which model (cross-account)')}

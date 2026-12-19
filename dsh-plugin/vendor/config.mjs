@@ -529,6 +529,13 @@ export const config = {
      */
     failoverMaxHops: numEnv('WORKBUDDY_FAILOVER_MAX_HOPS', 2, { min: 0, max: 4, integer: true }),
     /**
+     * 账号池凭据后台续期提前量（差距收敛 P1-2）。
+     * 寿命已知时提前量 = min(renewMaxLeadMs, 寿命×25%)；寿命未知时退回 renewLeadMs。
+     * 默认都保持 10 分钟（与旧行为一致）；填 432000000 等值可把上限拉到 5 天。
+     */
+    renewLeadMs: numEnv('WORKBUDDY_RENEW_LEAD_MS', 10 * 60_000, { min: 0 }),
+    renewMaxLeadMs: numEnv('WORKBUDDY_RENEW_MAX_LEAD_MS', 10 * 60_000, { min: 0 }),
+    /**
      * 积分余额的缓存时长（毫秒）。
      *
      * 积分要打上游计费网关，控制台每 20 秒轮询一次总览 —— 不加缓存等于每 20 秒
@@ -758,6 +765,8 @@ export function bridgeEnv(overrides = {}) {
     WORKBUDDY_RATE_LIMIT_MIN_INTERVAL_MS: String(config.bridge.rateLimitMinIntervalMs),
     WORKBUDDY_RATE_LIMIT_MODE: config.bridge.rateLimitMode,
     WORKBUDDY_FAILOVER_MAX_HOPS: String(config.bridge.failoverMaxHops),
+    WORKBUDDY_RENEW_LEAD_MS: String(config.bridge.renewLeadMs),
+    WORKBUDDY_RENEW_MAX_LEAD_MS: String(config.bridge.renewMaxLeadMs),
     /*
      * 自动换号阈值：总是显式注入当前内存值（包括 0 = 关）。
      * 不注入时桥子进程只能拿到启动时 `...process.env` 里的旧值（若当时 .env 已加载），

@@ -18,12 +18,14 @@ import {
   Settings,
   Square,
   Sun,
+  Type,
   X,
 } from 'lucide-react';
 import { ACCENT_PRESETS, useConsole } from '../../context/ConsoleContext';
 import { fmtUptime } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import type { NavTab } from '../../types/api';
+import { PageContents } from '../ui/PageContents';
 
 interface ConsoleShellProps {
   onOpenPalette: () => void;
@@ -49,6 +51,8 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
     toggleTheme,
     accent,
     setAccent,
+    comfort,
+    toggleComfort,
     overview,
     overviewStamp,
     models,
@@ -304,13 +308,15 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
           {t('工作区', 'Workspace')}
         </div>
         <nav id={mobile ? undefined : 'navTabs'} className="nav-tabs space-y-0.5" aria-label={t('主导航', 'Main navigation')}>
-          {navItems.map((item) => {
+          {navItems.map((item, idx) => {
             const active = activeTab === item.id;
             return (
               <div key={item.id} className="relative flex items-center">
                 <button
                   type="button"
                   data-tab={item.id}
+                  title={`${item.label} · Alt+${idx + 1}`}
+                  aria-keyshortcuts={`Alt+${idx + 1}`}
                   aria-pressed={active}
                   onClick={() => {
                     setActiveTab(item.id);
@@ -494,6 +500,12 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
                   </span>
                 </>
               )}
+              {activeTab === 'all' && (
+                <>
+                  <span aria-hidden="true" className="hidden sm:inline text-[11px]" style={{ color: 'var(--faint)' }}>·</span>
+                  <PageContents />
+                </>
+              )}
             </div>
           </div>
 
@@ -528,6 +540,22 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               className="wb-btn wb-btn-ghost wb-btn-sm min-w-[34px] font-semibold"
             >
               <span id="langToggleText">{en ? '中' : 'EN'}</span>
+            </button>
+
+            {/* Comfort Reading Mode */}
+            <button
+              type="button"
+              id="comfortToggle"
+              onClick={toggleComfort}
+              title={comfort
+                ? t('舒适模式已开启（点击切回标准密度）', 'Comfort mode on (click for compact density)')
+                : t('切换到舒适模式（更大字号与留白）', 'Switch to comfort mode (larger type & spacing)')}
+              aria-label={t('舒适模式', 'Comfort mode')}
+              aria-pressed={comfort}
+              className="wb-btn wb-btn-ghost wb-btn-icon"
+              style={comfort ? { background: 'var(--primary-soft)', color: 'var(--primary-text)' } : undefined}
+            >
+              <Type className="h-[15px] w-[15px]" />
             </button>
 
             {/* Theme Switcher */}
@@ -624,13 +652,15 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
           className="nav-tabs no-scrollbar lg:hidden overflow-x-auto px-4 py-2 flex items-center gap-1.5"
           style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--sidebar)' }}
         >
-          {navItems.map((item) => {
+          {navItems.map((item, idx) => {
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 data-tab={item.id}
+                title={`${item.label} · Alt+${idx + 1}`}
+                aria-keyshortcuts={`Alt+${idx + 1}`}
                 onClick={() => setActiveTab(item.id)}
                 className="shrink-0 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium cursor-pointer"
                 style={{

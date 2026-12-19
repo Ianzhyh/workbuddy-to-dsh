@@ -126,7 +126,7 @@ export const CheckinPanel: React.FC = () => {
   const canClaimAny = allAcctRows.some((a) => !a.expired && !a.noActivity && !a.status?.todayCheckedIn);
 
   return (
-    <div data-section="overview" className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+    <div id="sec-checkin" data-section="overview" className="grid grid-cols-1 xl:grid-cols-12 gap-5">
       {/* Left 5 cols: Current Account Daily Check-in */}
       <Panel
         className="xl:col-span-5"

@@ -260,6 +260,7 @@ export const SettingsPanel: React.FC = () => {
   return (
     <div className="space-y-4">
       <Panel
+        id="sec-settings"
         section="settings"
         title={t('上游更新', 'Upstream updates')}
         subtitle={t('检测仓库 main 的新提交；可以只弹窗提醒，也可以一键在后台更新', 'Watch main for new commits — notify or update in the background')}
@@ -473,7 +474,13 @@ export const SettingsPanel: React.FC = () => {
       <Panel
         section="settings"
         title={t('Windows 托盘与开机自启动', 'Windows tray & start at login')}
-        subtitle={t('双击 启动.cmd 以后台托盘模式运行；这里控制是否随 Windows 登录自动启动', '启动.cmd runs in tray mode; control whether it starts automatically at sign-in')}
+        subtitle={(
+          <>
+            {t('双击 ', 'Double-click ')}
+            <code data-i18n-skip>启动.cmd</code>
+            {t(' 以后台托盘模式运行；这里控制是否随 Windows 登录自动启动', ' runs in tray mode; control whether it starts automatically at sign-in')}
+          </>
+        )}
         icon={<Power className="h-4 w-4" />}
       >
         <div className="space-y-3">
@@ -507,9 +514,11 @@ export const SettingsPanel: React.FC = () => {
             <div className="flex items-start gap-2">
               <Settings className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--muted)' }} />
               <span>
+                {t('双击根目录的 ', 'Double-click ')}
+                <code data-i18n-skip>启动.cmd</code>
                 {t(
-                  '双击根目录的 启动.cmd 会在后台静默启动控制台和托盘，并自动打开控制台；托盘图标可能在任务栏右下角「^」隐藏区里。',
-                  'Double-click 启动.cmd in the repo root: it starts the console + tray silently in the background and opens the console. The tray icon may live under the ^ hidden-icons area.',
+                  ' 会在后台静默启动控制台和托盘，并自动打开控制台；托盘图标可能在任务栏右下角「^」隐藏区里。',
+                  ' in the repo root: it starts the console + tray silently in the background and opens the console. The tray icon may live under the ^ hidden-icons area.',
                 )}
               </span>
             </div>

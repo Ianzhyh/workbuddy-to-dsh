@@ -12,6 +12,7 @@ import {
 import { useI18n } from '../../lib/i18n';
 import { api } from '../../lib/api';
 import { useDialog } from '../ui/Dialog';
+import { Collapse } from '../ui/Collapse';
 import { Panel, SkeletonBlock } from '../ui/Panel';
 
 /** 盘点/导入超时（与插件面板一致：冷盘点/批量导入可能远超默认 20 秒）。 */
@@ -330,7 +331,7 @@ export function ImportPanel() {
 
   if (loading && !data) {
     return (
-      <Panel title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
+      <Panel id="sec-import" title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
         <SkeletonBlock lines={4} />
       </Panel>
     );
@@ -338,7 +339,7 @@ export function ImportPanel() {
 
   if (error) {
     return (
-      <Panel title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
+      <Panel id="sec-import" title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
         <div className="wb-imp-alert bad">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>{error}</span>
@@ -401,7 +402,9 @@ export function ImportPanel() {
             {g.cwd || t('(未知目录)', '(unknown)')}
           </span>
         </TwistRow>
-        {isOpen ? <div className="wb-imp-list">{items.map((s) => renderSession(s, clientId))}</div> : null}
+        <Collapse open={isOpen} unmountOnExit>
+          <div className="wb-imp-list">{items.map((s) => renderSession(s, clientId))}</div>
+        </Collapse>
       </div>
     );
   };
@@ -450,11 +453,11 @@ export function ImportPanel() {
           {/* 有昵称时把 uid 短码降级成淡色小标签，便于对照 */}
           {u.nickname && u.shortId ? <span className="wb-imp-uid">{u.shortId}</span> : null}
         </TwistRow>
-        {isOpen ? (
+        <Collapse open={isOpen} unmountOnExit>
           <div className="wb-imp-groups">
             {matchedGroups.map(({ g, items }) => renderGroup(g, c.clientId, u.userId, u.nickname, items))}
           </div>
-        ) : null}
+        </Collapse>
       </div>
     );
   };
@@ -504,13 +507,15 @@ export function ImportPanel() {
         >
           <span className="wb-imp-client-name">{c.clientName}</span>
         </TwistRow>
-        {isOpen ? <div className="wb-imp-users">{visibleUsers.map((u) => renderUser(u, c))}</div> : null}
+        <Collapse open={isOpen} unmountOnExit>
+          <div className="wb-imp-users">{visibleUsers.map((u) => renderUser(u, c))}</div>
+        </Collapse>
       </div>
     );
   };
 
   return (
-    <Panel title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
+    <Panel id="sec-import" title={t('对话导入', 'Import chats')} icon={<History className="h-4 w-4" />}>
       <p className="wb-imp-desc">
         {t(
           '把其它 AI 工具里的对话搬进 dsh。只导对话内容，不含项目代码和运行环境。默认全部折叠，点三角逐层展开。',

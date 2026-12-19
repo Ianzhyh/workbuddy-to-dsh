@@ -29,7 +29,8 @@ browser authorization is enough (credentials are kept encrypted by the plugin).
 
 Also included: a redesigned web console (status / start-stop / account & plugin sign-in /
 usage analytics / model health probe & speed test / diagnostics / chat playground /
-one-click client setup, with a built-in `⌘K` command palette) — **bilingual (Chinese /
+one-click client setup, with a built-in `⌘K` command palette, a **comfort reading mode**,
+a long-page **contents jump menu**, and `Alt+1–7` tab shortcuts) — **bilingual (Chinese /
 English, switchable in the top-right corner, remembered locally)** with system light/dark
 theme following and 5 accent presets — plus an optional **DeepSeek Harness (dsh)
 native plugin**.

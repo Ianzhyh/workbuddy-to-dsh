@@ -568,7 +568,7 @@ paths:
   /v1/identity:
     get:
       summary: 极轻身份快照（只解析凭据，不抓目录、不打上游）
-      description: 面板每 2 秒轮询；`auth.changedAt` / `pid` / `build` 变化即代表账号或桥进程换代，前端应立刻重拉账号、积分与模型目录。
+      description: 控制台每 5 秒轮询；`auth.changedAt` / `pid` / `build` 变化即代表账号或桥进程换代，前端应立刻重拉账号、积分与模型目录。
       responses:
         '200': { description: 当前来源、账号、desktopUserId、构建指纹与 changedAt }
         '503': { description: 凭据读不出来（带错误原因与 pid/build） }
@@ -704,6 +704,21 @@ paths:
                     properties:
                       enabled: { type: boolean }
                       count: { type: integer }
+                  renewal:
+                    type: object
+                    description: 账号池凭据后台续期状态（仅时间戳/计数/错误类型，不含令牌）。`enabled` = 池换号开启且 `WORKBUDDY_ACCOUNT_VAULT_REFRESH` 未关闭。
+                    properties:
+                      enabled: { type: boolean }
+                      lastTickAt: { type: integer }
+                      lastAttemptAt: { type: integer }
+                      lastSuccessAt: { type: integer }
+                      nextAttemptAt: { type: integer }
+                      failures: { type: integer }
+                      lastErrorKind: { type: string, enum: ['', network, upstream, invalid_grant] }
+                      checked: { type: integer }
+                      refreshed: { type: integer }
+                      leadMs: { type: integer }
+                      maxLeadMs: { type: integer }
         '503': { description: 凭据读不出来（body 带原因；插件据此判 degraded） }
   /:
     get:

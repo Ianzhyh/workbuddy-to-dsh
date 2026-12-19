@@ -71,6 +71,11 @@ import {
   verifyAgainstBridge,
   verifyWritten,
 } from '../lib/client-connect.mjs';
+import {
+  modelBudgetSnapshot,
+  readModelPrefs as readSharedModelPrefs,
+  updateModelBudget,
+} from '../lib/model-prefs.mjs';
 import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
@@ -788,6 +793,15 @@ function clearProbeResults() {
   // 被合回来）。传 null 才会被它剔除。
   writeState({ probe: null });
   return { cleared: true };
+}
+
+/** 按模型上下文 / 输出预算快照；文件缺失或损坏时当作没有自定义，不让接口 500。 */
+function safeModelBudgetSnapshot() {
+  try {
+    return modelBudgetSnapshot(readSharedModelPrefs());
+  } catch {
+    return { contextWindowByModel: {}, paramsByModel: {} };
+  }
 }
 
 // ── 每日自动签到（R11.1 / R11.3）───────────────────────────────────────
@@ -1769,7 +1783,7 @@ function normalizeModelList(value) {
  * 只对**插件拉起**的控制台开启（插件注入 `DASHBOARD_IDLE_EXIT_MS`；手动
  * `node dashboard/server.mjs` 不设就不退出，行为与以前一致）。计活动只看
  * 页面/数据请求：插件每 20 秒探活打的 `/` 与 `/api/version` 不算，否则永远
- * 等不到闲置。页面打开后每 2 秒的 `/api/identity` 轮询会持续保活；SSE
+ * 等不到闲置。页面打开后每 5 秒的 `/api/identity` 轮询会持续保活；SSE
  * 长连接在途时也不退出（activeRequests > 0）。
  */
 const IDLE_EXIT_MS = config.dashboard.idleExitMs;
@@ -2297,6 +2311,8 @@ const server = createServer(async (req, res) => {
           autoCheckin: health.body?.autoCheckin || null,
           /** 桥侧是否启用自动签到（启动时由 env 注入，改开关需重启桥才生效）。 */
           autoCheckinEnabled: health.body?.autoCheckinEnabled === true,
+          /** 账号池凭据后台续期状态（时间戳/计数/错误类型，不含令牌）。 */
+          renewal: health.body?.renewal || null,
         },
         // 控制台自身版本：诊断报告头部要用，避免用户报障时说不清是哪个版本
         console: { version: consoleVersion(), build: consoleBuild(), pid: process.pid, node: process.version },
@@ -2350,15 +2366,17 @@ const server = createServer(async (req, res) => {
           id: m.id,
           name: m.name || m.id,
           context: Number(m.context_window) || 0,
-          // 模型**上限**（与默认档 context_window 是两回事）：Claude Code 不读
-          // /v1/models，它的窗口只能靠 CLAUDE_CODE_MAX_CONTEXT_TOKENS 告诉，
-          // 给默认档就等于告诉它"你只有 300K"。
+          // 模型**真实上限**：Claude Code 不读 /v1/models，它的窗口只能靠
+          // CLAUDE_CODE_MAX_CONTEXT_TOKENS 告诉；上限与生效值分开给。
           contextMax: Math.max(
             Number(m.context_window_max) || 0,
             ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
+            Number(m.context_window_default) || 0,
+            Number(m.context_window_auto) || 0,
             Number(m.context_window) || 0,
           ),
-          maxOutput: Number(m.max_output_tokens) || 0,
+          // 生效输出上限：按模型自定义优先（没有就用官方上限）。
+          maxOutput: Number(m.max_output_tokens_effective || m.max_output_tokens) || 0,
           supportsReasoning: m.supports_reasoning === true,
           supportsImages: m.supports_images === true,
         }));
@@ -2762,9 +2780,46 @@ const server = createServer(async (req, res) => {
         // 「客户端一键拉取会看到几个」的当前设置：面板顶部那一行据此渲染。
         // 桥没起来时它是 null（页面据此隐藏那一行，而不是显示一个假的默认值）。
         modelsDefault,
+        /*
+         * 按模型上下文 / 输出预算（与 dsh 插件面板同一份文件）。
+         * 「可用模型」详情据此显示「自定义 / 自动（最高）」并回填输入框。
+         */
+        modelPrefs: safeModelBudgetSnapshot(),
         ...(result.staleMs !== null ? { staleMs: result.staleMs } : {}),
         ...(result.error ? { error: result.error } : {}),
       });
+      return;
+    }
+
+    /*
+     * 按模型上下文 / 输出预算的读写（控制台「可用模型」详情用）。
+     *
+     * 与 dsh 插件面板共用 `<DSH_HOME>/workbuddy-model-prefs.json`：
+     * 只改 contextWindowByModel 与 paramsByModel[id].maxTokens，插件自己的
+     * 显示偏好 / 温度 / 思考强度原样保留。桥每次 /v1/models 现读该文件，
+     * 所以保存后下一次请求就生效（不需要重启桥）。
+     */
+    if (route === '/api/model-prefs' && (req.method === 'GET' || req.method === 'HEAD')) {
+      sendJson(res, 200, { ok: true, ...safeModelBudgetSnapshot() });
+      return;
+    }
+    if (route === '/api/model-prefs' && req.method === 'POST') {
+      let body;
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
+      }
+      const patch = { model: typeof body?.model === 'string' ? body.model : '' };
+      if (Object.prototype.hasOwnProperty.call(body || {}, 'contextWindow')) patch.contextWindow = body.contextWindow;
+      if (Object.prototype.hasOwnProperty.call(body || {}, 'maxTokens')) patch.maxTokens = body.maxTokens;
+      const result = updateModelBudget(patch);
+      if (!result.ok) {
+        sendJson(res, 400, { ok: false, error: result.error });
+        return;
+      }
+      sendJson(res, 200, result);
       return;
     }
 

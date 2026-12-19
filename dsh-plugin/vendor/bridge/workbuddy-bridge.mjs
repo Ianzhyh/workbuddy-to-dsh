@@ -51,6 +51,8 @@ import { submitImage, queryImage } from './miora-image.mjs';
 import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
 import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
 import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf, shouldClearHealthForNewCredential } from '../lib/account-health.mjs';
+import { rankPoolCandidates } from '../lib/failover.mjs';
+import { readModelPrefs as readSharedModelPrefs } from '../lib/model-prefs.mjs';
 
 /**
  * 本桥源码的构建指纹。
@@ -312,6 +314,69 @@ const TRANSIENT_400_RETRY_ENABLED = process.env.WORKBUDDY_TRANSIENT_400_RETRY !=
  */
 const CHANNEL_FALLBACK_ENABLED = process.env.WORKBUDDY_11128_FALLBACK !== '0';
 const CHANNEL_FALLBACK_HEADER = 'X-WorkBuddy-11128-Fallback';
+const CHANNEL_CLUE_HEADER = 'X-WorkBuddy-11128-Clue';
+/** 11128 排障线索的固定词表：只回报命中次数/字段/行号，绝不回传正文。 */
+const CHANNEL_CLUE_VOCAB = [
+  'deepseek harness',
+  'claude code',
+  'anthropic',
+  'you are an ai agent',
+  'system prompt',
+  'main branch',
+];
+/** 生成可安全贴进公开 issue 的 11128 线索串：`hits=N;field@line:count,...`（无正文）。 */
+function channelRejectClue(payload) {
+  const hits = [];
+  let total = 0;
+  const scanLine = (field, lineNo, line) => {
+    const low = String(line || '').toLowerCase();
+    if (!low) return;
+    let n = 0;
+    for (const term of CHANNEL_CLUE_VOCAB) {
+      let pos = 0;
+      while ((pos = low.indexOf(term, pos)) !== -1) {
+        n += 1;
+        pos += term.length;
+      }
+    }
+    if (n > 0) {
+      total += n;
+      hits.push(`${field}@${lineNo}:${n}`);
+    }
+  };
+  const scanText = (field, raw) => {
+    if (typeof raw !== 'string' || !raw) return;
+    raw.split(/\r?\n/).forEach((line, i) => scanLine(field, i + 1, line));
+  };
+  const scanContent = (field, raw) => {
+    if (typeof raw === 'string') return scanText(field, raw);
+    if (!Array.isArray(raw)) return;
+    raw.forEach((part, i) => {
+      if (!part || typeof part !== 'object') return;
+      if (typeof part.text === 'string') scanText(`${field}.text[${i + 1}]`, part.text);
+      if (typeof part.thinking === 'string') scanText(`${field}.thinking[${i + 1}]`, part.thinking);
+    });
+  };
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  messages.forEach((m, idx) => {
+    if (!m || typeof m !== 'object') return;
+    const role = m.role === 'system' || m.role === 'System'
+      ? 'system'
+      : m.role === 'assistant'
+        ? 'assistant'
+        : 'message';
+    const prefix = `${role}[${idx + 1}]`;
+    scanContent(`${prefix}.content`, m.content);
+    scanText(`${prefix}.reasoning_content`, m.reasoning_content);
+    if (Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        scanText(`${prefix}.tool_calls.arguments`, tc?.function?.arguments);
+      }
+    }
+  });
+  if (!total) return 'none';
+  return `hits=${total};${hits.slice(0, 12).join(',')}`.slice(0, 240);
+}
 const NEUTRAL_SYSTEM = 'You are a helpful AI assistant.';
 /**
  * assistant 历史也做**精确身份模板**中和（默认开）。
@@ -992,29 +1057,39 @@ function normalizeContextLengths(list) {
 }
 
 /**
- * 用户显式指定的上下文预算（`WORKBUDDY_CONTEXT_WINDOW=600000`）。
+ * 全局上下文预算（`WORKBUDDY_CONTEXT_WINDOW=600000`）。
  *
- * dsh 的适配器契约只有**一个** contextWindow，没有"选择器"；默认跟随官方
- * 的 `defaultLength`（多数模型 300K），显式设置才钉到某个值（上限仍受模型
- * maxInputTokens 约束）。不设置时默认 0 = 用官方默认。
+ * 默认（不设置）= 模型真实上限（`maxInputTokens`）：「一键接入 / 读 /v1/models」
+ * 直接拿到模型能吃下的最大上下文；要保守可在「可用模型」里按模型调小 ——
+ * 那份按模型偏好与控制台、dsh 插件共用同一份文件（见 `lib/model-prefs.mjs`）。
+ * 上限仍受模型 maxInputTokens 约束；不设置时默认 0 = 用模型上限。
  */
 const CONTEXT_WINDOW_OVERRIDE = numEnv('WORKBUDDY_CONTEXT_WINDOW', 0, { min: 1, integer: true });
 
-/** 该模型对 dsh 暴露的上下文容量：显式覆盖 > 官方默认 > 模型上限。 */
-function contextWindowForModel(model) {
+/** 读按模型预算（控制台「可用模型」/ dsh 面板写在同一份偏好文件里）；坏文件视作没有自定义。 */
+function readModelBudgets() {
+  try {
+    const prefs = readSharedModelPrefs();
+    return {
+      contextWindowByModel: prefs?.contextWindowByModel || {},
+      paramsByModel: prefs?.paramsByModel || {},
+    };
+  } catch {
+    return { contextWindowByModel: {}, paramsByModel: {} };
+  }
+}
+
+/** 该模型「自动」时的上下文容量：全局覆盖 > 模型上限（默认最大；都无则官方默认）。 */
+function autoContextWindowForModel(model) {
   const max = Number(model?.context) || 0;
-  const wanted = CONTEXT_WINDOW_OVERRIDE || Number(model?.contextDefault) || max;
+  const wanted = CONTEXT_WINDOW_OVERRIDE || max || Number(model?.contextDefault) || 0;
   return max && wanted > max ? max : wanted;
 }
 
-/**
- * 模型真实上限（`maxInputTokens`）—— 客户端显式要 1M 时用它，而不是默认档。
- *
- * 显式覆盖也照旧生效（用户钉的预算优先），但不会超过模型上限。
- */
-function maxContextWindowForModel(model) {
+/** 该模型对客户端暴露的上下文容量：按模型自定义 > 自动值，且不超过模型上限。 */
+function contextWindowForModel(model, override = 0) {
   const max = Number(model?.context) || 0;
-  const wanted = CONTEXT_WINDOW_OVERRIDE || max;
+  const wanted = Number(override) > 0 ? Number(override) : autoContextWindowForModel(model);
   return max && wanted > max ? max : wanted;
 }
 
@@ -8143,13 +8218,19 @@ async function buildPoolCtx(initialAuth, model) {
           && c.source === 'plugin';
         const excludedBy = skipBecauseDesktopRevoked ? undefined : poolExclusion(health, model, Date.now());
         if (excludedBy) continue;
-        candidates.push({ uid, key: accountHealthKey(r, uid), c, health });
+        candidates.push({ uid, key: accountHealthKey(r, uid), c, health, quota: poolQuotaSnapshots.get(accountHealthKey(r, uid)) });
       }
-      candidates.sort((x, y) => (Number(y.c.expiresAt) || 0) - (Number(x.c.expiresAt) || 0) || (x.uid < y.uid ? -1 : 1));
-      if (candidates.length) {
-        log('pool ctx: candidates=' + candidates.length, candidates.map((x) => x.uid.slice(0, 8)).join(','));
+      /*
+       * 候选排序（差距收敛 P1-1）：
+       *   可用性（有健康结论且不是 ok 的排后，实际已被 poolExclusion 过滤）→
+       *   3 天内临期积分优先（更早到期的优先，其次数量多）→ 总余额高 → 更晚过期 → 手动顺序。
+       * 没有余额快照的账号不参与余额比较，仍按原顺序（更晚过期优先）兜底。
+       */
+      const ranked = rankPoolCandidates(candidates, { now: Date.now() });
+      if (ranked.length) {
+        log('pool ctx: candidates=' + ranked.length, ranked.map((x) => x.uid.slice(0, 8)).join(','));
       }
-      loaded = candidates;
+      loaded = ranked;
       return loaded;
     };
     return { eligible: true, initialAuth, region, getCandidates };
@@ -8202,7 +8283,9 @@ async function refreshPoolCredential(cred, region) {
       if (!res.ok || !body || body.code !== 0 || !body.data?.accessToken) {
         // 结论性刷新失败（401/403 或 12153/invalid_grant/session revoked）→ 记凭据被拒。
         const msg = String(body?.msg || body?.message || '').slice(0, 160) + ' (HTTP ' + res.status + ')';
-        if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg)) {
+        const conclusive = res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg);
+        refreshErrorKind.set(key, conclusive ? 'invalid_grant' : 'upstream');
+        if (conclusive) {
           recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', credSource: cred.source || 'desktop', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { auth: cred });
           refreshFailedAt.set(key, Date.now());
         }
@@ -8257,8 +8340,10 @@ async function refreshPoolCredential(cred, region) {
       }
       clearAccountHealthOnNewCredential(next.region, next.uid);
       invalidatePoolCredsCache();
+      refreshErrorKind.delete(key);
       return next;
     } catch (e) {
+      refreshErrorKind.set(key, 'network');
       log('pool refresh error', String(e?.message || e));
       return null;
     }
@@ -8286,28 +8371,87 @@ async function refreshAuthFor(auth) {
   return refreshAuth(auth);
 }
 
-/** 后台维护：池里快到期的凭据提前续期（提前量：min(到期前 10 分钟, 剩余寿命 25%)），写入保险箱。 */
+/**
+ * 后台维护：池里快到期的凭据提前续期，写入保险箱（绝不回写桌面登录文件）。
+ *
+ * 提前量 = 寿命的 25%，上限 `WORKBUDDY_RENEW_MAX_LEAD_MS`（默认 10 分钟，保持旧行为）；
+ * 寿命未知时退回 `WORKBUDDY_RENEW_LEAD_MS`（默认 10 分钟）。需要更早续期可把上限
+ * 调到 5 天等值 —— 默认不主动拉到 5 天，先保持现网验证过的节奏。
+ */
+const RENEW_LEAD_MS = numEnv('WORKBUDDY_RENEW_LEAD_MS', 10 * 60_000, { min: 0 });
+const RENEW_MAX_LEAD_MS = numEnv('WORKBUDDY_RENEW_MAX_LEAD_MS', 10 * 60_000, { min: 0 });
+const POOL_REFRESH_INTERVAL_MS = 60_000;
+/** 刷新失败原因（给 `/health.renewal.lastErrorKind` 用；不含令牌与响应正文） */
+const refreshErrorKind = new Map();
+const renewalState = {
+  enabled: false,
+  lastTickAt: 0,
+  lastAttemptAt: 0,
+  lastSuccessAt: 0,
+  nextAttemptAt: 0,
+  failures: 0,
+  lastErrorKind: '',
+  checked: 0,
+  refreshed: 0,
+  leadMs: RENEW_LEAD_MS,
+  maxLeadMs: RENEW_MAX_LEAD_MS,
+};
+function renewalLeadFor(c) {
+  const lifetime = c.issuedAt > 0 && c.expiresAt > c.issuedAt ? c.expiresAt - c.issuedAt : 0;
+  if (lifetime > 0) return Math.max(0, Math.min(RENEW_MAX_LEAD_MS, Math.floor(lifetime * 0.25)));
+  return RENEW_LEAD_MS;
+}
 let poolRefreshTimer = null;
 async function maintainPoolCredentialsOnce() {
-  if (!poolFailoverEnabled()) return;
-  if (String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') return;
+  renewalState.lastTickAt = Date.now();
+  renewalState.leadMs = RENEW_LEAD_MS;
+  renewalState.maxLeadMs = RENEW_MAX_LEAD_MS;
+  if (!poolFailoverEnabled() || String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') {
+    renewalState.enabled = false;
+    return;
+  }
+  renewalState.enabled = true;
   try {
     const creds = await readPoolCredentials();
     const now = Date.now();
+    let checked = 0;
+    let refreshed = 0;
     for (const c of creds.values()) {
       if (!c.refresh || !(c.expiresAt > 0)) continue;
-      const lifetime = c.issuedAt > 0 && c.expiresAt > c.issuedAt ? c.expiresAt - c.issuedAt : 0;
-      const margin = Math.min(10 * 60_000, lifetime > 0 ? Math.floor(lifetime * 0.25) : 10 * 60_000);
+      const margin = renewalLeadFor(c);
       if (now + margin < c.expiresAt) continue;
       if (c.refreshExpiresAt > 0 && c.refreshExpiresAt <= now) continue;
-      await refreshPoolCredential(c, c.region);
+      checked += 1;
+      renewalState.lastAttemptAt = Date.now();
+      const out = await refreshPoolCredential(c, c.region);
+      if (out) {
+        refreshed += 1;
+        renewalState.lastSuccessAt = Date.now();
+        renewalState.failures = 0;
+        renewalState.lastErrorKind = '';
+      } else {
+        renewalState.failures += 1;
+        renewalState.lastErrorKind = refreshErrorKind.get('vault:' + String(c.uid)) || 'upstream';
+      }
     }
-  } catch { /* ignore */ }
+    renewalState.checked = checked;
+    renewalState.refreshed = refreshed;
+  } catch {
+    renewalState.failures += 1;
+    renewalState.lastErrorKind = 'network';
+  } finally {
+    renewalState.nextAttemptAt = Date.now() + POOL_REFRESH_INTERVAL_MS;
+  }
 }
 function startPoolRefreshTimer() {
   if (poolRefreshTimer) return;
-  if (!poolFailoverEnabled() || String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') return;
-  poolRefreshTimer = setInterval(() => { void maintainPoolCredentialsOnce(); }, 60_000);
+  if (!poolFailoverEnabled() || String(process.env.WORKBUDDY_ACCOUNT_VAULT_REFRESH || '') === '0') {
+    renewalState.enabled = false;
+    return;
+  }
+  renewalState.enabled = true;
+  renewalState.nextAttemptAt = Date.now() + POOL_REFRESH_INTERVAL_MS;
+  poolRefreshTimer = setInterval(() => { void maintainPoolCredentialsOnce(); }, POOL_REFRESH_INTERVAL_MS);
   try { poolRefreshTimer.unref?.(); } catch { /* ignore */ }
 }
 
@@ -9688,6 +9832,8 @@ async function rescueChannel11128(first, payload, conversationId, clientSignal, 
   if (is11128Response(attempt.res, attempt.parsed)) {
     attempt.channelRejected = true;
     attempt.channelAttempts = 1 + tried;
+    // 零隐私排障线索：固定词表命中次数 + 字段 + 行号，不含任何正文。
+    attempt.clue = channelRejectClue(payload);
   }
   return attempt;
 }
@@ -9699,6 +9845,7 @@ function channelAttemptMeta(attempt, up) {
     ...(attempt.channelRejected
       ? { channelRejected: true, channelAttempts: attempt.channelAttempts }
       : {}),
+    ...(attempt.clue ? { clue: attempt.clue } : {}),
   };
 }
 
@@ -10104,9 +10251,6 @@ const ANTHROPIC_FAST_MODEL = process.env.WORKBUDDY_ANTHROPIC_FAST_MODEL || 'glm-
  */
 const MODEL_1M_SUFFIX_RE = /\[1m\]$/i;
 
-/** Anthropic 的 1M 长上下文 beta 头值（`anthropic-beta: context-1m-2025-08-07`）。 */
-const LONG_CONTEXT_BETA = 'context-1m-2025-08-07';
-
 /**
  * 客户端原生模型名（别名）—— **封闭白名单**，不能靠"长得像"。
  *
@@ -10171,16 +10315,6 @@ function resolveAnthropicModel(requested) {
   });
 }
 
-/**
- * 客户端是否带了 Anthropic 的 1M 长上下文 beta 头（`context-1m-2025-08-07`）。
- *
- * Claude Code 在模型支持 `supports_1m_beta`、或换了别的客户端时会把这条头发过来；
- * 桥原本完全忽略 `anthropic-beta`，于是 `/v1/models` 只能报默认档（300K），
- * 客户端即使显式要 1M 也拿不到。
- *
- * `anthropic-beta` 既可以是一条头里逗号分隔，也可以重复多条 —— 两种都要认；
- * beta 名大小写不敏感。
- */
 /** Responses 侧（Codex 直连）。 */
 function resolveResponsesModel(requested) {
   return resolveRequestedModel(requested, {
@@ -10188,12 +10322,6 @@ function resolveResponsesModel(requested) {
     fastModel: RESPONSES_FAST_MODEL,
     protocol: 'responses',
   });
-}
-
-function hasLongContextBeta(req) {
-  const raw = req?.headers?.['anthropic-beta'];
-  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : []);
-  return list.some((v) => String(v).split(',').some((b) => b.trim().toLowerCase() === LONG_CONTEXT_BETA));
 }
 
 /**
@@ -12914,18 +13042,35 @@ const QUOTA_HISTORY_MAX_LINES = 4000;
  * 查 A、B 再回来时每个号都"和上一个不同"→ 每次轮询每个号都写一行，1 小时节流形同虚设。
  */
 const lastQuotaSnapshot = new Map(); // account → 上次成功写入的时间戳
+/**
+ * 账号池排序用的余额快照（仅内存）：key = `<region>:<uid>`，值 = `{ total, packages, at }`。
+ * `fetchQuota()` 每成功读到一次就更新；`/v1/quota/all` 会顺带把每个账号都刷一遍，
+ * 因此打开过控制台后，池内候选的排序就能按「临期积分优先 → 余额 → 到期时间」工作。
+ */
+const poolQuotaSnapshots = new Map();
 function quotaHistoryFile() {
   return process.env.WORKBUDDY_QUOTA_HISTORY_FILE
     || join(RUNTIME_DATA_DIR, 'quota-history.jsonl');
 }
 function recordQuotaSnapshot(quota, auth) {
+  const account = auth?.userId || auth?.uid || '';
+  const now = Date.now();
+  // 池排序快照不节流也不落盘：每次成功读到余额都刷新，供同请求换号时排序使用。
+  if (account && quota && typeof quota.total === 'number' && Number.isFinite(quota.total)) {
+    try {
+      const region = upstreamRegion(auth) === 'intl' ? 'global' : 'cn';
+      poolQuotaSnapshots.set(accountHealthKey(region, account), {
+        total: quota.total,
+        packages: Array.isArray(quota.packages) ? quota.packages : [],
+        at: now,
+      });
+    } catch { /* 排序快照失败不影响余额查询 */ }
+  }
   /*
    * 不限量账号（total < 0）没有可比较的余额数字。把 -1 写进历史，
    * 用量页的「账实核对」会拿 -1 当余额，算出一个虚假的差额。
    */
   if (!quota || typeof quota.total !== 'number' || quota.total < 0) return;
-  const account = auth?.userId || auth?.uid || '';
-  const now = Date.now();
   if (now - (lastQuotaSnapshot.get(account) || 0) < QUOTA_SNAPSHOT_INTERVAL_MS) return;
   const file = quotaHistoryFile();
   const line = JSON.stringify({
@@ -13076,6 +13221,7 @@ function recentRequests(limit = 50) {
     ...(typeof r.imageOmitted === 'number' ? { imageOmitted: r.imageOmitted } : {}),
     ...(typeof r.channelRejected === 'boolean' ? { channelRejected: r.channelRejected } : {}),
     ...(typeof r.channelAttempts === 'number' ? { channelAttempts: r.channelAttempts } : {}),
+    ...(typeof r.clue === 'string' && r.clue ? { clue: r.clue } : {}),
     ...(typeof r.failureKind === 'string' ? { failureKind: r.failureKind } : {}),
     ...(typeof r.retryable === 'boolean' ? { retryable: r.retryable } : {}),
     ...(typeof r.failureAction === 'string' ? { failureAction: r.failureAction } : {}),
@@ -16920,6 +17066,12 @@ async function handleRequest(req, res) {
         autoCheckin: requestScope.getStore()?.client === 'local'
           ? autoCheckinState
           : autoCheckinPublicView(),
+        /*
+         * 后台续期状态（仅时间戳 / 计数 / 错误类型，不含任何凭据内容）。
+         * 池换号关闭或 WORKBUDDY_ACCOUNT_VAULT_REFRESH=0 时 enabled=false。
+         * 给控制台、插件和 doctor 一个统一的可观测入口（差距收敛 P1-2）。
+         */
+        renewal: { ...renewalState },
       });
     }
 
@@ -17269,15 +17421,15 @@ async function handleRequest(req, res) {
       }
 
       /*
-       * 客户端显式要 1M（`anthropic-beta: context-1m-2025-08-07`）时，目录里
-       * 报的是该模型**真实上限**而不是官方默认档（多数是 300K）。
+       * 按模型上下文 / 输出预算（控制台「可用模型」与 dsh 插件面板共用同一份文件）。
+       * 每次输出目录时现读小文件，保证控制台改完立刻生效，不需要重启桥。
        *
-       * 为什么需要：Claude Code 只在模型"已识别 + 开了 1M"时才按 1M 规划会话，
-       * 而它的识别依据之一就是目录里的窗口。原先桥完全忽略 `anthropic-beta`，
-       * 于是即使客户端点名要 1M，拿到的仍是 300K —— 自动压缩提前触发。
-       * 只在有 beta 头时才换，默认视图的行为保持不变。
+       * 语义：
+       *   - context_window = 生效值：按模型自定义 > （全局覆盖 > 模型真实上限，即默认最大）
+       *   - context_window_auto = 不含按模型自定义的自动值（dsh 面板据此区分「自动 / 自定义」）
+       *   - max_output_tokens 保持官方输出上限；max_output_tokens_effective = 按模型输出预算（设了自定义才给）
        */
-      const longContext = hasLongContextBeta(req);
+      const budgets = readModelBudgets();
       // 促销是否生效按“现在”算，而不是目录抓取那一刻：夜间免费/折扣在
       // 23:00、08:00 切换时，只要客户端重新拉目录就能看到新价格。
       const promoNow = new Date();
@@ -17320,7 +17472,13 @@ async function handleRequest(req, res) {
           && Array.isArray(efforts) && efforts.includes(m.defaultReasoningEffort)
           ? m.defaultReasoningEffort
           : '';
-        const contextWindow = longContext ? maxContextWindowForModel(m) : contextWindowForModel(m);
+        const contextOverride = Number(budgets.contextWindowByModel[m.id]) || 0;
+        const autoContextWindow = autoContextWindowForModel(m);
+        const contextWindow = contextWindowForModel(m, contextOverride);
+        const outputOverride = Number(budgets.paramsByModel?.[m.id]?.maxTokens) || 0;
+        const effectiveOutput = outputOverride > 0
+          ? (m.maxOutput && outputOverride > m.maxOutput ? m.maxOutput : outputOverride)
+          : 0;
         return {
           id: m.id,
           object: 'model',
@@ -17335,14 +17493,17 @@ async function handleRequest(req, res) {
             : {}),
           ...(m.name ? { name: m.name } : {}),
           ...(contextWindow ? { context_window: contextWindow } : {}),
-          // 官方 GUI 的上下文档位（默认 + 可选）；dsh 只消费 context_window，
-          // 面板用这两个字段显示"默认 300K / 可选 300K·600K·1M"。
+          // 自动值（不含按模型自定义）；dsh 面板用它区分「自动 / 自定义」并显示自动档位。
+          ...(autoContextWindow ? { context_window_auto: autoContextWindow } : {}),
+          // 官方 GUI 的上下文档位（默认 + 可选）；上限 = 模型 maxInputTokens。
           ...(m.contextDefault ? { context_window_default: m.contextDefault } : {}),
           ...(Array.isArray(m.contextOptions) && m.contextOptions.length
             ? { context_window_options: m.contextOptions }
             : {}),
           ...(m.context ? { context_window_max: m.context } : {}),
           ...(m.maxOutput ? { max_output_tokens: m.maxOutput } : {}),
+          // 按模型输出预算（只有设了自定义才给；没给 = 跟随官方输出上限 max_output_tokens）。
+          ...(effectiveOutput > 0 ? { max_output_tokens_effective: effectiveOutput } : {}),
           // 兼容别名：不同客户端读不同的字段名（Claude Code 读 context_length /
           // max_input_tokens，Roo 读 max_tokens）。值与上一行保持同源，不另算一套。
           ...(contextWindow ? { context_length: contextWindow, max_input_tokens: contextWindow } : {}),
@@ -18092,6 +18253,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.clue) res.setHeader(CHANNEL_CLUE_HEADER, attempt.clue);
         if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           // 日志里绝不能出现上游凭据（见 redactSecrets 的注释）
@@ -18754,6 +18916,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.clue) res.setHeader(CHANNEL_CLUE_HEADER, attempt.clue);
         if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           const authFailure = upstreamAuthFailure(up, parsed);
@@ -19050,6 +19213,7 @@ if (url.pathname === '/v1/quota') {
         const parsed = attempt.parsed;
         const fallbackInfo = channelAttemptMeta(attempt, up);
         if (attempt.fallback) res.setHeader(CHANNEL_FALLBACK_HEADER, attempt.fallback);
+        if (attempt.clue) res.setHeader(CHANNEL_CLUE_HEADER, attempt.clue);
         if (attempt.failover && attempt.failover.attempts > 1) res.setHeader(FAILOVER_HEADER, String(attempt.failover.attempts));
         if (!up.ok) {
           log('upstream error (responses)', up.status, redactSecrets(text).slice(0, 300));

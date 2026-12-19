@@ -442,6 +442,7 @@ export const UsagePanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-usage"
       section="overview"
       title={t('用量与消耗分析', 'Usage & Analytics')}
       subtitle={t('本地账本元数据趋势、Token 构成与模型成本归因（不含任何对话内容）', 'Local ledger trends, token mix & per-model attribution (no conversation content)')}

@@ -127,6 +127,7 @@ function isolatedEnv(home, upstreamBase, extra = {}) {
     'WORKBUDDY_CREDENTIAL_DIR', 'WORKBUDDY_CREDENTIAL_KEY', 'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_CREDENTIAL_SOURCE',
     'WORKBUDDY_RATE_LIMIT_WINDOW_MS', 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 'WORKBUDDY_AUTO_CHECKIN', 'WORKBUDDY_ACCOUNT_ARCHIVE',
     'WORKBUDDY_ACCOUNT_VAULT_REFRESH', 'WORKBUDDY_FAILOVER_GAP_MS', 'WORKBUDDY_FAILOVER_MAX_HOPS', 'WORKBUDDY_SKIP_MODEL_PREFLIGHT', 'WORKBUDDY_FORCE_COLOR',
+    'WORKBUDDY_RENEW_LEAD_MS', 'WORKBUDDY_RENEW_MAX_LEAD_MS',
     'WORKBUDDY_5XX_RETRY', 'WORKBUDDY_5XX_RETRY_DELAY_MS', 'WORKBUDDY_TRANSPORT_RETRY_MS',
     'WORKBUDDY_BILLING_BASE',
   ]) delete inherited[k];
@@ -209,6 +210,8 @@ test('透明换号：主账号遇到 429/6004 → 同请求内换到同区第二
     const r = await chat(bridge.baseUrl);
     const bodyText = await r.text();
     assert.equal(r.status, 200, `429 应触发同请求内换号并最终 200；实际 ${r.status}: ${bodyText.slice(0, 300)}\n${bridge.out().slice(-1200)}`);
+    const hDisabled = await healthOf(bridge.baseUrl);
+    assert.equal(hDisabled.renewal?.enabled, false, 'WORKBUDDY_ACCOUNT_VAULT_REFRESH=0 时续期状态必须如实为关闭');
     assert.ok(upstream.chatSeen.length >= 2, `应至少两次上游尝试，实际 ${JSON.stringify(upstream.chatSeen.map(x => x.who))}`);
     assert.equal(upstream.chatSeen[0].who, 'a1', '先打主账号');
     assert.equal(upstream.chatSeen[1].who, 'a2', '换到同区第二账号（不能先跨区选国际版）');
@@ -402,6 +405,37 @@ test('/v1/quota/all：成功读到正余额 → 清掉旧的 out-of-credit / cre
     const hs = await healthStoreOf(bridge.baseUrl);
     assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a1.uid)), undefined, '正余额反证旧耗尽结论，应清除');
     assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a2.uid))?.outcome, 'credential-rejected', '余额 401 无成功证据，不能清吊销结论');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('/health.renewal：开启池续期时暴露配置与状态，不含任何凭据', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-renewal-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: 'ok' } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3',
+    WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '1',
+    WORKBUDDY_RENEW_LEAD_MS: '300000',
+    WORKBUDDY_RENEW_MAX_LEAD_MS: '432000000',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await fetch(`${bridge.baseUrl}/health`, { headers: authHdr, signal: AbortSignal.timeout(8000) });
+    const text = await r.text();
+    const body = JSON.parse(text);
+    assert.equal(r.status, 200);
+    const rn = body.renewal;
+    assert.ok(rn && typeof rn === 'object', '/health 应包含 renewal 状态：' + text.slice(0, 300));
+    assert.equal(rn.enabled, true, '开启池续期时 renewal.enabled 应为 true');
+    assert.equal(rn.leadMs, 300000, 'leadMs 应反映 WORKBUDDY_RENEW_LEAD_MS');
+    assert.equal(rn.maxLeadMs, 432000000, 'maxLeadMs 应反映 WORKBUDDY_RENEW_MAX_LEAD_MS');
+    assert.ok(Number(rn.nextAttemptAt) > Date.now(), 'nextAttemptAt 应指向下一次心跳');
+    assert.equal(rn.failures, 0);
+    for (const secret of [accounts.a1.token, accounts.a2.token, 'r-' + accounts.a1.uid, 'r-' + accounts.a2.uid]) {
+      assert.ok(!text.includes(secret), 'renewal 响应不得包含任何令牌/refresh token');
+    }
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });
 

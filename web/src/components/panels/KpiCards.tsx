@@ -10,7 +10,7 @@ import {
   User,
 } from 'lucide-react';
 import { useConsole } from '../../context/ConsoleContext';
-import { fmtDateTime, fmtDuration, fmtUptime } from '../../lib/api';
+import { fmtClock, fmtDateTime, fmtDuration, fmtUptime } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 
 export const KpiCards: React.FC = () => {
@@ -104,9 +104,17 @@ export const KpiCards: React.FC = () => {
   const srcLabel = (b?.auth?.source || b?.credentialSource) === 'plugin'
     ? t('插件凭据', 'plugin')
     : t('桌面端凭据', 'desktop');
-  const tokenNote = Number.isFinite(expMs)
+  const renewal = b?.renewal;
+  const renewalNote = renewal?.enabled
+    ? renewal.lastErrorKind
+      ? t(` · 自动续期失败（${renewal.lastErrorKind}）`, ` · auto-renew failed (${renewal.lastErrorKind})`)
+      : renewal.lastSuccessAt
+        ? t(` · 自动续期 ${fmtClock(new Date(renewal.lastSuccessAt))}`, ` · auto-renewed ${fmtClock(new Date(renewal.lastSuccessAt))}`)
+        : t(' · 自动续期待首次', ' · auto-renew pending')
+    : '';
+  const tokenNote = (Number.isFinite(expMs)
     ? `${t('至', 'Until')} ${fmtDateTime(expMs)} · ${srcLabel}`
-    : t('无有效凭据', 'No active credential');
+    : t('无有效凭据', 'No active credential')) + renewalNote;
 
   // 4. Models
   const modelsVal = mList ? String(mList.length) : b?.catalogSize != null ? String(b.catalogSize) : '—';

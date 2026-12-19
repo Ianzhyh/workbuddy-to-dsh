@@ -3,6 +3,7 @@
 > 2026-12-18 · 上游依据：`docs/PLAN-gap-closure-2026-12-18.md`、`docs/DESIGN-core-guardrails-2026-12-18.md`。
 > 本文件只排「现在就能动手的」：把 P0 拆成带文件 / 行号 / 用例 / 验收命令的步骤；后续批次只给入口，开工前另出细案。
 > **状态（2026-12-18 晚）：B1（P0-1 + P0-2）已实现并通过 `npm run release:check`**（lib 329/329、bridge 449/449、plugin 424 pass / 0 fail / 9 skipped）。B2 起仍为待办。
+> **状态（2026-12-19）：B3 的桥侧三项（P1-1 / P1-2 / P3-1）已实现**：`rankPoolCandidates` 候选排序 + 内存余额快照、`WORKBUDDY_RENEW_LEAD_MS` / `WORKBUDDY_RENEW_MAX_LEAD_MS` 与 `/health.renewal`、`X-WorkBuddy-11128-Clue` 零隐私线索；`release:check` 全绿（lib 349 / bridge 455 / plugin 460 项 451 过 9 skip）。B2 的实测、B4（P2-1 / P2-2 / P3-3）仍待办。
 > 原计划行号以 2026-12-18 的 `bridge/workbuddy-bridge.mjs`（18727 行）为准。
 
 ## 0. 批次与出口条件

@@ -283,8 +283,9 @@ export function toDirectory(catalog, options = {}) {
         id: m.id,
         name: String(m.name || m.id),
         contextWindow: effectiveContextWindow(m, options.contextWindows?.[m.id]) || null,
-        // 桥目录里的「自动」值（官方默认，或 .env 的全局覆盖），不受面板每模型偏好影响
-        contextWindowAuto: Number(m.context_window || 0) || null,
+        // 桥目录里的「自动」值（默认最大，或 .env 的全局覆盖），不含按模型自定义。
+        // 新桥给 context_window_auto（自动值），旧桥退回 context_window。
+        contextWindowAuto: Number(m.context_window_auto || m.context_window || 0) || null,
         maxTokens: Number(m.max_output_tokens || 0) || null,
         // 官方 GUI 的上下文档位：默认预算 / 可选档 / 模型上限
         contextWindowDefault: Number(m.context_window_default || 0) || null,

@@ -97,6 +97,7 @@ const child = spawn(process.execPath, [BRIDGE], {
     WORKBUDDY_CREDENTIAL_DIR: join(dir, 'credentials'),
     CODEBUDDY_ENDPOINT: `http://127.0.0.1:${upstream.address().port}`,
     WORKBUDDY_USAGE_FILE: usageFile,
+    DSH_HOME: join(dir, 'dsh'),
     WORKBUDDY_AUTO_CHECKIN: '0',
     WORKBUDDY_LOG: '0',
     // 默认模型与客户端别名各给一个固定值，便于断言
@@ -268,7 +269,7 @@ test('max_tokens 超过模型上限：按该模型能力收敛（上游会直接
   assert.equal(lastUpstreamBody?.max_tokens, 128000, '应收敛到模型的输出上限');
 });
 
-test('/v1/models：默认报官方默认档；带 context-1m beta 头时报模型真实上限', async () => {
+test('/v1/models：默认报模型真实上限（1M），官方默认档保留在 context_window_default', async () => {
   const models = async (headers = {}) => {
     const res = await fetch(`${BASE}/v1/models?all=1`, { headers: { 'x-api-key': TOKEN, ...headers } });
     assert.equal(res.status, 200);
@@ -276,11 +277,13 @@ test('/v1/models：默认报官方默认档；带 context-1m beta 头时报模�
     return body.data.find((m) => m.id === 'deepseek-v4.1-flash');
   };
   const plain = await models();
-  assert.equal(plain.context_window, 300000, '默认口径不变（官方默认档 300K）');
+  assert.equal(plain.context_window, 1000000, '默认最大：不设自定义就报模型真实上限');
+  assert.equal(plain.context_window_default, 300000, '官方默认档仍保留');
+  assert.equal(plain.context_window_auto, 1000000);
   const beta = await models({ 'anthropic-beta': 'interleaved-thinking-2025-05-14, CONTEXT-1M-2025-08-07' });
-  assert.equal(beta.context_window, 1000000, '客户端显式要 1M 时按模型真实上限声明');
+  assert.equal(beta.context_window, 1000000, '带 1M beta 头同样是真实上限');
   const unrelated = await models({ 'anthropic-beta': 'some-unknown-beta-2026' });
-  assert.equal(unrelated.context_window, 300000, '无关的 beta 头不能顺带放大窗口');
+  assert.equal(unrelated.context_window, 1000000, '无关的 beta 头不影响默认上限');
 });
 
 test('usage 补 cache 字段：Claude Code 的上下文占用条会读它们', async () => {  const res = await post({

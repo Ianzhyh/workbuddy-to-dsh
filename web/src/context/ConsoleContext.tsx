@@ -48,6 +48,9 @@ export interface ConsoleContextValue {
   toggleTheme: () => void;
   accent: AccentId;
   setAccent: (a: AccentId) => void;
+  /** 舒适阅读模式（更大字号 / 行距 / 卡片留白，偏好落在 localStorage） */
+  comfort: boolean;
+  toggleComfort: () => void;
 
   // Global feedback
   actionMsg: ToastMessage;
@@ -146,6 +149,22 @@ function withViewTransition(mutate: () => void) {
   }
 }
 
+const NAV_TAB_IDS: NavTab[] = ['all', 'overview', 'models', 'playground', 'clients', 'import', 'settings'];
+
+/** 从 URL hash（`#tab=models`）读当前页签；没有或不认识则返回 null。 */
+function tabFromHash(hash: string): NavTab | null {
+  const m = /(?:^|[#&?])tab=([a-z]+)/.exec(hash || '');
+  if (!m) return null;
+  return NAV_TAB_IDS.includes(m[1] as NavTab) ? (m[1] as NavTab) : null;
+}
+
+function initialTab(): NavTab {
+  const fromHash = tabFromHash(window.location.hash);
+  if (fromHash) return fromHash;
+  const saved = lsGet('wb.tab') as NavTab;
+  return NAV_TAB_IDS.includes(saved) ? saved : 'all';
+}
+
 export const ACCENT_PRESETS: Array<{ id: AccentId; swatch: string; zh: string; en: string }> = [
   { id: 'blue', swatch: '#007aff', zh: '系统蓝（默认）', en: 'System Blue' },
   { id: 'violet', swatch: '#af52de', zh: '紫罗兰', en: 'Purple' },
@@ -157,7 +176,7 @@ export const ACCENT_PRESETS: Array<{ id: AccentId; swatch: string; zh: string; e
 export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { en, t, tu } = useI18n();
 
-  const [activeTab, setActiveTabState] = useState<NavTab>('all');
+  const [activeTab, setActiveTabState] = useState<NavTab>(initialTab);
   const [theme, setThemeState] = useState<Theme>(() => {
     const saved = lsGet('wb.theme');
     if (saved === 'light' || saved === 'dark') return saved;
@@ -167,6 +186,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const saved = lsGet('wb.accent') as AccentId;
     return ACCENT_PRESETS.some((p) => p.id === saved) ? saved : 'blue';
   });
+  const [comfort, setComfort] = useState<boolean>(() => lsGet('wb.comfort') !== '0');
 
   const [actionMsg, setActionMsg] = useState<ToastMessage>({ text: '', tone: '' });
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
@@ -219,6 +239,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [refreshingAll, setRefreshingAll] = useState(false);
 
   // Refs for stable polling without recreating timers
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const overviewRef = useRef(overview);
   overviewRef.current = overview;
   const modelsRef = useRef(models);
@@ -282,6 +304,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     else document.documentElement.setAttribute('data-accent', accent);
   }, [accent]);
 
+  useEffect(() => {
+    document.documentElement.setAttribute('data-comfort', comfort ? '1' : '0');
+  }, [comfort]);
+
   const setAccent = useCallback((next: AccentId) => {
     lsSet('wb.accent', next);
     withViewTransition(() => {
@@ -291,9 +317,41 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   }, []);
 
+  const toggleComfort = useCallback(() => {
+    setComfort((prev) => {
+      const next = !prev;
+      lsSet('wb.comfort', next ? '1' : '0');
+      return next;
+    });
+  }, []);
+
   const setActiveTab = useCallback((tab: NavTab) => {
     setActiveTabState(tab);
+    lsSet('wb.tab', tab);
+    try {
+      const nextHash = `#tab=${tab}`;
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', nextHash);
+      }
+    } catch { /* file:// 或受限环境忽略 */ }
     if (window.scrollY > 8) window.scrollTo({ top: 0 });
+  }, []);
+
+  // 浏览器前进 / 后退或手动改 hash 时同步页签
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const next = tabFromHash(window.location.hash);
+      if (next) {
+        lsSet('wb.tab', next);
+        setActiveTabState(next);
+      }
+    };
+    window.addEventListener('popstate', syncFromUrl);
+    window.addEventListener('hashchange', syncFromUrl);
+    return () => {
+      window.removeEventListener('popstate', syncFromUrl);
+      window.removeEventListener('hashchange', syncFromUrl);
+    };
   }, []);
 
   const setProbeMeta = useCallback((updatedAt: number | null, lastRun?: { scope?: string; count?: number; at?: number } | null) => {
@@ -668,13 +726,19 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     const pollers: Array<{ every: number; run: () => void }> = [
-      { every: 2_000, run: () => void pollIdentity() },
+      // 身份轮询只负责发现「账号/桥被外部切换」；5 秒足够及时，也避免空闲页面每 2 秒打一次。
+      { every: 5_000, run: () => void pollIdentity() },
       { every: 15_000, run: () => void loadLimits() },
       { every: 20_000, run: () => {
         void loadOverview();
-        void loadModels();
-        void loadUsage({ force: true });
-        if (!reqPauseRef.current) void loadRequests();
+        const tab = activeTabRef.current;
+        // 只刷新当前页签看得到的数据：不在模型页时目录没必要每 20 秒重拉一遍，
+        // 不在概览/全部面板时也不去重算用量与请求表。
+        if (tab === 'all' || tab === 'overview') {
+          void loadUsage({ force: true });
+          if (!reqPauseRef.current) void loadRequests();
+        }
+        if (tab === 'all' || tab === 'models') void loadModels();
       } },
       { every: 60_000, run: () => void loadAccounts() },
       { every: 300_000, run: () => void loadCheckinAccounts() },
@@ -738,9 +802,19 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       `- ${t('控制台', 'Console')} v${c?.version || '?'} · Node ${c?.node || '?'}`,
       `- ${t('桥', 'Bridge')}：${b?.endpoint || '—'}（PID ${b?.pid ?? '—'} / ${t('运行', 'Uptime')} ${fmtUptime(b?.uptimeMs, en)} / ${t('目录', 'Catalog')} ${b?.catalogSize ?? '—'}）`,
       `- ${t('桥状态', 'Bridge status')}：${bridgeState}${errSuffix}`,
+    ];
+    if (b?.renewal?.enabled) {
+      const rn = b.renewal;
+      lines.push(
+        `- ${t('凭据自动续期', 'Credential auto-renew')}：${rn.lastSuccessAt ? fmtClock(new Date(rn.lastSuccessAt)) : t('待首次', 'pending')}`
+        + ` · ${t('失败', 'failures')} ${rn.failures || 0}${rn.lastErrorKind ? ` (${rn.lastErrorKind})` : ''}`
+        + ` · ${t('提前量上限', 'max lead')} ${fmtDuration(rn.maxLeadMs, en)}`,
+      );
+    }
+    lines.push(
       '',
       t('## 账号与凭据', '## Account & Credentials'),
-    ];
+    );
 
     if (active) {
       const uidPart = active.userId ? `（uid ${active.userId.slice(0, 8)}…）` : '';
@@ -822,6 +896,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         toggleTheme,
         accent,
         setAccent,
+        comfort,
+        toggleComfort,
         actionMsg,
         setMsg,
         liveAnnouncement,

@@ -70,10 +70,13 @@ copy .env.example .env
 |---|---|---|
 | `DASHBOARD_PORT` | `8792` | 控制台端口 |
 | `DASHBOARD_AUTO_START_BRIDGE` | `1` | 控制台启动时自动拉起桥（"双击即用"的关键）。设为 `0` 则改为手动点「启动桥服务」 |
-| `DASHBOARD_IDLE_EXIT_MS` | 插件拉起时 `600000`；手动启动 `0` | 控制台闲置多久自动退出（毫秒，`0` = 不退出）。计活动只看页面/数据请求：插件探活（`/`、`/api/version`）不算，页面打开期间每 2 秒的身份轮询会保活。闲置退出后，面板取数或 `workbuddy console` 会自动拉起 |
+| `DASHBOARD_IDLE_EXIT_MS` | 插件拉起时 `600000`；手动启动 `0` | 控制台闲置多久自动退出（毫秒，`0` = 不退出）。计活动只看页面/数据请求：插件探活（`/`、`/api/version`）不算，页面打开期间每 5 秒的身份轮询会保活。闲置退出后，面板取数或 `workbuddy console` 会自动拉起 |
 | `WORKBUDDY_ACCOUNT_FAILOVER_AFTER` | `0`（关闭） | Web 控制台的自动切号：开启后，账号用量上限（上游 `6004` / `14018`）**一次就切**（重置在数小时后，等 N 次没有意义）；其它瞬时 429 仍需同一账号同一模型在统计窗口内达到 N 次。按「账号」页顺序切到下一个可用桌面账号（写 `.state.json` 并重启桥）。只对桌面来源生效；同一账号的多份登录快照**不算**下一个账号。会切换钱包，默认关闭。dsh 插件用户请改用插件配置 `accountFailoverAfter`，不要两边同时开 |
-| `WORKBUDDY_ACCOUNT_VAULT_REFRESH` | 启用（仅当 `WORKBUDDY_ACCOUNT_FAILOVER_AFTER>0`） | `0` = 关闭账号池成员的凭据保险箱后台续期（默认开启：到期前 `min(10 分钟, 剩余寿命×25%)` 主动用 `X-Refresh-Token` 为每个成员续期一次，轮换后的令牌加密写入 `账号数据目录/account-vault/<region>/<hash>.cred`；桌面 `.info` 文件只读不改）。凭据保险箱同时用于「账号消失」兜底与同请求内透明换号 |
+| `WORKBUDDY_ACCOUNT_VAULT_REFRESH` | 启用（仅当 `WORKBUDDY_ACCOUNT_FAILOVER_AFTER>0`） | `0` = 关闭账号池成员的凭据保险箱后台续期（默认开启：到期前 `min(WORKBUDDY_RENEW_MAX_LEAD_MS, 剩余寿命×25%)` 主动用 `X-Refresh-Token` 为每个成员续期一次，轮换后的令牌加密写入 `账号数据目录/account-vault/<region>/<hash>.cred`；桌面 `.info` 文件只读不改）。凭据保险箱同时用于「账号消失」兜底与同请求内透明换号 |
+| `WORKBUDDY_RENEW_LEAD_MS` | `600000` | 池凭据后台续期的兜底提前量（毫秒）：凭据寿命未知时使用；默认 10 分钟 |
+| `WORKBUDDY_RENEW_MAX_LEAD_MS` | `600000` | 池凭据后台续期提前量上限（毫秒）：实际提前量 = `min(本值, 寿命×25%)`；默认保持 10 分钟，调到 `432000000` 即 5 天。`/health.renewal` 暴露最近成功/失败与下次心跳（不含令牌） |
 | `WORKBUDDY_FAILOVER_GAP_MS` | `400` | 同请求内透明换号时，两次上游尝试之间的间隔毫秒（可被客户端取消立即打断）。防止零间隔连撞所有候选账号的用量上限 |
+| `WORKBUDDY_FAILOVER_MAX_HOPS` | `2` | 单请求内最多换号次数（`0`–`4`，不含首次请求）。`0` = 只发一次；只在开启账号池换号时生效 |
 | `WORKBUDDY_RATE_LIMIT_WINDOW_MS` | `600000` | 429 统计的**滑动窗口**（毫秒，最小 1000）。计数按时间戳过滤：窗口外的旧 429 会自动过期，不会无限累计。一般不用改；自动化测试会压到秒级 |
 | `WORKBUDDY_QUOTA_TTL_MS` | `60000` | 积分余额的缓存时长。总览每 20 秒轮询一次，而积分要打上游计费网关；调小可更快反映余额变化（如签到后），代价是更频繁的上游查询 |
 | `WORKBUDDY_QUOTA_SNAPSHOT_MS` | `3600000` | 余额快照采集间隔（毫秒）。用量页「账实差额」用首尾快照对比本地账本；`0` = 每次读到余额都记一条（只建议测试用） |
@@ -97,7 +100,7 @@ copy .env.example .env
 | `WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION` | 自动探测 | 手动覆盖桌面端 / 内置 CLI 版本；探测不到、或要做身份 A/B 时用 |
 | `WORKBUDDY_AUTH_FILE` | 自动定位 | 登录文件绝对路径。**多账号时务必显式指定** |
 | `WORKBUDDY_AUTH_DIR` | 平台默认 | 登录文件所在目录，仅在目录被移动时需要 |
-| `WORKBUDDY_CONTEXT_WINDOW` | 官方默认（多为 300000） | dsh 的上下文容量按模型解析。**推荐在插件「模型 → 详情 → 上下文窗口（Token）」里按模型单独调**（输入/输出改完自动保存；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算；留空 = 自动，优先于本变量）；本变量作为面板选择「自动」时的桥端默认值，也用于不使用面板的其它 OpenAI 客户端。可钉到 `600000` / `1000000`（不超过模型上限）；不设置则用 `/v3/config` 的 `contextWindow.defaultLength` |
+| `WORKBUDDY_CONTEXT_WINDOW` | 模型真实上限（自动 = 最高） | 上下文容量按模型解析。**推荐在控制台「可用模型 → 详情」或 dsh 面板「模型 → 详情」里按模型单独调**（输入上下文 / 输出上限改完自动保存，与所有客户端共用同一份 `<DSH_HOME>/workbuddy-model-prefs.json`；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算；留空 = 自动，优先于本变量）；本变量作为全局默认覆盖，也用于不使用面板的其它 OpenAI 客户端。可钉到 `600000` / `1000000`（不超过模型上限）；不设置则取模型上限（`maxInputTokens`），官方默认档仍保留在 `context_window_default` 字段 |
 
 ### 插件登录（第二条凭据来源）
 

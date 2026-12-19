@@ -239,6 +239,62 @@ export function rankAccounts(accounts, { now = Date.now(), excludeUid = '' } = {
 }
 
 /**
+ * 账号池候选排序（桥在开启池换号时用，差距收敛 P1-1）。
+ *
+ * 与 {@link rankAccounts} 的区别：这里的输入是**已经完成准入过滤**的池候选
+ * （桥内已按同区、未出池、未过期筛过），只需要决定「先试谁」；余额快照来自
+ * `/v1/quota` 与 `/v1/quota/all` 的内存缓存，没有快照的账号不因此被排到最后。
+ *
+ * 排序键（从左到右，前一项分不出胜负才看下一项）：
+ *   1. 健康结论为 ok / 无记录优先于其它未出池记录；
+ *   2. 3 天内临期积分：有临期的优先；都临期时更早到期的优先，再比临期数量（多者优先）；
+ *   3. 总余额：**双方都有读数时**余额高者优先（`total < 0` 视为不限量；没读数不参与比较，
+ *      也不因此被排到最后）；
+ *   4. 凭据更晚过期优先；
+ *   5. 原始顺序（手动顺序），保证可复现。
+ *
+ * @param {any[]} candidates 每项 `{ uid?, expiresAt?, health?, quota?, c? }`；`c` 为桥内层凭据
+ * @param {{ now?: number }} [options]
+ * @returns {any[]} 新数组（不修改入参）
+ */
+export function rankPoolCandidates(candidates, { now = Date.now() } = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  const keyed = list.map((cand, index) => {
+    const inner = cand && cand.c && typeof cand.c === 'object' ? cand.c : (cand || {});
+    const q = cand && cand.quota && typeof cand.quota === 'object' ? cand.quota : null;
+    const credits = q ? expiringCredits(q.packages, now) : { expiring: 0, earliestExpiry: 0, total: 0, known: false };
+    const rawTotal = q ? Number(q.total) : NaN;
+    const unlimited = Number.isFinite(rawTotal) && rawTotal < 0;
+    const totalKnown = Boolean(q) && (unlimited || Number.isFinite(rawTotal));
+    const outcome = String(cand?.health?.outcome || '');
+    return {
+      cand,
+      index,
+      healthy: !outcome || outcome === 'ok',
+      expiring: Number(credits.expiring) || 0,
+      earliestExpiry: Number(credits.earliestExpiry) || Infinity,
+      totalKnown,
+      total: unlimited ? Infinity : (Number.isFinite(rawTotal) ? rawTotal : 0),
+      expiresAt: Number(cand?.expiresAt ?? inner.expiresAt) || 0,
+    };
+  });
+  keyed.sort((x, y) => {
+    if (x.healthy !== y.healthy) return x.healthy ? -1 : 1;
+    const xExp = x.expiring > 0;
+    const yExp = y.expiring > 0;
+    if (xExp !== yExp) return xExp ? -1 : 1;
+    if (xExp && yExp) {
+      if (x.earliestExpiry !== y.earliestExpiry) return x.earliestExpiry - y.earliestExpiry;
+      if (x.expiring !== y.expiring) return y.expiring - x.expiring;
+    }
+    if (x.totalKnown && y.totalKnown && x.total !== y.total) return y.total - x.total;
+    if (x.expiresAt !== y.expiresAt) return y.expiresAt - x.expiresAt;
+    return x.index - y.index;
+  });
+  return keyed.map((x) => x.cand);
+}
+
+/**
  * 切号时挑目标 —— **带降级**的入口，切号路径应当调它而不是 {@link rankAccounts}。
  *
  * ## 为什么不能直接用 rankAccounts

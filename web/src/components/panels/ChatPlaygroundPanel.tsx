@@ -437,6 +437,7 @@ export const ChatPlaygroundPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-chat"
       section="playground"
       title={t('对话测试', 'Chat playground')}
       subtitle={t('端到端多轮流式对话验证与实时桥日志终端', 'End-to-end multi-turn streaming chat test & live bridge log viewer')}

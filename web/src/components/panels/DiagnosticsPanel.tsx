@@ -20,6 +20,7 @@ export const DiagnosticsPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-diagnostics"
       section="playground"
       title={t('环境诊断', 'Environment diagnostics')}
       subtitle={t('按严重度排序：红色项不解决，模型在选择器里就不会出现', 'Ordered by priority: resolve red items so models appear in selectors')}

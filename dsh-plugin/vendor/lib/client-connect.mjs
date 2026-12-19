@@ -33,6 +33,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import config, { hardenTokenFile } from '../config.mjs';
 import { bridgeHealth, bridgeModels } from './diagnostics.mjs';
+import { readModelPrefs as readSharedModelPrefs } from './model-prefs.mjs';
 
 /**
  * 模块加载时记下的家目录。**只作为兜底** —— 真正算路径时要用调用那一刻的
@@ -693,29 +694,29 @@ function setPathNull(obj, path) {
 }
 
 /**
- * dsh 面板里按模型设置的上下文窗口。
- *
- * 面板改的是 dsh 侧的容量（`<DSH_HOME>/workbuddy-model-prefs.json` 的
- * `contextWindowByModel`），但**外部客户端也该拿到同一个数字** —— Claude Code
- * 不读 `/v1/models`，它的窗口只能靠 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 告诉。
+ * 按模型设置的上下文预算（`<DSH_HOME>/workbuddy-model-prefs.json` 的
+ * `contextWindowByModel`）。dsh 面板与控制台「可用模型」写的是同一份；
+ * 外部客户端也该拿到同一个数字 —— Claude Code 不读 `/v1/models`，
+ * 窗口只能靠 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 告诉。
  * 读不到 / 没有这一项 → 返回 0（调用方退回桥目录里的值）。
  */
 export function readModelContextOverride(modelId) {
   if (!modelId) return 0;
-  const paths = [
-    join(config.dsh.home, 'workbuddy-model-prefs.json'),
-    // 旧位置：插件目录里的 .model-prefs.json（插件形态装在 dsh-plugin/ 下）
-    join(config.paths.root, 'dsh-plugin', '.model-prefs.json'),
-  ];
-  for (const file of paths) {
-    try {
-      const raw = JSON.parse(readFileSync(file, 'utf8'));
-      const byModel = raw && typeof raw.contextWindowByModel === 'object' ? raw.contextWindowByModel : null;
-      const value = Number(byModel && byModel[modelId]);
-      if (Number.isFinite(value) && value > 0) return value;
-    } catch { /* 没有 / 读不动 / 格式不对：试下一个位置 */ }
-  }
-  return 0;
+  try {
+    const prefs = readSharedModelPrefs();
+    const value = Number(prefs?.contextWindowByModel?.[modelId]);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch { return 0; }
+}
+
+/** 按模型设置的输出预算（`paramsByModel[id].maxTokens`）；0 = 未设置。 */
+export function readModelOutputOverride(modelId) {
+  if (!modelId) return 0;
+  try {
+    const prefs = readSharedModelPrefs();
+    const value = Number(prefs?.paramsByModel?.[modelId]?.maxTokens);
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+  } catch { return 0; }
 }
 
 /**
@@ -758,6 +759,34 @@ function claudeSelectionWindow(base, models) {
   return Number.isFinite(min) ? min : 0;
 }
 
+/**
+ * Claude Code 该写的输出上限（`CLAUDE_CODE_MAX_OUTPUT_TOKENS`）。
+ *
+ * 与上下文同一口径：没设自定义 = 官方输出上限（默认最大）；设了自定义 =
+ * 自定义值但不超过官方上限。`maxOutputCap` 是官方上限（存在时优先用它），
+ * `maxOutput` 是生效值（可能是自定义后的）。
+ */
+export function claudeOutputWindow(base, modelId) {
+  const meta = base?.catalogById?.get(modelId) || null;
+  if (!meta) return 0;
+  const cap = Number(meta.maxOutputCap) || Number(meta.maxOutput) || 0;
+  if (!cap) return 0;
+  const override = readModelOutputOverride(modelId);
+  return Math.min(override || cap, cap);
+}
+
+/** 多模型时输出上限取所选模型里最小的已知值；任一未知返回 0（不写）。 */
+function claudeSelectionOutputWindow(base, models) {
+  if (!Array.isArray(models) || !models.length) return 0;
+  let min = Infinity;
+  for (const m of models) {
+    const w = claudeOutputWindow(base, m.id);
+    if (w <= 0) return 0;
+    if (w < min) min = w;
+  }
+  return Number.isFinite(min) ? min : 0;
+}
+
 /** 段落合并：Claude Code 的 `~/.claude/settings.json`。 */
 function mergeClaude(text, ctx) {
   const models = Array.isArray(ctx.models) ? ctx.models : [];
@@ -791,6 +820,15 @@ function mergeClaude(text, ctx) {
      * 无法验证的窗口规划上下文。
      */
     patch['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS'] = ctx.contextWindowFallback;
+  }
+  /*
+   * 输出上限：默认给官方输出上限（「自动 = 最高」），按模型自定义后给自定义值；
+   * 目录未知时不写（旧记录里的键按同样规则还原）。
+   */
+  const outputWindow = Number(ctx.outputWindow) || 0;
+  if (outputWindow > 0) patch['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = String(outputWindow);
+  else if (ctx.outputWindowFallback !== undefined) {
+    patch['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = ctx.outputWindowFallback;
   }
   /*
    * 后台任务模型：Claude Code 的标题生成 / 文件摘要会发 haiku 类的请求，桥侧
@@ -1532,10 +1570,16 @@ export function planClient(id, ctx, opts = {}) {
   let planCtx = ctx;
   if (client.id === 'claude' && hasRecord) {
     const oldPaths = applied.restore?.jsonPaths || {};
+    const fallback = {};
     if (Object.prototype.hasOwnProperty.call(oldPaths, 'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS')
       && !(Number(ctx.contextWindow) > 0)) {
-      planCtx = { ...ctx, contextWindowFallback: oldPaths['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS'] };
+      fallback.contextWindowFallback = oldPaths['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS'];
     }
+    if (Object.prototype.hasOwnProperty.call(oldPaths, 'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS')
+      && !(Number(ctx.outputWindow) > 0)) {
+      fallback.outputWindowFallback = oldPaths['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS'];
+    }
+    if (Object.keys(fallback).length) planCtx = { ...ctx, ...fallback };
   }
   const r = planWithCatalog(client, text, planCtx);
   if (r.error) return { id, label: client.label, path, exists, error: r.error };
@@ -1666,25 +1710,44 @@ export async function buildConnectBase() {
   const featured = new Set(health.body?.models || []);
   const all = catalog.models || [];
   const catalogById = new Map();
+  /*
+   * 按模型上下文 / 输出预算（与 dsh 插件面板、控制台「可用模型」共用同一份文件）。
+   * 新桥已经在 /v1/models 里给出生效值；这里仍读一次偏好，兼容旧桥并区分
+   * 「官方输出上限」与「自定义后的生效输出」。
+   */
+  let sharedPrefs = null;
+  try { sharedPrefs = readSharedModelPrefs(); } catch { sharedPrefs = null; }
+  const contextOverrides = sharedPrefs?.contextWindowByModel || {};
+  const paramsByModel = sharedPrefs?.paramsByModel || {};
   for (const m of all) {
     if (!m || typeof m.id !== 'string') continue;
+    const rawContext = Number(m.context_window) || 0;
+    /*
+     * 模型真实上限：`context_window_max` / 可选档 / 官方默认 / 当前值取最大。
+     * Claude Code 不读 /v1/models，它的窗口只能靠 CLAUDE_CODE_MAX_CONTEXT_TOKENS 告诉。
+     */
+    const contextMax = Math.max(
+      Number(m.context_window_max) || 0,
+      ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
+      Number(m.context_window_default) || 0,
+      rawContext,
+    );
+    const contextOverride = Number(contextOverrides[m.id]) || 0;
+    const context = contextOverride > 0
+      ? (contextMax && contextOverride > contextMax ? contextMax : contextOverride)
+      : rawContext;
+    const maxOutputCap = Number(m.max_output_tokens) || 0;
+    const outputOverride = Number(paramsByModel?.[m.id]?.maxTokens) || 0;
+    const maxOutput = outputOverride > 0
+      ? (maxOutputCap && outputOverride > maxOutputCap ? maxOutputCap : outputOverride)
+      : maxOutputCap;
     catalogById.set(m.id, {
       id: m.id,
       name: m.name || m.id,
-      context: Number(m.context_window) || 0,
-      /*
-       * 「上限」与「默认档」是两件事：`context_window` 是桥按**官方默认档**报的
-       * （多为 300K），`context_window_max` / `context_window_options` 才是模型
-       * 真能吃下的上限。Claude Code 不读 /v1/models，它的上下文窗口只能靠
-       * `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 告诉 —— 这里必须给**上限**，给默认档
-       * 就等于告诉 Claude Code "你只有 300K"（issue #18）。
-       */
-      contextMax: Math.max(
-        Number(m.context_window_max) || 0,
-        ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
-        Number(m.context_window) || 0,
-      ),
-      maxOutput: Number(m.max_output_tokens) || 0,
+      context,
+      contextMax,
+      maxOutput,
+      maxOutputCap,
       /*
        * 实测档位（`reasoning_efforts`，见桥的 REASONING_EFFORTS_BY_MODEL）与
        * "只能推理、不能关"（`only_reasoning`）要一起带下去 —— Codex 的目录里
@@ -1729,6 +1792,7 @@ export async function buildConnectBase() {
             context: Number(m.context) || 0,
             contextMax: Number(m.contextMax) || Number(m.context) || 0,
             maxOutput: Number(m.maxOutput) || 0,
+            maxOutputCap: Number(m.maxOutputCap) || Number(m.maxOutput) || 0,
           });
         }
       }
@@ -1871,6 +1935,14 @@ export function contextForClient(base, clientId, chosen, selection) {
     contextWindow: clientId === 'claude'
       ? claudeSelectionWindow(base, models)
       : claudeContextWindow(base, model),
+    /**
+     * Claude Code 侧要写的输出上限（CLAUDE_CODE_MAX_OUTPUT_TOKENS）。
+     * 默认 = 所选模型的官方输出上限（多模型取最小）；按模型自定义后取自定义值（受上限收敛）。
+     * 任一模型上限未知 → 0（不写这个键）。
+     */
+    outputWindow: clientId === 'claude'
+      ? claudeSelectionOutputWindow(base, models)
+      : 0,
     running: base.running,
   };
 }
@@ -2023,10 +2095,16 @@ function applyClientLocked(id, ctx, opts = {}) {
   let planCtx = ctx;
   if (client.id === 'claude' && keepRestore) {
     const oldPaths = existing.restore?.jsonPaths || {};
+    const fallback = {};
     if (Object.prototype.hasOwnProperty.call(oldPaths, 'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS')
       && !(Number(ctx.contextWindow) > 0)) {
-      planCtx = { ...ctx, contextWindowFallback: oldPaths['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS'] };
+      fallback.contextWindowFallback = oldPaths['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS'];
     }
+    if (Object.prototype.hasOwnProperty.call(oldPaths, 'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS')
+      && !(Number(ctx.outputWindow) > 0)) {
+      fallback.outputWindowFallback = oldPaths['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS'];
+    }
+    if (Object.keys(fallback).length) planCtx = { ...ctx, ...fallback };
   }
   const r = planWithCatalog(client, text, planCtx);
   if (r.error) return { ok: false, error: r.error };
@@ -2350,6 +2428,7 @@ export function verifyWritten(client, ctx) {
       // 上下文窗口与后台任务模型：写进去就要核对（Claude Code 认不认它们，
       // 决定它会不会又退回 200K 假设）
       ...(ctx.contextWindow > 0 ? [['env.CLAUDE_CODE_MAX_CONTEXT_TOKENS', String(ctx.contextWindow)]] : []),
+      ...(ctx.outputWindow > 0 ? [['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS', String(ctx.outputWindow)]] : []),
       ...(ctx.anthropicFastModel ? [['env.ANTHROPIC_DEFAULT_HAIKU_MODEL', ctx.anthropicFastModel]] : []),
     ]
     : [

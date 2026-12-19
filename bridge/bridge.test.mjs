@@ -160,6 +160,9 @@ async function startBridge(env = {}, opts = {}) {
         WORKBUDDY_AUTH_FILE: authFile,
         // 数据目录与自动换号默认隔离：避免读取本机 .env 的 WORKBUDDY_ACCOUNT_FAILOVER_AFTER 或污染 ~/.workbuddy-bridge/rate-state.json。
         WORKBUDDY_DATA_DIR: join(dir, 'data'),
+        // 按模型偏好文件（工作区/家目录）必须隔离：否则用例会读到开发者真实的
+        // ~/.dsh/workbuddy-model-prefs.json，/v1/models 的上下文预算随本机状态漂移。
+        DSH_HOME: join(dir, 'dsh'),
         WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '0',
         // 计费网关隔离：测试用假令牌（fake-access-token）绝不该打到真实的 https://www.codebuddy.cn 吃 5 秒超时。
         WORKBUDDY_BILLING_BASE: env.CODEBUDDY_ENDPOINT || 'http://127.0.0.1:1',
@@ -6631,7 +6634,7 @@ test('桥：11128 所有降级都失败时回 CHANNEL_REJECTED，并停止重试
         stream: false,
         messages: [
           { role: 'system', content: 'You are a helpful assistant.' },
-          { role: 'user', content: 'hi' },
+          { role: 'user', content: 'please explain claude code and system prompt behavior' },
         ],
       }),
       signal: AbortSignal.timeout(15000),
@@ -6643,6 +6646,11 @@ test('桥：11128 所有降级都失败时回 CHANNEL_REJECTED，并停止重试
     assert.match(j.error.message, /channel verification rejected/i);
     assert.match(j.error.message, /resending the same payload is unlikely to help/i);
     assert.equal(stub.seen.length, 2, '一次原始尝试 + 一个 neutral-system 候选后必须停下');
+    const clue = res.headers.get('x-workbuddy-11128-clue');
+    assert.ok(clue, '11128 失败时应带零隐私排障线索头');
+    assert.match(clue, /^hits=2;/, '固定词表命中 claude code / system prompt 两次：' + clue);
+    assert.match(clue, /message\[2\]\.content@1:2/, '线索应给字段 + 行号 + 次数：' + clue);
+    assert.ok(!/claude code|system prompt|please explain|helpful/i.test(clue), '线索不得包含任何正文片段：' + clue);
 
     const ledger = readFileSync(join(bridge.dir, 'usage.jsonl'), 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.equal(ledger.at(-1).channelRejected, true, '账本必须标出通道拒绝，便于面板归因');

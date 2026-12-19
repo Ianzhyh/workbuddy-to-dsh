@@ -255,6 +255,7 @@ const child = spawn(process.execPath, [BRIDGE], {
     // 运行时数据（account-health.json / rate-state.json / 账本…）必须进临时目录：
     // 否则这个测试会把假 uid 的健康结论写进使用者真实的 ~/.workbuddy-bridge/account-health.json。
     WORKBUDDY_DATA_DIR: join(dir, 'data'),
+    DSH_HOME: join(dir, 'dsh'),
     WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dir, 'data', 'account-health.json'),
     WORKBUDDY_AUTO_CHECKIN: '0',
     WORKBUDDY_LOG: '0',
@@ -682,11 +683,9 @@ test('模型名带 [1m] 后缀 + 未知模型：后缀不影响小快模型判�
 });
 
 /*
- * `/v1/models` 的上下文声明：默认给官方默认档（300K），客户端显式要 1M
- * （`anthropic-beta: context-1m-2025-08-07`）时给真实上限（1M）。
- *
- * Claude Code 判断“这个模型能不能上 1M”看的就是这里；原先桥完全忽略
- * `anthropic-beta`，于是要了 1M 也还是 300K，自动压缩提前触发。
+ * `/v1/models` 的上下文声明：默认报**模型真实上限（1M）**（用户定的「默认最大」），
+ * 官方默认档（300K）仍在 `context_window_default` 字段里保留；
+ * `anthropic-beta: context-1m-2025-08-07` 不再改变窗口（默认已是上限）。
  */
 const getModels = (extraHeaders = {}) => fetch(`${BASE}/v1/models?all=1`, {
   headers: { 'x-api-key': TOKEN, ...extraHeaders },
@@ -702,16 +701,20 @@ async function contextOf(id, extraHeaders) {
   return m.context_window;
 }
 
-test('/v1/models：默认报官方默认档（300K），不是上限 1M', async () => {
+test('/v1/models：默认报模型真实上限（1M），官方默认档仍保留在 context_window_default', async () => {
   await waitReady();
   assert.equal(await contextOf('deepseek-v4.1-flash'),
-    300000, '不给 1M beta 头时应保持原来的默认档，修复不能把默认视图一起改成 1M');
+    1000000, '默认最大：不设自定义就报模型真实上限');
+  const r = await getModels();
+  const m = (await r.json()).data.find((x) => x.id === 'deepseek-v4.1-flash');
+  assert.equal(m.context_window_default, 300000, '官方默认档仍要能查到');
+  assert.equal(m.context_window_auto, 1000000, '自动值 = 模型上限');
 });
 
-test('/v1/models：带 context-1m beta 头时报真实上限 1M', async () => {
+test('/v1/models：带 context-1m beta 头时仍是真实上限 1M', async () => {
   await waitReady();
   assert.equal(await contextOf('deepseek-v4.1-flash', { 'anthropic-beta': 'context-1m-2025-08-07' }),
-    1000000, '客户端显式要 1M 时应拿到真实上限');
+    1000000, '客户端显式要 1M 时拿到真实上限');
 });
 
 test('/v1/models：beta 头可以和其他 beta 逗号分隔，也能单独指定', async () => {
@@ -720,7 +723,7 @@ test('/v1/models：beta 头可以和其他 beta 逗号分隔，也能单独指�
     'anthropic-beta': 'interleaved-thinking-2025-05-14, CONTEXT-1M-2025-08-07 ',
   }), 1000000, '逗号分隔且大小写不同也要认出来');
   assert.equal(await contextOf('deepseek-v4.1-flash', { 'anthropic-beta': 'some-unknown-beta-2026' }),
-    300000, '无关的 beta 头不能顺带把窗口放大');
+    1000000, '无关的 beta 头不影响默认上限');
 });
 
 test('上游 401：Anthropic 路径回 502 + authentication_error，并提示重登 WorkBuddy', async () => {

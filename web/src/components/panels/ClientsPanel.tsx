@@ -15,7 +15,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useConsole } from '../../context/ConsoleContext';
-import { api, connectRead, copyToClipboard, lsGet, lsSet } from '../../lib/api';
+import { api, connectRead, copyToClipboard, fmtCompact, lsGet, lsSet } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import type { ClientsResponse, ConnectClientPlan, ConnectVerifyResult } from '../../types/api';
 import { AnimatedDetails } from '../ui/AnimatedDetails';
@@ -320,13 +320,25 @@ export const ClientsPanel: React.FC = () => {
 
   // Manual config generators
   const manualAvailableModels = useMemo(() => {
+    const prefs = models?.modelPrefs;
     if (catalog.length > 0) {
-      return catalog.map((m) => ({
-        id: m.id,
-        name: m.name || m.id,
-        context: Number(m.context_window) || 200000,
-        maxOutput: Number(m.max_output_tokens) || 16384,
-      }));
+      return catalog.map((m) => {
+        const rawContext = Number(m.context_window) || 0;
+        const contextMax = Math.max(
+          Number(m.context_window_max) || 0,
+          ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
+          Number(m.context_window_default) || 0,
+          rawContext,
+        );
+        const cOverride = Number(prefs?.contextWindowByModel?.[m.id]) || 0;
+        const context = cOverride > 0 ? (contextMax && cOverride > contextMax ? contextMax : cOverride) : (rawContext || 200000);
+        const cap = Number(m.max_output_tokens) || 0;
+        const oOverride = Number(prefs?.paramsByModel?.[m.id]?.maxTokens) || 0;
+        const maxOutput = oOverride > 0
+          ? (cap && oOverride > cap ? cap : oOverride)
+          : (Number(m.max_output_tokens_effective) || cap || 16384);
+        return { id: m.id, name: m.name || m.id, context, maxOutput };
+      });
     }
     return (clients?.modelDetails || []).map((m) => ({
       id: m.id,
@@ -334,7 +346,7 @@ export const ClientsPanel: React.FC = () => {
       context: m.context || 200000,
       maxOutput: m.maxOutput || 16384,
     }));
-  }, [catalog, clients?.modelDetails]);
+  }, [catalog, clients?.modelDetails, models?.modelPrefs]);
 
   const activeManualIds = useMemo(() => {
     if (manualSelectedModels !== null) return manualSelectedModels;
@@ -368,19 +380,25 @@ export const ClientsPanel: React.FC = () => {
     );
   };
 
-  const generateClaudeSnippet = (d: ClientsResponse) =>
-    JSON.stringify(
+  const generateClaudeSnippet = (d: ClientsResponse) => {
+    const contexts = activeManualModels.map((m) => Number(m.context) || 0).filter((n) => n > 0);
+    const outputs = activeManualModels.map((m) => Number(m.maxOutput) || 0).filter((n) => n > 0);
+    return JSON.stringify(
       {
         env: {
           ANTHROPIC_BASE_URL: d.baseUrlAnthropic,
           ANTHROPIC_API_KEY: d.token,
           ANTHROPIC_MODEL: d.anthropicModel,
           ANTHROPIC_SMALL_FAST_MODEL: d.anthropicFastModel,
+          // 与一键接入同口径：多模型取最小生效值；输入上下文 / 输出上限都带上。
+          ...(contexts.length ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(Math.min(...contexts)) } : {}),
+          ...(outputs.length ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(Math.min(...outputs)) } : {}),
         },
       },
       null,
       2,
     );
+  };
 
   const generateCodexSnippet = (d: ClientsResponse) =>
     [
@@ -411,6 +429,7 @@ export const ClientsPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-clients"
       section="clients"
       title={t('客户端接入', 'Client setup')}
       subtitle={t('支持 OpenAI / Anthropic / Responses 三套协议，一键写入配置或复制片段', 'OpenAI, Anthropic & Responses protocols — one-click config writer or manual copy studio')}
@@ -745,6 +764,19 @@ export const ClientsPanel: React.FC = () => {
                                 );
                               })}
                             </div>
+                            {curModels.length > 0 && (
+                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] mono" style={{ color: 'var(--faint)' }}>
+                                {curModels.map((id) => {
+                                  const meta = manualAvailableModels.find((x) => x.id === id);
+                                  if (!meta) return null;
+                                  return (
+                                    <span key={id} title={t('写入时使用的上下文 / 输出上限（与「可用模型」同步）', 'Context / output max written (shared with Available models)')}>
+                                      {id} · {fmtCompact(meta.context)} / {fmtCompact(meta.maxOutput)}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
 
                           {/* Diff Changes + Full Preview */}

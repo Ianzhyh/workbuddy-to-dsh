@@ -32,10 +32,11 @@ import {
 } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import { useNativeInputSync } from '../../lib/useDomSync';
-import type { ModelItem, ProbeRecord, TpsResponse } from '../../types/api';
+import type { ModelItem, ModelPrefs, ProbeRecord, TpsResponse } from '../../types/api';
 import { EmptyState, Panel, SkeletonBlock } from '../ui/Panel';
 import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
+import { TokenSlider } from '../ui/TokenSlider';
 
 interface SharedProbeBridge {
   CHOICES: number[];
@@ -84,12 +85,74 @@ function getBusyLevel(m: ModelItem): string {
   return '';
 }
 
+/**
+ * 解析手填的 token 预算：支持纯数字与 K / M 简写（128K、1M、131072）。
+ * 留空 = 空（回到自动 / 最高）；非法返回 error。
+ */
+function parseBudgetTokens(raw: string): { value?: number; empty?: boolean; error?: boolean } {
+  const text = String(raw ?? '').trim();
+  if (!text) return { empty: true };
+  const m = /^(\d+(?:\.\d+)?)\s*(k|m)?$/i.exec(text);
+  if (!m) return { error: true };
+  const unit = (m[2] || '').toLowerCase();
+  const mult = unit === 'm' ? 1_000_000 : unit === 'k' ? 1000 : 1;
+  const value = Math.round(Number(m[1]) * mult);
+  if (!Number.isFinite(value) || !Number.isSafeInteger(value) || value <= 0) return { error: true };
+  return { value };
+}
+
 interface TpsCellState {
   loading: boolean;
   seq: number;
   data?: TpsResponse;
   error?: string;
 }
+
+/**
+ * 模型详情行：展开/收起都走 190ms 高度补间，收起动画结束后才卸载 `<tr>`。
+ * 直接条件渲染会让关闭瞬间跳没；这里复刻旧静态版的 190ms 退场时序。
+ */
+const ModelDetailRow: React.FC<{ open: boolean; colSpan: number; children: React.ReactNode }> = ({
+  open,
+  colSpan,
+  children,
+}) => {
+  const [rendered, setRendered] = useState(open);
+  const [expanded, setExpanded] = useState(open);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setExpanded(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setExpanded(false);
+    if (!rendered) return undefined;
+    const id = window.setTimeout(() => setRendered(false), 190);
+    return () => window.clearTimeout(id);
+    // rendered 只用于“是否已在 DOM 里”判断；放进依赖会让关闭定时器反复重置
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!rendered) return null;
+  return (
+    <tr className="detail-row">
+      <td colSpan={colSpan} style={{ padding: 0, borderBottom: 0, background: 'var(--surface-subtle)' }}>
+        <div className={`wb-detail-collapse ${expanded ? 'open' : ''}`} aria-hidden={!open}>
+          <div className="wb-detail-collapse-inner">
+            <div style={{ padding: '8px 10px' }}>{children}</div>
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
+};
 
 export const ModelsPanel: React.FC = () => {
   const {
@@ -147,6 +210,231 @@ export const ModelsPanel: React.FC = () => {
   // Action busy states
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [regMsg, setRegMsg] = useState<{ text: string; tone: '' | 'good' | 'err' }>({ text: '', tone: '' });
+
+  // Per-model context / output budget editor (shared with dsh panel via workbuddy-model-prefs.json)
+  const [budgetDrafts, setBudgetDrafts] = useState<Record<string, { context?: string; output?: string }>>({});
+  /** 拖动中的即时值（乐观状态）：不等保存返回，圆钮 / 填充 / 星尘立刻跟手 */
+  const [budgetLive, setBudgetLive] = useState<Record<string, { context?: number; output?: number }>>({});
+  /** 本地偏好副本：保存成功后立刻用接口返回值更新（不依赖 /api/models 重新拉取） */
+  const [budgetPrefs, setBudgetPrefs] = useState<ModelPrefs | null>(null);
+  const [budgetMsg, setBudgetMsg] = useState<{ id: string; text: string; bad: boolean } | null>(null);
+  const budgetSaveSeq = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (models?.modelPrefs) setBudgetPrefs(models.modelPrefs);
+  }, [models?.modelPrefs]);
+
+  const modelPrefs = budgetPrefs || models?.modelPrefs;
+  const contextOverrides = modelPrefs?.contextWindowByModel || {};
+  const modelParams = modelPrefs?.paramsByModel || {};
+
+  const setLiveField = (id: string, field: 'context' | 'output', value: number) => {
+    setBudgetLive((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), [field]: value } }));
+  };
+  const clearLiveField = (id: string, field: 'context' | 'output') => {
+    setBudgetLive((prev) => {
+      const cur = prev[id];
+      if (!cur) return prev;
+      const nextCur = { ...cur };
+      delete nextCur[field];
+      const next = { ...prev };
+      if (Object.keys(nextCur).length) next[id] = nextCur;
+      else delete next[id];
+      return next;
+    });
+  };
+
+  // ── 按模型预算的计算（默认最大；自定义值不超过模型上限；拖动中优先用本地即时值） ──
+  const autoContextOf = (m: ModelItem) => Number(m.context_window_auto) || Number(m.context_window_default) || Number(m.context_window) || 0;
+  const contextMaxOf = (m: ModelItem) => Math.max(
+    Number(m.context_window_max) || 0,
+    ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
+    Number(m.context_window_default) || 0,
+    autoContextOf(m),
+    Number(m.context_window) || 0,
+  );
+  const savedContextOverride = (m: ModelItem) => {
+    const n = Number(contextOverrides[m.id]);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  };
+  const effectiveContextOf = (m: ModelItem) => {
+    const max = contextMaxOf(m);
+    const live = Number(budgetLive[m.id]?.context) || 0;
+    if (live > 0) return max && live > max ? max : live;
+    const override = savedContextOverride(m);
+    if (override > 0) return max && override > max ? max : override;
+    return autoContextOf(m);
+  };
+  const contextIsCustom = (m: ModelItem) => {
+    const live = Number(budgetLive[m.id]?.context) || 0;
+    if (live > 0) return effectiveContextOf(m) !== autoContextOf(m);
+    const override = savedContextOverride(m);
+    return override > 0 && effectiveContextOf(m) !== autoContextOf(m);
+  };
+  const outputCapOf = (m: ModelItem) => Number(m.max_output_tokens) || 0;
+  const savedOutputOverride = (m: ModelItem) => {
+    const n = Number(modelParams[m.id]?.maxTokens);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  };
+  const effectiveOutputOf = (m: ModelItem) => {
+    const cap = outputCapOf(m);
+    const live = Number(budgetLive[m.id]?.output) || 0;
+    if (live > 0) return cap && live > cap ? cap : live;
+    const override = savedOutputOverride(m);
+    if (override > 0) return cap && override > cap ? cap : override;
+    return cap || Number(m.max_output_tokens_effective) || 0;
+  };
+  const outputIsCustom = (m: ModelItem) => {
+    const live = Number(budgetLive[m.id]?.output) || 0;
+    if (live > 0) return effectiveOutputOf(m) !== outputCapOf(m);
+    const override = savedOutputOverride(m);
+    return override > 0 && effectiveOutputOf(m) !== outputCapOf(m);
+  };
+  const contextStepsOf = (m: ModelItem) => {
+    const vals = new Set<number>();
+    const add = (n: unknown) => { const v = Number(n); if (Number.isSafeInteger(v) && v > 0) vals.add(v); };
+    for (const n of m.context_window_options || []) add(n);
+    add(m.context_window_default);
+    add(autoContextOf(m));
+    add(contextMaxOf(m));
+    add(effectiveContextOf(m));
+    return [...vals].sort((a, b) => a - b);
+  };
+  const outputStepsOf = (m: ModelItem) => {
+    const vals = new Set<number>();
+    const cap = outputCapOf(m);
+    const add = (n: unknown) => {
+      const v = Number(n);
+      if (Number.isSafeInteger(v) && v > 0 && (!cap || v <= cap)) vals.add(v);
+    };
+    for (const n of [4096, 8192, 16384, 32768, 65536, 128000]) add(n);
+    add(cap);
+    add(effectiveOutputOf(m));
+    return [...vals].sort((a, b) => a - b);
+  };
+  const contextInputValue = (m: ModelItem) => {
+    const draft = budgetDrafts[m.id];
+    if (draft && Object.prototype.hasOwnProperty.call(draft, 'context')) return String(draft.context ?? '');
+    return contextIsCustom(m) ? String(effectiveContextOf(m)) : '';
+  };
+  const outputInputValue = (m: ModelItem) => {
+    const draft = budgetDrafts[m.id];
+    if (draft && Object.prototype.hasOwnProperty.call(draft, 'output')) return String(draft.output ?? '');
+    return outputIsCustom(m) ? String(effectiveOutputOf(m)) : '';
+  };
+  const setBudgetDraft = (id: string, field: 'context' | 'output', text: string) => {
+    setBudgetMsg((prev) => (prev?.id === id ? null : prev));
+    setBudgetDrafts((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), [field]: text } }));
+  };
+  const clearBudgetDraftField = (id: string, field: 'context' | 'output') => {
+    setBudgetDrafts((prev) => {
+      const cur = prev[id];
+      if (!cur) return prev;
+      const nextCur = { ...cur };
+      delete nextCur[field];
+      const next = { ...prev };
+      if (Object.keys(nextCur).length) next[id] = nextCur;
+      else delete next[id];
+      return next;
+    });
+  };
+  const postModelBudget = async (m: ModelItem, patch: { contextWindow?: number; maxTokens?: number }, okText: string) => {
+    const seq = (budgetSaveSeq.current[m.id] || 0) + 1;
+    budgetSaveSeq.current[m.id] = seq;
+    const r = await api<{
+      ok?: boolean;
+      error?: string;
+      contextWindowByModel?: Record<string, number>;
+      paramsByModel?: ModelPrefs['paramsByModel'];
+    }>('/api/model-prefs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: m.id, ...patch }),
+    });
+    // 更晚的保存请求已经发出：这份旧响应不能覆盖新的本地状态
+    if (budgetSaveSeq.current[m.id] !== seq) return false;
+    if (!(r?._httpOk && r?.ok !== false)) {
+      if (Object.prototype.hasOwnProperty.call(patch, 'contextWindow')) clearLiveField(m.id, 'context');
+      if (Object.prototype.hasOwnProperty.call(patch, 'maxTokens')) clearLiveField(m.id, 'output');
+      const detail = r?.error || (r?._status ? `HTTP ${r._status}` : t('网络错误', 'network error'));
+      setBudgetMsg({ id: m.id, text: t('保存失败：', 'Save failed: ') + detail, bad: true });
+      return false;
+    }
+    if (r?.contextWindowByModel && r?.paramsByModel) {
+      setBudgetPrefs({ contextWindowByModel: r.contextWindowByModel, paramsByModel: r.paramsByModel });
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'contextWindow')) clearLiveField(m.id, 'context');
+    if (Object.prototype.hasOwnProperty.call(patch, 'maxTokens')) clearLiveField(m.id, 'output');
+    setBudgetDrafts((prev) => { const next = { ...prev }; delete next[m.id]; return next; });
+    setBudgetMsg({ id: m.id, text: okText, bad: false });
+    // 后台刷新桥侧生效值（不阻塞保存反馈）
+    void loadModels();
+    return true;
+  };
+  const commitContextValue = async (m: ModelItem, value: number) => {
+    const max = contextMaxOf(m);
+    if (!Number.isSafeInteger(value) || value <= 0) return;
+    if (max && value > max) {
+      clearLiveField(m.id, 'context');
+      setBudgetMsg({ id: m.id, text: t(`不能超过模型上限 ${fmtCompact(max)}`, `Cannot exceed model max ${fmtCompact(max)}`), bad: true });
+      return;
+    }
+    const stored = value === autoContextOf(m) ? 0 : value;
+    if (stored === savedContextOverride(m)) {
+      clearBudgetDraftField(m.id, 'context');
+      clearLiveField(m.id, 'context');
+      return;
+    }
+    setLiveField(m.id, 'context', value);
+    await postModelBudget(m, { contextWindow: stored }, stored > 0
+      ? t(`已保存上下文：${fmtCompact(value)}`, `Context saved: ${fmtCompact(value)}`)
+      : t('已恢复默认（最高）', 'Reset to default (max)'));
+  };
+  const commitOutputValue = async (m: ModelItem, value: number) => {
+    const cap = outputCapOf(m);
+    if (!Number.isSafeInteger(value) || value <= 0) return;
+    if (cap && value > cap) {
+      clearLiveField(m.id, 'output');
+      setBudgetMsg({ id: m.id, text: t(`不能超过官方输出上限 ${fmtCompact(cap)}`, `Cannot exceed official output max ${fmtCompact(cap)}`), bad: true });
+      return;
+    }
+    const stored = cap && value === cap ? 0 : value;
+    if (stored === savedOutputOverride(m)) {
+      clearBudgetDraftField(m.id, 'output');
+      clearLiveField(m.id, 'output');
+      return;
+    }
+    setLiveField(m.id, 'output', value);
+    await postModelBudget(m, { maxTokens: stored }, stored > 0
+      ? t(`已保存输出上限：${fmtCompact(value)}`, `Output max saved: ${fmtCompact(value)}`)
+      : t('已恢复默认（最高）', 'Reset to default (max)'));
+  };
+  const applyContextInput = async (m: ModelItem) => {
+    const parsed = parseBudgetTokens(contextInputValue(m));
+    if (parsed.empty) {
+      if (savedContextOverride(m) > 0) await commitContextValue(m, autoContextOf(m));
+      else clearBudgetDraftField(m.id, 'context');
+      return;
+    }
+    if (parsed.error || !parsed.value) {
+      setBudgetMsg({ id: m.id, text: t('请输入正整数（可带 K / M）', 'Enter a positive integer (K / M ok)'), bad: true });
+      return;
+    }
+    await commitContextValue(m, parsed.value);
+  };
+  const applyOutputInput = async (m: ModelItem) => {
+    const parsed = parseBudgetTokens(outputInputValue(m));
+    if (parsed.empty) {
+      if (savedOutputOverride(m) > 0) await commitOutputValue(m, outputCapOf(m));
+      else clearBudgetDraftField(m.id, 'output');
+      return;
+    }
+    if (parsed.error || !parsed.value) {
+      setBudgetMsg({ id: m.id, text: t('请输入正整数（可带 K / M）', 'Enter a positive integer (K / M ok)'), bad: true });
+      return;
+    }
+    await commitOutputValue(m, parsed.value);
+  };
 
   // Sync initial selection from registered models once overview + catalog arrive
   useEffect(() => {
@@ -595,8 +883,8 @@ export const ModelsPanel: React.FC = () => {
       rows.push([
         m.id,
         m.name || m.id,
-        m.context_window ?? '',
-        m.max_output_tokens ?? '',
+        effectiveContextOf(m) || '',
+        effectiveOutputOf(m) || '',
         m.credits ?? '',
         m.free || Number(m.credits) === 0 ? 'yes' : 'no',
         registeredSet.has(m.id) ? 'yes' : 'no',
@@ -618,6 +906,7 @@ export const ModelsPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-models"
       section="models"
       title={t('可用模型', 'Available models')}
       subtitle={t('从上游实时获取的模型目录，支持批量体检、手动测速、筛选与客户端拉取范围配置', 'Live upstream catalog with batch availability probing, on-demand speed tests & client model scope')}
@@ -1022,11 +1311,17 @@ export const ModelsPanel: React.FC = () => {
                               )}
                             </div>
                           </td>
-                          <td className="num mono" title={m.context_window ? fmtNum(m.context_window) : ''}>
-                            {fmtCompact(m.context_window)}
+                          <td className="num mono" title={effectiveContextOf(m) ? fmtNum(effectiveContextOf(m)) : ''}>
+                            {fmtCompact(effectiveContextOf(m))}
+                            {contextIsCustom(m) && (
+                              <span className="wb-budget-custom-dot" title={t('自定义上下文预算', 'Custom context budget')} />
+                            )}
                           </td>
-                          <td className="num mono" title={m.max_output_tokens ? fmtNum(m.max_output_tokens) : ''}>
-                            {fmtCompact(m.max_output_tokens)}
+                          <td className="num mono" title={effectiveOutputOf(m) ? fmtNum(effectiveOutputOf(m)) : ''}>
+                            {fmtCompact(effectiveOutputOf(m))}
+                            {outputIsCustom(m) && (
+                              <span className="wb-budget-custom-dot" title={t('自定义输出上限', 'Custom output max')} />
+                            )}
                           </td>
                           <td className="num">
                             <div className="inline-flex items-center justify-end gap-1.5">
@@ -1085,11 +1380,9 @@ export const ModelsPanel: React.FC = () => {
                           </td>
                         </tr>
 
-                        {/* Expandable Model Detail Inspector Row */}
-                        {isDetailOpen && (
-                          <tr className="detail-row">
-                            <td colSpan={10} style={{ background: 'var(--surface-subtle)' }}>
-                              <div className="detail-body wb-animate-in p-3.5 rounded-xl space-y-2.5" style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}>
+                        {/* Expandable Model Detail Inspector Row（展开/收起均带 190ms 高度补间） */}
+                        <ModelDetailRow open={isDetailOpen} colSpan={10}>
+                          <div className="detail-body p-3.5 rounded-xl space-y-2.5" style={{ background: 'var(--surface)', border: '1px solid var(--border)' }}>
                                 <div className="flex items-center justify-between gap-2">
                                   <div className="flex items-center gap-2">
                                     <code className="font-bold text-[13px]">{m.id}</code>
@@ -1103,6 +1396,131 @@ export const ModelsPanel: React.FC = () => {
                                   >
                                     <X className="h-3.5 w-3.5" />
                                   </button>
+                                </div>
+                                {/* 按模型上下文 / 输出预算：所有客户端共用同一份设置 */}
+                                <div
+                                  className="wb-budget-editor rounded-xl p-3.5 space-y-4"
+                                  style={{ background: 'var(--surface-subtle)', border: '1px solid var(--border)' }}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text)' }}>
+                                      {t('按模型预算（所有客户端共用）', 'Per-model budget (shared by all clients)')}
+                                    </span>
+                                    {budgetMsg?.id === m.id && (
+                                      <span
+                                        className="text-[11.5px] font-medium"
+                                        style={{ color: budgetMsg.bad ? 'var(--fail)' : 'var(--ok)' }}
+                                      >
+                                        {budgetMsg.text}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* 宽屏左右并排；窄容器自动上下排 */}
+                                  <div className="wb-budget-grid">
+                                  {/* 输入上下文 */}
+                                  <div className="wb-budget-card space-y-1.5" data-budget="context" data-model={m.id}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                                        {t('输入上下文', 'Input context')}
+                                      </span>
+                                      <div className="flex items-center gap-2 text-[11.5px]">
+                                        <span style={{ color: contextIsCustom(m) ? 'var(--primary-text)' : 'var(--muted)' }}>
+                                          {contextIsCustom(m)
+                                            ? t('自定义', 'Custom')
+                                            : t(`自动（最高 ${fmtCompact(autoContextOf(m))}）`, `Auto (max ${fmtCompact(autoContextOf(m))})`)}
+                                        </span>
+                                        {contextIsCustom(m) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => void commitContextValue(m, autoContextOf(m))}
+                                            className="wb-btn wb-btn-ghost wb-btn-sm h-6 px-1.5 text-[11px]"
+                                          >
+                                            {t('恢复默认', 'Reset')}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <TokenSlider
+                                      steps={contextStepsOf(m)}
+                                      value={effectiveContextOf(m)}
+                                      format={fmtCompact}
+                                      ariaLabel={t(`${m.id} 输入上下文预算`, `${m.id} input context budget`)}
+                                      onChange={(v) => setLiveField(m.id, 'context', v)}
+                                      onCommit={(v) => void commitContextValue(m, v)}
+                                    />
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={contextInputValue(m)}
+                                        onChange={(e) => setBudgetDraft(m.id, 'context', e.target.value)}
+                                        onBlur={() => void applyContextInput(m)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') { e.preventDefault(); (e.target as HTMLInputElement).blur(); }
+                                        }}
+                                        placeholder={t(`自定义（留空 = ${fmtCompact(autoContextOf(m))}）`, `Custom (blank = ${fmtCompact(autoContextOf(m))})`)}
+                                        className="wb-input wb-input-sm w-40 mono"
+                                        aria-label={t(`${m.id} 自定义上下文 tokens`, `${m.id} custom context tokens`)}
+                                      />
+                                      <span className="text-[11px] mono" style={{ color: 'var(--faint)' }}>
+                                        {t('官方默认', 'Official default')} {fmtCompact(Number(m.context_window_default) || 0) || '—'}
+                                        {' · '}
+                                        {t('上限', 'Max')} {fmtCompact(contextMaxOf(m)) || '—'}
+                                      </span>
+                                    </div>
+                                  </div>
+
+                                  {/* 输出上限 */}
+                                  <div className="wb-budget-card space-y-1.5" data-budget="output" data-model={m.id}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                                        {t('输出上限', 'Output max')}
+                                      </span>
+                                      <div className="flex items-center gap-2 text-[11.5px]">
+                                        <span style={{ color: outputIsCustom(m) ? 'var(--primary-text)' : 'var(--muted)' }}>
+                                          {outputIsCustom(m)
+                                            ? t('自定义', 'Custom')
+                                            : t(`自动（最高 ${fmtCompact(outputCapOf(m))}）`, `Auto (max ${fmtCompact(outputCapOf(m))})`)}
+                                        </span>
+                                        {outputIsCustom(m) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => void commitOutputValue(m, outputCapOf(m))}
+                                            className="wb-btn wb-btn-ghost wb-btn-sm h-6 px-1.5 text-[11px]"
+                                          >
+                                            {t('恢复默认', 'Reset')}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <TokenSlider
+                                      steps={outputStepsOf(m)}
+                                      value={effectiveOutputOf(m)}
+                                      format={fmtCompact}
+                                      ariaLabel={t(`${m.id} 输出上限`, `${m.id} output max`)}
+                                      disabled={outputCapOf(m) <= 0}
+                                      onChange={(v) => setLiveField(m.id, 'output', v)}
+                                      onCommit={(v) => void commitOutputValue(m, v)}
+                                    />
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <input
+                                        type="text"
+                                        value={outputInputValue(m)}
+                                        onChange={(e) => setBudgetDraft(m.id, 'output', e.target.value)}
+                                        onBlur={() => void applyOutputInput(m)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') { e.preventDefault(); (e.target as HTMLInputElement).blur(); }
+                                        }}
+                                        placeholder={t(`自定义（留空 = ${fmtCompact(outputCapOf(m))}）`, `Custom (blank = ${fmtCompact(outputCapOf(m))})`)}
+                                        className="wb-input wb-input-sm w-40 mono"
+                                        aria-label={t(`${m.id} 自定义输出 tokens`, `${m.id} custom output tokens`)}
+                                      />
+                                      <span className="text-[11px] mono" style={{ color: 'var(--faint)' }}>
+                                        {t('官方上限', 'Official max')} {fmtCompact(outputCapOf(m)) || '—'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  </div>
                                 </div>
                                 <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2 text-[12px]">
                                   {m.description_zh && (!en || !m.description_en) && (
@@ -1158,16 +1576,22 @@ export const ModelsPanel: React.FC = () => {
                                       <dd className="mono">{m.default_temperature}</dd>
                                     </div>
                                   )}
-                                  {m.context_window != null && (
+                                  {effectiveContextOf(m) > 0 && (
                                     <div>
-                                      <dt style={{ color: 'var(--muted)' }}>{t('上下文（精确）', 'Context (exact)')}</dt>
-                                      <dd className="mono">{fmtNum(m.context_window)}</dd>
+                                      <dt style={{ color: 'var(--muted)' }}>{t('上下文（生效）', 'Context (effective)')}</dt>
+                                      <dd className="mono">{fmtNum(effectiveContextOf(m))}</dd>
                                     </div>
                                   )}
-                                  {m.max_output_tokens != null && (
+                                  {effectiveOutputOf(m) > 0 && (
                                     <div>
-                                      <dt style={{ color: 'var(--muted)' }}>{t('最大输出（精确）', 'Max output (exact)')}</dt>
-                                      <dd className="mono">{fmtNum(m.max_output_tokens)}</dd>
+                                      <dt style={{ color: 'var(--muted)' }}>{t('最大输出（生效）', 'Max output (effective)')}</dt>
+                                      <dd className="mono">{fmtNum(effectiveOutputOf(m))}</dd>
+                                    </div>
+                                  )}
+                                  {outputIsCustom(m) && outputCapOf(m) > 0 && (
+                                    <div>
+                                      <dt style={{ color: 'var(--muted)' }}>{t('官方输出上限', 'Official output max')}</dt>
+                                      <dd className="mono">{fmtNum(outputCapOf(m))}</dd>
                                     </div>
                                   )}
                                   {m.supports_images && (
@@ -1194,10 +1618,8 @@ export const ModelsPanel: React.FC = () => {
                                     </div>
                                   )}
                                 </dl>
-                              </div>
-                            </td>
-                          </tr>
-                        )}
+                          </div>
+                        </ModelDetailRow>
                       </React.Fragment>
                     );
                   })}

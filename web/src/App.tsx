@@ -16,10 +16,14 @@ import { SettingsPanel } from './components/panels/SettingsPanel';
 import { UpstreamUpdateModal } from './components/UpstreamUpdateModal';
 import { CommandPalette } from './components/ui/CommandPalette';
 import { DialogProvider, useDialog } from './components/ui/Dialog';
+import { scrollToPageSection } from './components/ui/PageContents';
 import { FloatingToast } from './components/ui/Toast';
 import { ConsoleProvider, useConsole } from './context/ConsoleContext';
 import { api, copyToClipboard } from './lib/api';
 import { I18nProvider, useI18n } from './lib/i18n';
+import type { NavTab } from './types/api';
+
+const SHORTCUT_TABS: NavTab[] = ['all', 'overview', 'models', 'playground', 'clients', 'import', 'settings'];
 
 const ConsoleWorkspace: React.FC = () => {
   const {
@@ -27,6 +31,8 @@ const ConsoleWorkspace: React.FC = () => {
     setActiveTab,
     theme,
     toggleTheme,
+    comfort,
+    toggleComfort,
     overview,
     probeRunning,
     refreshAll,
@@ -43,17 +49,45 @@ const ConsoleWorkspace: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [bridgeBusy, setBridgeBusy] = useState(false);
 
-  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette + Alt+1–7 tab jumps / Alt+R refresh
   useEffect(() => {
+    const isEditable = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      if (paletteOpen || !e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+      if (isEditable(e.target)) return;
+      const digit = /^Digit([1-7])$/.exec(e.code || '');
+      if (digit) {
+        e.preventDefault();
+        const tab = SHORTCUT_TABS[Number(digit[1]) - 1];
+        if (tab) setActiveTab(tab);
+        return;
+      }
+      if ((e.code || '') === 'KeyR') {
+        e.preventDefault();
+        void refreshAll();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [paletteOpen, refreshAll, setActiveTab]);
+
+  const jumpToSection = (id: string) => {
+    if (activeTab !== 'all') {
+      setActiveTab('all');
+      window.setTimeout(() => scrollToPageSection(id), 90);
+      return;
+    }
+    scrollToPageSection(id);
+  };
 
   const probeNote = () =>
     probeRunning ? [t('体检进行中，停止桥会中断本轮体检。', 'A model probe is running and will be interrupted.')] : [];
@@ -203,6 +237,10 @@ const ConsoleWorkspace: React.FC = () => {
           );
         }}
         onToggleTheme={toggleTheme}
+        onToggleComfort={toggleComfort}
+        onJumpSection={jumpToSection}
+        comfort={comfort}
+        showSections={activeTab === 'all'}
         theme={theme}
         bridgeRunning={Boolean(b?.running)}
         bridgeOk={Boolean(b?.ok)}

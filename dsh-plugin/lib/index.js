@@ -62,6 +62,7 @@ import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
 import { createPluginUpdater } from './plugin-update.mjs';
+import { createModelPrefsSync } from './model-prefs-sync.mjs';
 import { runNativeImportRequest } from './native-import.mjs';
 import {
   configureWorkBuddyWebSearch,
@@ -1687,6 +1688,34 @@ export function apply(ctx, rawConfig = {}) {
     }
     return false;
   };
+
+  /*
+   * 控制台（独立进程）也会写同一份按模型偏好（`workbuddy-model-prefs.json`）。
+   * 监视文件变化，控制台改完上下文 / 输出预算后自动重读并应用到 adapter，不用重启 dsh。
+   * 插件面板自己保存时已经即时 set + notify；这里只在内容真的不同时才广播。
+   */
+  const modelPrefsSync = createModelPrefsSync({
+    paths: modelPrefsPaths,
+    readPrefs: readModelPrefs,
+    getContextWindows: () => (typeof adapter.contextWindowsSnapshot === 'function' ? adapter.contextWindowsSnapshot() : {}),
+    getModelParams: () => (typeof adapter.modelParamsSnapshot === 'function' ? adapter.modelParamsSnapshot() : {}),
+    applyPrefs: ({ contextWindowByModel, paramsByModel }) => {
+      adapter.setContextWindows(contextWindowByModel);
+      adapter.setModelParams(paramsByModel);
+      state.modelVisibility = {
+        ...(state.modelVisibility && typeof state.modelVisibility === 'object' ? state.modelVisibility : {}),
+        contextWindowByModel,
+        paramsByModel,
+      };
+    },
+    notify: notifyAdaptersUpdated,
+    log: (message, detail) => log(message, detail),
+    intervalMs: 1000,
+  });
+  modelPrefsSync.start();
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => modelPrefsSync.stop(), 'workbuddy.model-prefs-sync');
+  }
 
   /**
    * 桥启停 / 自动换号成功后的统一收尾：作废目录与账号相关缓存 + 后台重取目录 +

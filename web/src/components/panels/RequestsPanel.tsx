@@ -137,6 +137,7 @@ export const RequestsPanel: React.FC = () => {
 
   return (
     <Panel
+      id="sec-requests"
       section="overview"
       title={t('最近请求', 'Recent requests')}
       subtitle={t('只含元数据（模型、耗时、token、结果），不含对话内容', 'Metadata only (model, latency, tokens, verdict) — no conversation content')}

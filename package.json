@@ -58,6 +58,7 @@
     "lib/autostart.mjs",
     "lib/self-update.mjs",
     "lib/client-connect.mjs",
+    "lib/model-prefs.mjs",
     "lib/config-schema.mjs",
     "lib/desktop-safe-switch.mjs",
     "lib/diagnostics.mjs",
