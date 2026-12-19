@@ -18,6 +18,7 @@ import {
   pickAccountFailoverTarget,
 } from '../lib/index.js';
 import { BridgeSupervisor, bridgeBuildHash } from '../lib/bridge.mjs';
+import { pickBridgePort } from '../../tools/dev/bridge-ports.mjs';
 
 /** 真实插件目录（测试里要用它当"源"来造分发布的副本）。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -394,7 +395,10 @@ test('换账号后积分/签到缓存必须作废（回归：面板把 A 账号�
   const dir = mkdtempSync(join(tmpdir(), 'wb-account-'));
   try {
     const { ctx } = fakeCtx();
-    const result = apply(ctx, { projectRoot: dir, autoStart: false, consoleAutoStart: false, migrateLegacy: false });
+    // 隔离端口：snapshot 发现目录清空后会 warmup，不能让它连到本机恰好在跑的 8790 真桥。
+    const result = apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+    });
     const { state, snapshot } = result;
 
     // 桩：probe 返回的 userId 由外部变量控制 —— **模拟真实换号**：
@@ -1035,6 +1039,15 @@ test('面板写操作要求 x-workbuddy-panel 头（挡住跨站简单请求）'
 
 test('readProjectEnv 解析 .env，且只在 config 未显式指定时生效', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-env-'));
+  // 宿主进程的 WORKBUDDY_* / CODEBUDDY_* env 优先于 .env，是产品行为；
+  // 这个用例测的是 .env 本身，必须先清掉宿主注入的变量，否则在带 env 的环境里误报。
+  const savedEnv = [];
+  for (const key of Object.keys(process.env)) {
+    if (/^(WORKBUDDY_|CODEBUDDY_|DSH_)/.test(key)) {
+      savedEnv.push([key, process.env[key]]);
+      delete process.env[key];
+    }
+  }
   try {
     mkdirSync(join(dir, 'bridge'), { recursive: true });
     writeFileSync(join(dir, 'bridge', 'workbuddy-bridge.mjs'), '// stub\n', 'utf8');
@@ -1067,7 +1080,10 @@ test('readProjectEnv 解析 .env，且只在 config 未显式指定时生效', (
     const { ctx: ctx2 } = fakeCtx();
     const explicit = apply(ctx2, { projectRoot: dir, bridgePort: 9911, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(explicit.state.config.bridgePort, 9911, '显式配置优先于 .env');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    for (const [key, value] of savedEnv) process.env[key] = value;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('插件自动签到：未显式配置时跟随 .state.json，显式配置优先', () => {
