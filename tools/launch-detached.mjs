@@ -25,6 +25,13 @@ const errLog = join(ROOT, 'dashboard', 'server.err.log');
 const outFd = openSync(outLog, 'a');
 const errFd = openSync(errLog, 'a');
 
+const cleanEnv = { ...process.env };
+for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                 'http_proxy', 'https_proxy', 'all_proxy',
+                 'CODEBUDDY_SERVICE_PROXY_URL']) {
+  delete cleanEnv[k];
+}
+
 const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
   cwd: ROOT,
   detached: true,
@@ -33,7 +40,7 @@ const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
   // Do not force DASHBOARD_OPEN_BROWSER here: this launcher is used by silent
   // background start (tray / logon autostart). The tray explicitly opens the
   // console via tray-actions.mjs, so forcing it here would open the browser twice.
-  env: { ...process.env },
+  env: cleanEnv,
 });
 child.on('error', (err) => {
   process.stderr.write(`[launch] failed to spawn console: ${err.message}\n`);

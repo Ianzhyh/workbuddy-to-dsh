@@ -81,15 +81,19 @@ if (action === 'open') {
 } else if (action === 'check-update') {
   // Synchronous ON PURPOSE: the tray needs the reply to decide what to show.
   // Uses the panel header so the server's needsPanel gate lets POST through.
+  // LOCAL PATCH: PowerShell 5.1 decodes child stdout as GBK; raw UTF-8
+  // Chinese becomes mojibake and breaks JSON quoting. Escape non-ASCII.
+  const asciiJson = (obj) => JSON.stringify(obj).replace(
+    /[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   (async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/check`, {
         method: 'POST',
         headers: { 'x-workbuddy-panel': '1' },
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(45000),
       });
       const body = await res.json().catch(() => ({}));
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: res.ok && body.ok !== false,
         hasUpdate: !!body.hasUpdate,
         commit: body.commit || null,
@@ -98,12 +102,20 @@ if (action === 'open') {
         disclaimer: body.disclaimer || '',
       }) + '\n');
     } catch (err) {
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: false, hasUpdate: false, commit: null,
         checkedAt: null, error: String(err.message || err), disclaimer: '',
       }) + '\n');
     }
   })();
+} else if (action === 'apply-update') {
+  // Detached: updating overwrites running code and restarts services.
+  const child = spawn(process.execPath, [join(ROOT, 'tools', 'apply-update.mjs')], {
+    cwd: ROOT, detached: true, windowsHide: true, stdio: 'ignore',
+  });
+  child.on('error', () => {});
+  child.unref();
+  process.stdout.write(`apply-update pid=${child.pid}\n`);
 } else if (action === 'open-url') {
   const target = process.argv[3];
   if (!target) {

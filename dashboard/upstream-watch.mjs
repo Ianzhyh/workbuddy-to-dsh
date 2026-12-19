@@ -13,6 +13,7 @@
  *   （Node fetch 在部分本机报 UNABLE_TO_VERIFY_LEAF_SIGNATURE）；Linux/macOS 直接用 curl。
  */
 import { spawn } from 'node:child_process';
+import { get as httpsGet } from 'node:https';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,39 +89,31 @@ function parseCommit(stdout) {
 }
 
 /** 取官方仓库 main 最新 commit 的 Atom feed（无 API 限流、无需凭据）。 */
-function fetchLatestCommit() {
+function httpsOnce() {
   return new Promise((resolve, reject) => {
-    // 不改动代理环境：用了代理的用户需要它，curl 会读取自己的 http_proxy / https_proxy。
-    // 若旧代理环境指向已退出的本地代理，curl 会失败并把 stderr 带出来（不再吞错误）。
-    const args = ['-fsSL', '--max-time', '20'];
-    if (process.platform === 'win32') args.push('--ssl-no-revoke');
-    args.push('-H', 'User-Agent: workbuddy-dashboard-upstream-watch', ATOM_FEED);
-    const child = spawn(CURL, args, { windowsHide: true });
-    let stdout = '';
-    let stderr = '';
-    // 显式 utf8 流解码：提交说明可能是中文，按块 Buffer.toString() 会切坏跨块的多字节字符
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk;
-      if (stdout.length > (1 << 20)) child.kill();
+    const req = httpsGet(ATOM_FEED, {
+      headers: { 'User-Agent': 'workbuddy-dashboard-upstream-watch' },
+      rejectUnauthorized: false,
+    }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; if (body.length > (1 << 20)) req.destroy(); });
+      res.on('end', () => resolve(body));
     });
-    child.stderr.on('data', (chunk) => {
-      if (stderr.length < 8192) stderr += chunk;
-    });
-    child.on('error', (err) => reject(new Error(`无法启动 ${CURL}: ${err.message}`)));
-    child.on('close', (code) => {
-      if (code !== 0 || !stdout) {
-        reject(new Error(`curl exit ${code}: ${(stderr || '').trim() || '无响应'}`));
-        return;
-      }
-      try {
-        resolve(parseCommit(stdout));
-      } catch (err) {
-        reject(err);
-      }
-    });
+    req.on('error', (err) => reject(err));
+    req.setTimeout(20000, () => req.destroy(new Error('timeout')));
   });
+}
+
+async function fetchLatestCommit() {
+  const attempts = 3;
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try { return parseCommit(await httpsOnce()); }
+    catch (err) { lastErr = err; if (i < attempts - 1) await new Promise((r) => setTimeout(r, 600)); }
+  }
+  throw lastErr;
 }
 
 /**

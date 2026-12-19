@@ -35,6 +35,34 @@ $NodeExe     = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 if (-not $NodeExe) { $NodeExe = Join-Path $env:ProgramFiles 'nodejs\node.exe' }
 $Actions     = Join-Path $Root 'tools\tray-actions.mjs'
 $Launcher    = Join-Path $Root 'tools\launch-detached.mjs'
+
+# 干净环境启动 Node helper：剥掉会话注入的 NODE_OPTIONS（可能指向客户端升级后
+# 已删除的版本化 shim 路径）与全部代理变量，调用后恢复，stderr 写入 trace 不吞错。
+# 托盘进程由任务计划/自启长期驻留，会继承拉起那一刻的环境快照，故必须就地清理。
+function Invoke-NodeClean {
+  param([string[]]$NodeArgs)
+  $savedNodeOptions = [Environment]::GetEnvironmentVariable('NODE_OPTIONS', 'Process')
+  $savedProxy = @{}
+  foreach ($k in @(Get-ChildItem Env: | Where-Object { $_.Name -match '(?i)proxy' })) {
+    $savedProxy[$k.Name] = $k.Value
+  }
+  $env:NODE_OPTIONS = $null
+  foreach ($k in @($savedProxy.Keys)) { Remove-Item ("Env:" + $k) -ErrorAction SilentlyContinue }
+  Push-Location $Root
+  try {
+    $out = (& $NodeExe @NodeArgs 2>&1 | Out-String).Trim()
+    if ($out) { Write-TrayTrace ('node-helper stderr/out: ' + $out.Substring(0, [Math]::Min(300, $out.Length))) }
+    return $out
+  } catch {
+    Write-TrayTrace ('node-helper threw: ' + $_.Exception.Message)
+    return ''
+  } finally {
+    Pop-Location
+    if ($null -eq $savedNodeOptions) { Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue }
+    else { $env:NODE_OPTIONS = $savedNodeOptions }
+    foreach ($k in @($savedProxy.Keys)) { Set-Item ("Env:" + $k) $savedProxy[$k] -ErrorAction SilentlyContinue }
+  }
+}
 # 控制台 / 桥端口跟随 .env（DASHBOARD_PORT / WORKBUDDY_PORT），默认 8792 / 8790
 $DashboardPort = 8792
 $BridgePort    = 8790
@@ -195,8 +223,7 @@ function Get-PortOwner([int]$port) {
 
 function Start-Server {
   if (-not (Test-Server)) {
-    Push-Location $Root
-    try { & $NodeExe $Launcher | Out-Null } catch { } finally { Pop-Location }
+    [void](Invoke-NodeClean -NodeArgs @($Launcher))
   }
 }
 function Stop-Server {
@@ -217,29 +244,21 @@ function Show-Console {
     [void][WbTrayWin32]::SetForegroundWindow($h)
   } else {
     Start-Server
-    Push-Location $Root
-    try { & $NodeExe $Actions open | Out-Null } catch { } finally { Pop-Location }
+    [void](Invoke-NodeClean -NodeArgs @($Actions, 'open'))
   }
 }
 function Show-Log {
-  Push-Location $Root
-  try { & $NodeExe $Actions log | Out-Null } catch { } finally { Pop-Location }
+  [void](Invoke-NodeClean -NodeArgs @($Actions, 'log'))
 }
 
 # ---------------- detect upstream updates (on demand, from tray) ----------------
 function Open-CommitUrl([string]$url) {
   if (-not $url) { return }
-  Push-Location $Root
-  try { & $NodeExe $Actions open-url $url | Out-Null } catch { } finally { Pop-Location }
+  [void](Invoke-NodeClean -NodeArgs @($Actions, 'open-url', $url))
 }
 function Check-Updates {
   Start-Server
-  Push-Location $Root
-  try {
-    $raw = (& $NodeExe $Actions check-update 2>$null | Out-String).Trim()
-  } catch {
-    $raw = ''
-  } finally { Pop-Location }
+  $raw = Invoke-NodeClean -NodeArgs @($Actions, 'check-update')
   Write-TrayTrace ('check-update raw: ' + $raw)
 
   $info = $null
@@ -264,10 +283,15 @@ function Check-Updates {
     $c = $info.commit
     $date = [string]$c.date
     $msg = [string]$c.message
-    $body = "发现上游新提交：`n`n提交日期：" + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n是否打开该提交页面？"
+    $body = "发现上游新提交：`n`n提交日期：" + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n现在立即更新到本地？`n`n[是] = 立即下载上游代码覆盖本地并自动重启服务`n[否] = 稍后再说（本次不更新）"
     $ans = [System.Windows.Forms.MessageBox]::Show(
       $body, 'WorkBuddy Bridge · 发现新提交', 'YesNo', 'Question')
-    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Open-CommitUrl ([string]$c.url) }
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+      Write-TrayTrace 'user chose UPDATE NOW -> apply-update'
+      [void](Invoke-NodeClean -NodeArgs @($Actions, 'apply-update'))
+    } else {
+      Write-TrayTrace 'user chose LATER'
+    }
   } else {
     $sha = ''
     if ($info.commit -and $info.commit.sha) {

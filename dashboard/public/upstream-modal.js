@@ -141,6 +141,32 @@
       });
     }, false);
 
+    var applyNow = mkBtn('立即更新', 'wb-primary', function () {
+      applyNow.disabled = true;
+      var ok = window.confirm(
+        '现在立即更新到本地？\n\n' +
+        '[确定] = 打开更新窗口，下载上游代码覆盖本地，然后自动重启服务与托盘\n' +
+        '[取消] = 稍后再说（本次不更新）');
+      if (!ok) { applyNow.disabled = false; return; }
+      fetch('/api/upstream-commits/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-workbuddy-panel': '1' },
+        body: '{}'
+      }).then(function (r) {
+        return r.json().then(function (b) { return { r: r, b: b }; });
+      }).then(function (x) {
+        if (x.r.ok && x.b && x.b.ok) {
+          dismissSession(sha);
+          close();
+          return;
+        }
+        throw new Error((x.b && x.b.error) || ('HTTP ' + x.r.status));
+      }).catch(function (e) {
+        applyNow.disabled = false;
+        window.alert('启动更新失败：' + ((e && e.message) || e));
+      });
+    }, false);
+
     var view = mkBtn('查看提交', 'wb-primary', function () {
       dismissSession(sha);
       if (c.url) window.open(c.url, '_blank', 'noopener,noreferrer');
@@ -149,6 +175,7 @@
 
     actions.appendChild(later);
     actions.appendChild(ack);
+    actions.appendChild(applyNow);
     actions.appendChild(view);
 
     card.appendChild(kicker);
