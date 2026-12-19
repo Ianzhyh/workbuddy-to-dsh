@@ -12,6 +12,8 @@ import { LimitsPanel } from './components/panels/LimitsPanel';
 import { ModelsPanel } from './components/panels/ModelsPanel';
 import { RequestsPanel } from './components/panels/RequestsPanel';
 import { UsagePanel } from './components/panels/UsagePanel';
+import { SettingsPanel } from './components/panels/SettingsPanel';
+import { UpstreamUpdateModal } from './components/UpstreamUpdateModal';
 import { CommandPalette } from './components/ui/CommandPalette';
 import { DialogProvider, useDialog } from './components/ui/Dialog';
 import { FloatingToast } from './components/ui/Toast';
@@ -122,7 +124,7 @@ const ConsoleWorkspace: React.FC = () => {
     }
   };
 
-  const show = (sec: 'overview' | 'models' | 'playground' | 'clients' | 'import') =>
+  const show = (sec: 'overview' | 'models' | 'playground' | 'clients' | 'import' | 'settings') =>
     activeTab === 'all' || activeTab === sec;
 
   const b = overview?.bridge;
@@ -166,6 +168,8 @@ const ConsoleWorkspace: React.FC = () => {
             <DiagnosticsPanel />
           </>
         )}
+
+        {show('settings') && <SettingsPanel />}
       </ConsoleShell>
 
       <CommandPalette
@@ -204,6 +208,7 @@ const ConsoleWorkspace: React.FC = () => {
         bridgeOk={Boolean(b?.ok)}
       />
 
+      <UpstreamUpdateModal />
       <FloatingToast message={actionMsg} />
     </>
   );

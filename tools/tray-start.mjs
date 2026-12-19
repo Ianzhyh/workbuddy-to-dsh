@@ -1,5 +1,5 @@
 /**
- * 托盘模式一键启动（给根目录 `启动托盘.cmd` 双击用，零依赖）。
+ * 托盘模式一键启动（给根目录 `启动.cmd` 双击用，零依赖）。
  *
  * 普通用户不该记「先 node tools/launch-detached.mjs，再 node tools/launch-tray.mjs」：
  * 这里一次做完三件事，并把结果说人话打出来 ——

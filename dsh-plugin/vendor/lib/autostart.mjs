@@ -1,0 +1,87 @@
+/**
+ * Windows 开机自启动（HKCU Run 键）读写 —— 控制台设置页与托盘菜单共用一份口径。
+ *
+ * 值名 `WorkBuddyBridgeTray`、内容 `"<node.exe>" "<项目>\tools\autostart.mjs"`
+ * 与 tools/tray-manager.ps1 的 Get-AutoStartCommand 完全一致：托盘勾选与控制台
+ * 设置页开关操作的是同一条注册表值，谁改完另一边都能看到。
+ *
+ * 为什么走系统自带 PowerShell 的 Set-ItemProperty / Get-ItemProperty 而不是 reg.exe：
+ *   - 托盘脚本本来就用同一套 cmdlet，语义一致；
+ *   - 某些受限环境把 reg.exe 列进程序黑名单（本机沙箱实测被拦），PS 不受影响；
+ *   - 值通过环境变量传入，路径含空格 / 中文 / 单引号都不用拼转义。
+ *
+ * 只写 HKCU（当前用户），不需要管理员权限；非 Windows 返回 supported:false。
+ */
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+export const AUTOSTART_RUN_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+export const AUTOSTART_VALUE_NAME = 'WorkBuddyBridgeTray';
+
+const trim = (s) => String(s || '').trim().slice(0, 300);
+
+/** 开机自启命令：与 tray-manager.ps1 的 Get-AutoStartCommand 同格式。 */
+export function autostartCommand(nodePath, root) {
+  return `"${nodePath}" "${join(root, 'tools', 'autostart.mjs')}"`;
+}
+
+function runPs(script, env, { run = spawnSync, platform = process.platform } = {}) {
+  const exe = platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  try {
+    return run(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', windowsHide: true, timeout: 8000, env: { ...process.env, ...env },
+    });
+  } catch (err) {
+    return { status: 1, stdout: '', stderr: trim(err?.message || err) };
+  }
+}
+
+const QUERY_SCRIPT = [
+  `$v = (Get-ItemProperty -LiteralPath '${AUTOSTART_RUN_KEY}' -Name '${AUTOSTART_VALUE_NAME}' -ErrorAction SilentlyContinue).${AUTOSTART_VALUE_NAME}`,
+  'if ($null -ne $v) { [Console]::Out.Write([string]$v) }',
+].join('; ');
+
+const ENABLE_SCRIPT = [
+  `try { Set-ItemProperty -LiteralPath '${AUTOSTART_RUN_KEY}' -Name '${AUTOSTART_VALUE_NAME}' -Value $env:WB_AUTOSTART_CMD -Type String; exit 0 }`,
+  'catch { [Console]::Error.Write($_.Exception.Message); exit 1 }',
+].join(' ');
+
+const DISABLE_SCRIPT = [
+  `try { Remove-ItemProperty -LiteralPath '${AUTOSTART_RUN_KEY}' -Name '${AUTOSTART_VALUE_NAME}' -ErrorAction SilentlyContinue; exit 0 }`,
+  'catch { [Console]::Error.Write($_.Exception.Message); exit 1 }',
+].join(' ');
+
+/**
+ * 读取当前状态。`run` 可注入（单测用）。
+ * @returns {{supported:boolean, enabled:boolean, command:string}}
+ */
+export function readAutostart({ platform = process.platform, run = spawnSync } = {}) {
+  if (platform !== 'win32') return { supported: false, enabled: false, command: '' };
+  const r = runPs(QUERY_SCRIPT, {}, { run, platform });
+  if (!r || r.status !== 0) return { supported: true, enabled: false, command: '' };
+  const command = String(r.stdout || '').trim();
+  return { supported: true, enabled: command !== '', command };
+}
+
+/**
+ * 开启 / 关闭开机自启。
+ * @returns {{supported:boolean, enabled:boolean, command?:string, error?:string}}
+ */
+export function setAutostart(enabled, { platform = process.platform, root = '', nodePath = process.execPath, run = spawnSync } = {}) {
+  if (platform !== 'win32') return { supported: false, enabled: false, error: '仅 Windows 支持开机自启动' };
+  if (enabled) {
+    if (!root) return { supported: true, enabled: false, error: '缺少项目目录' };
+    const command = autostartCommand(nodePath, root);
+    const r = runPs(ENABLE_SCRIPT, { WB_AUTOSTART_CMD: command }, { run, platform });
+    if (!r || r.status !== 0) {
+      return { supported: true, enabled: readAutostart({ platform, run }).enabled, error: trim(r?.stderr || r?.stdout || '写入开机自启动失败') };
+    }
+    return { supported: true, enabled: true, command };
+  }
+  const r = runPs(DISABLE_SCRIPT, {}, { run, platform });
+  const status = readAutostart({ platform, run });
+  if (r && r.status !== 0) {
+    return { ...status, error: trim(r.stderr || r.stdout || '关闭开机自启动失败') };
+  }
+  return status;
+}

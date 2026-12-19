@@ -3,7 +3,7 @@
 export type Lang = 'zh' | 'en';
 export type Theme = 'light' | 'dark';
 export type AccentId = 'blue' | 'terracotta' | 'moss' | 'violet' | 'teal';
-export type NavTab = 'all' | 'overview' | 'models' | 'playground' | 'clients' | 'import';
+export type NavTab = 'all' | 'overview' | 'models' | 'playground' | 'clients' | 'import' | 'settings';
 
 export interface BridgeAuth {
   source?: string;

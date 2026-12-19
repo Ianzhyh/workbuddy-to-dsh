@@ -129,15 +129,14 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
 ## Quick start (Windows)
 
 1. `git clone https://github.com/Ianzhyh/workbuddy-to-dsh && cd workbuddy-to-dsh`
-2. Double-click `启动.cmd` — it locates Node.js, starts the bridge + console and
-   opens `http://127.0.0.1:8792` in your browser.
-   Prefer no console window? Double-click `启动托盘.cmd` instead: it starts the
-   console + system tray silently, opens the browser once, and puts **Open console /
-   Live log / Check for updates / Service status (restart, stop) / Start at login**
-   in the tray right-click menu. The icon may sit in the `^` hidden-icons area — a
-   balloon tip points to it on startup. `启动.cmd` (foreground) and `启动托盘.cmd`
-   (background tray) can be mixed freely; launching twice never duplicates services
-   or tray icons.
+2. Double-click `启动.cmd` — it locates Node.js, starts the bridge + console **silently
+   in the background with a system tray icon**, and opens `http://127.0.0.1:8792` in
+   your browser. The launcher window closes itself; the console + tray keep running.
+   The tray icon may sit under the `^` hidden-icons area — double-click it to open the
+   console, right-click for live log / check for updates / update now / start at login /
+   restart or stop services. The **Settings** tab in the console also has switches for
+   update popups and start-at-login, plus a one-click background update (git fetch +
+   fast-forward, auto-restart; never jumps to GitHub).
 3. Open the **Client setup** tab for one-click client configuration or Base URL & token:
    - OpenAI-compatible: `http://127.0.0.1:8790/v1`
    - Anthropic: `http://127.0.0.1:8790` (no `/v1`)

@@ -96,6 +96,8 @@ import {
 } from '../lib/limits.mjs';
 // 本地增强：上游提交监控（fire-and-forget，前端据此弹窗提醒新 commit）。
 import { acknowledgeUpstream, checkUpstreamNow, startUpstreamWatch, upstreamStatus } from './upstream-watch.mjs';
+import { readAutostart, setAutostart } from '../lib/autostart.mjs';
+import { runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
 
 // ── 基础工具 ────────────────────────────────────────────────────────────
 
@@ -1736,6 +1738,49 @@ function startIdleExitWatchdog() {
   timer.unref?.();
 }
 
+/** 一键更新进行中（防并发重复 git fetch / merge）。 */
+let upstreamUpdateTask = null;
+let consoleRestartScheduled = false;
+
+/**
+ * 自更新成功后让新代码生效：先重启桥（若在跑），再由独立脚本等本进程退出后
+ * 拉起新的控制台进程。页面侧会轮询 /api/version 直到 pid 变化再刷新。
+ */
+function scheduleConsoleRestartForUpdate() {
+  if (consoleRestartScheduled) return;
+  consoleRestartScheduled = true;
+  setTimeout(async () => {
+    try {
+      const health = await bridgeHealth().catch(() => null);
+      if (health?.running) {
+        await runBridgeLifecycle(async () => {
+          const stopped = await stopBridgeAndWait();
+          if (stopped?.stopped === true) await startBridgeAndWait();
+        });
+      }
+    } catch (err) {
+      console.warn(`更新后重启桥失败（不影响控制台重启）：${err?.message || err}`);
+    }
+    try {
+      const child = spawn(process.execPath, [join(config.paths.root, 'tools', 'restart-console.mjs'), '--parent', String(process.pid)], {
+        cwd: config.paths.root,
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+        env: { ...process.env, DASHBOARD_OPEN_BROWSER: '0' },
+      });
+      child.on('error', () => { /* 拉起失败时用户可手动重启 */ });
+      child.unref();
+    } catch { /* 同上 */ }
+    console.log('控制台即将重启以加载更新后的代码…');
+    try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+    const force = setTimeout(() => process.exit(0), 2000);
+    force.unref?.();
+  }, 400);
+}
+
 const server = createServer(async (req, res) => {
   activeRequests += 1;
   let released = false;
@@ -1839,7 +1884,7 @@ const server = createServer(async (req, res) => {
      */
     /* 本地增强：上游提交检查（只读）——返回内存里后台异步查到的结果，不联网不阻塞。 */
     if (route === '/api/upstream-commits' && (req.method === 'GET' || req.method === 'HEAD')) {
-      return sendJson(res, 200, upstreamStatus());
+      return sendJson(res, 200, { ...upstreamStatus(), autoUpdate: selfUpdateCapability(config.paths.root) });
     }
     /* 用户点「我已经更新了」：把当前上游 sha 确认为新基准，此后不再提示。 */
     if (route === '/api/upstream-commits/ack' && req.method === 'POST') {
@@ -1852,6 +1897,42 @@ const server = createServer(async (req, res) => {
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: String(err.message || err) });
       }
+    }
+    /*
+     * 一键更新（后台快进拉取，不跳转浏览器）：POST 需面板头。
+     * git 子进程异步执行，不阻塞事件循环；成功后记录新基准并安排控制台/桥重启。
+     */
+    if (route === '/api/upstream-commits/update' && req.method === 'POST') {
+      if (upstreamUpdateTask) return sendJson(res, 200, { ok: false, error: '已有更新任务在进行中，请稍候' });
+      upstreamUpdateTask = runSelfUpdate(config.paths.root);
+      let result;
+      try {
+        result = await upstreamUpdateTask;
+      } catch (err) {
+        result = { ok: false, error: String(err?.message || err) };
+      } finally {
+        upstreamUpdateTask = null;
+      }
+      if (result.ok && (result.updated || result.upToDate)) {
+        acknowledgeUpstream(result.to || result.sha || '');
+      }
+      if (result.ok && result.updated) scheduleConsoleRestartForUpdate();
+      return sendJson(res, 200, result);
+    }
+    /* 设置页：开机自启动开关（HKCU Run，与托盘菜单同一条值；仅 Windows 支持）。 */
+    if (route === '/api/system/autostart' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(res, 200, { ok: true, ...readAutostart() });
+    }
+    if (route === '/api/system/autostart' && req.method === 'POST') {
+      let body;
+      try {
+        body = JSON.parse(await readBody(req, 64 * 1024));
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
+      }
+      const result = setAutostart(body?.enabled === true, { root: config.paths.root, nodePath: process.execPath });
+      return sendJson(res, result.error ? 500 : 200, { ok: !result.error, ...result });
     }
     if (route === '/api/version' && (req.method === 'GET' || req.method === 'HEAD')) {
       return sendJson(res, 200, {

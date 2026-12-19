@@ -298,10 +298,28 @@ function Check-Updates {
     $c = $info.commit
     $date = [string]$c.date
     $msg = [string]$c.message
-    $body = "发现上游新提交：`n`n提交日期：" + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n是否打开该提交页面？"
+    $body = "发现上游新提交：`n`n提交日期：" + $date + "`n提交说明：" + $msg + "`n`n" + $disc + "`n`n是：立即在后台更新并重启控制台（推荐）`n否：打开提交页面查看`n取消：稍后再说"
     $ans = [System.Windows.Forms.MessageBox]::Show(
-      $body, 'WorkBuddy Bridge · 发现新提交', 'YesNo', 'Question')
-    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Open-CommitUrl ([string]$c.url) }
+      $body, 'WorkBuddy Bridge · 发现新提交', 'YesNoCancel', 'Question')
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+      Push-Location $Root
+      try { $updRaw = (& $NodeExe $Actions update 2>$null | Out-String).Trim() } catch { $updRaw = '' } finally { Pop-Location }
+      Write-TrayTrace ('update raw: ' + $updRaw)
+      $upd = $null
+      if ($updRaw) { try { $upd = $updRaw | ConvertFrom-Json } catch { $upd = $null } }
+      if ($upd -and $upd.ok -and $upd.updated) {
+        $to = [string]$upd.to
+        if ($to.Length -gt 8) { $to = $to.Substring(0, 8) }
+        [System.Windows.Forms.MessageBox]::Show(
+          ('已更新到 ' + $to + "，控制台与桥正在后台重启。`n稍等几秒刷新控制台页面即可（页面会自动重载）。"),
+          'WorkBuddy Bridge · 更新完成', 'OK', 'Information')
+      } elseif ($upd -and $upd.ok -and $upd.upToDate) {
+        [System.Windows.Forms.MessageBox]::Show('当前已经是最新版本，无需更新。', 'WorkBuddy Bridge · 检测更新', 'OK', 'Information')
+      } else {
+        $uerr = if ($upd -and $upd.error) { [string]$upd.error } else { '未知错误' }
+        [System.Windows.Forms.MessageBox]::Show(('更新失败：' + $uerr + "`n`n" + $disc), 'WorkBuddy Bridge · 更新失败', 'OK', 'Warning')
+      }
+    } elseif ($ans -eq [System.Windows.Forms.DialogResult]::No) { Open-CommitUrl ([string]$c.url) }
   } else {
     $sha = ''
     if ($info.commit -and $info.commit.sha) {
@@ -350,6 +368,7 @@ $menu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 $script:rgnApplied = $false
 
 $itemOpen = $menu.Items.Add('打开控制台')
+$itemOpen.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
 $itemOpen.add_Click({ Show-Console })
 $itemLog = $menu.Items.Add('查看实时日志')
 $itemLog.add_Click({ Show-Log })
@@ -389,19 +408,26 @@ function Update-StatusItems {
 
 $menu.Items.Add('-') | Out-Null
 
-# CheckOnClick flips Checked before Click fires; the handler persists that state.
-$script:itemAutoStart = $menu.Items.Add('开机自动启动')
-$script:itemAutoStart.CheckOnClick = $true
-$script:itemAutoStart.Checked = (Test-AutoStartEnabled)
+# 直接显示状态的开关（菜单项文字带「已开启 ✓ / 未开启」）：默认的勾选标记被
+# 自绘圆角菜单盖掉时用户看不出它是开关；状态文字在任何渲染器下都一眼可辨。
+function Update-AutoStartItem {
+  if (Test-AutoStartEnabled) {
+    $script:itemAutoStart.Text = '开机自动启动：已开启  ✓'
+  } else {
+    $script:itemAutoStart.Text = '开机自动启动：未开启'
+  }
+}
+$script:itemAutoStart = $menu.Items.Add('开机自动启动：未开启')
 $script:itemAutoStart.add_Click({
   try {
-    if ($script:itemAutoStart.Checked) {
+    $currently = Test-AutoStartEnabled
+    if (-not $currently) {
       $cmd = Get-AutoStartCommand
       if (-not $cmd) {
         [System.Windows.Forms.MessageBox]::Show(
           '未找到 Node.js 或启动脚本，无法启用开机自启动。',
           'WorkBuddy Bridge', 'OK', 'Warning')
-        $script:itemAutoStart.Checked = $false
+        Update-AutoStartItem
         return
       }
       if (-not (Test-Path -LiteralPath $script:RunKeyPath)) { New-Item -Path $script:RunKeyPath -Force | Out-Null }
@@ -411,11 +437,13 @@ $script:itemAutoStart.add_Click({
     } else {
       Remove-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunValueName -ErrorAction SilentlyContinue
       Write-TrayTrace 'autostart disabled'
-      Show-Balloon '已关闭开机自动启动' '下次登录 Windows 时不再自动启动，需要时双击 启动.cmd 或 启动托盘.cmd。'
+      Show-Balloon '已关闭开机自动启动' '下次登录 Windows 时不再自动启动，需要时双击 启动.cmd。'
     }
+    Update-AutoStartItem
   } catch {
     Write-TrayTrace ('autostart toggle failed: ' + $_.Exception.Message)
     Show-Balloon '开机自动启动设置失败' ('原因：' + $_.Exception.Message) 'Warning'
+    Update-AutoStartItem
   }
 })
 
@@ -451,7 +479,7 @@ $tray.Text = 'WorkBuddy 本地 API 桥 · 控制台（双击打开）'
 # no WMI) so the grouping always reflects reality.
 $menu.add_Opening({
   Update-StatusItems
-  $script:itemAutoStart.Checked = (Test-AutoStartEnabled)
+  Update-AutoStartItem
   # Clip the popup to a rounded rectangle ONCE (handle exists at first open).
   # SetWindowRgn takes ownership; never call it again or DeleteObject here.
   if (-not $script:rgnApplied) {
@@ -474,7 +502,7 @@ $tray.add_DoubleClick({ Show-Console })
 $script:tray = $tray
 Write-TrayTrace 'tray icon created'
 # 首次可见时给一条气泡提示：托盘图标常被 Windows 收进「^」隐藏区，不提示很多人找不到
-Show-Balloon 'WorkBuddy 桥已在后台运行' "双击图标打开控制台；右键可检测更新、开启开机自启、重启或停止服务。`n找不到图标时，点任务栏右下角的「^」展开隐藏图标。"
+Show-Balloon 'WorkBuddy 桥已在后台运行' "双击图标打开控制台；右键可检测更新、一键更新、开关开机自启、重启或停止服务。`n找不到图标时，点任务栏右下角的「^」展开隐藏图标。"
 
 
 # ---------------- minimize-to-tray polling (500ms, WMI-free) ----------------

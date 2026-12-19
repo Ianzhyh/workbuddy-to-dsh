@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Settings,
   Square,
   Sun,
   X,
@@ -216,6 +217,11 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
       id: 'import',
       label: t('对话导入', 'Import chats'),
       icon: <History className="h-[15px] w-[15px]" strokeWidth={1.8} />,
+    },
+    {
+      id: 'settings',
+      label: t('设置', 'Settings'),
+      icon: <Settings className="h-[15px] w-[15px]" strokeWidth={1.8} />,
     },
   ];
 

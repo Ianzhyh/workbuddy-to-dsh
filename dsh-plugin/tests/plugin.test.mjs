@@ -1373,44 +1373,54 @@ test('交叉校验（§6.0 纪律）：真产物 index.html 的识别标记必�
   );
 });
 
-test('PR #38 适配：真产物 index.html 与源模板都必须挂上游更新弹窗脚本', () => {
+test('控制台真产物：React 更新弹窗 + 设置板块，不再依赖外部 upstream-modal.js', () => {
   /**
-   * 弹窗脚本独立于 React 打包产物（dashboard/public/upstream-modal.js）。
-   * 只在构建产物里手加一行会被下一次 npm run web:build 覆盖掉 —— v1.26.0 就
-   * 这么把 PR #38 的提醒弹窗弄丢过；所以源模板 web/index.html 必须带着它，
-   * vite 构建（会剥外链脚本）也得把它补回产物。
+   * 旧版是 PR #38 的独立脚本（手加在构建产物里，重跑 web:build 就会丢，样式也和
+   * 控制台主题对不上）。现在挪进 React（UpstreamUpdateModal / SettingsPanel），
+   * 这里钉住：产物里不再有外链弹窗脚本、</body> 只出现一次（防止内联 bundle 被塞进注释）、
+   * 两个组件源码存在且关键行为还在。
    */
-  const built = readFileSync(join(PLUGIN_ROOT, '..', 'dashboard', 'public', 'index.html'), 'utf8');
-  const template = readFileSync(join(PLUGIN_ROOT, '..', 'web', 'index.html'), 'utf8');
-  const tag = /<script[^>]*src="\/upstream-modal\.js"[^>]*>/;
-  assert.match(built, tag, '构建产物 index.html 缺少 /upstream-modal.js 脚本标签');
-  assert.match(template, tag, '源模板 web/index.html 缺少 /upstream-modal.js（web:build 会再次把它丢掉）');
-  assert.ok(existsSync(join(PLUGIN_ROOT, '..', 'dashboard', 'public', 'upstream-modal.js')), '弹窗脚本文件本身不存在');
-  // 构建产物里 `</body>` 只许出现一次：注释/字符串里的字面量会让 vite 插件把整段
-  // 内联 bundle 塞进注释（页面白屏，而脚本标签 grep 还在），这里钉住这个坑。
+  const root = join(PLUGIN_ROOT, '..');
+  const built = readFileSync(join(root, 'dashboard', 'public', 'index.html'), 'utf8');
+  assert.ok(!built.includes('/upstream-modal.js'), '构建产物不应再加载已删除的 upstream-modal.js');
   assert.equal((built.match(/<\/body>/gi) || []).length, 1, '构建产物里 </body> 出现了多次（内联脚本可能被塞进注释/字符串）');
+  const modal = readFileSync(join(root, 'web', 'src', 'components', 'UpstreamUpdateModal.tsx'), 'utf8');
+  assert.match(modal, /\/api\/upstream-commits/, '弹窗必须读取上游更新状态');
+  assert.match(modal, /applyUpstreamUpdate/, '弹窗必须提供一键后台更新');
+  assert.match(modal, /getUpstreamNotify/, '弹窗必须受「更新提醒」开关控制');
+  const settings = readFileSync(join(root, 'web', 'src', 'components', 'panels', 'SettingsPanel.tsx'), 'utf8');
+  assert.match(settings, /id="upstreamNotifySwitch"/, '设置页缺少「更新提醒」开关');
+  assert.match(settings, /id="autostartSwitch"/, '设置页缺少「开机自动启动」开关');
+  assert.match(settings, /\/api\/system\/autostart/, '设置页开机自启必须走后端接口');
+  assert.ok(!existsSync(join(root, 'dashboard', 'public', 'upstream-modal.js')), '独立弹窗脚本应已删除');
 });
 
-test('Windows 托盘一键入口：启动托盘.cmd 纯 ASCII、脚本与文档/打包白名单齐全', () => {
+test('Windows 一键入口：启动.cmd 合并托盘模式（纯 ASCII、CRLF、脚本/文档/白名单齐全）', () => {
   const root = join(PLUGIN_ROOT, '..');
-  const cmdBuf = readFileSync(join(root, '启动托盘.cmd'));
+  const cmdBuf = readFileSync(join(root, '启动.cmd'));
   // cmd.exe 先按系统 ANSI 码页解析 .cmd 再执行 chcp —— 多字节字符会把命令本身弄坏
-  assert.ok([...cmdBuf].every((b) => b < 128), '启动托盘.cmd 必须纯 ASCII');
+  assert.ok([...cmdBuf].every((b) => b < 128), '启动.cmd 必须纯 ASCII');
   const cmd = cmdBuf.toString('utf8');
   assert.match(cmd, /chcp 65001/);
-  assert.match(cmd, /tools\\tray-start\.mjs/);
+  assert.match(cmd, /tools\\tray-start\.mjs/, '启动.cmd 必须走托盘模式一键启动');
+  assert.ok(!existsSync(join(root, '启动托盘.cmd')), '托盘入口已合并进 启动.cmd，不应再有 启动托盘.cmd');
   const starter = readFileSync(join(root, 'tools', 'tray-start.mjs'), 'utf8');
   for (const dep of ['launch-detached.mjs', 'launch-tray.mjs', 'tray-actions.mjs']) {
     assert.ok(starter.includes(dep), `tray-start.mjs 必须调用 ${dep}`);
   }
   assert.match(starter, /\/api\/version/, '必须先等控制台端口真的就绪再开浏览器');
+  assert.ok(existsSync(join(root, 'tools', 'restart-console.mjs')), '缺少一键更新后的控制台重启脚本');
   const ps1 = readFileSync(join(root, 'tools', 'tray-manager.ps1'));
   assert.deepEqual([...ps1.subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'tray-manager.ps1 必须保留 UTF-8 BOM（否则中文菜单乱码/解析失败）');
+  const ps1Text = ps1.toString('utf8');
+  assert.match(ps1Text, /Update-AutoStartItem/, '托盘开机自启必须是显式状态开关');
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  assert.ok(pkg.files.includes('tools/tray-start.mjs'), 'package.json files 白名单缺 tools/tray-start.mjs');
-  assert.ok(pkg.files.includes('启动托盘.cmd'), 'package.json files 白名单缺 启动托盘.cmd');
+  for (const f of ['tools/tray-start.mjs', 'tools/restart-console.mjs', 'lib/autostart.mjs', 'lib/self-update.mjs', '启动.cmd']) {
+    assert.ok(pkg.files.includes(f), `package.json files 白名单缺 ${f}`);
+  }
+  assert.ok(!pkg.files.includes('dashboard/public/upstream-modal.js'), 'package.json files 不应再含已删除的 upstream-modal.js');
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
-  assert.ok(readme.includes('启动托盘.cmd'), 'README 必须告诉普通用户双击 启动托盘.cmd');
+  assert.ok(readme.includes('启动.cmd') && readme.includes('设置'), 'README 必须说明合并后的 启动.cmd 与设置页');
 });
 
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {

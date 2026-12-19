@@ -13,6 +13,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Settings,
   Sparkles,
   Square,
   Stethoscope,
@@ -82,6 +83,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'tab-models', group: navGroup, label: t('可用模型', 'Available models'), keywords: 'models catalog probe speed tps 模型 目录 测速 体检', icon: <Cpu className="h-4 w-4" />, action: () => onSelectTab('models') },
       { id: 'tab-playground', group: navGroup, label: t('对话测试与诊断', 'Chat test & diagnostics'), keywords: 'chat playground diagnostics logs 对话 测试 诊断 日志', icon: <MessageSquare className="h-4 w-4" />, action: () => onSelectTab('playground') },
       { id: 'tab-clients', group: navGroup, label: t('客户端接入', 'Client setup'), keywords: 'clients connect codex claude opencode 客户端 接入 配置', icon: <Link2 className="h-4 w-4" />, action: () => onSelectTab('clients') },
+      { id: 'tab-settings', group: navGroup, label: t('设置', 'Settings'), keywords: 'settings preferences update notify autostart tray 设置 偏好 更新 提醒 自启 托盘', icon: <Settings className="h-4 w-4" />, action: () => onSelectTab('settings') },
 
       { id: 'act-refresh', group: actGroup, label: t('刷新全部面板', 'Refresh all panels'), keywords: 'refresh reload 刷新', icon: <RefreshCw className="h-4 w-4" />, action: onRefreshAll },
       ...(!bridgeOk ? [{ id: 'act-start', group: actGroup, label: t('启动桥服务', 'Start bridge'), keywords: 'start bridge 启动 桥', icon: <Play className="h-4 w-4" />, action: onStartBridge }] : []),

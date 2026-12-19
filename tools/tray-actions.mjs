@@ -5,6 +5,8 @@
  *   open         - launch the dashboard in a normal Chrome tab
  *   log          - open a visible console window tailing dashboard/server.log
  *   check-update - call the backend manual-check endpoint, print single-line JSON
+ *   update       - call the backend one-click update endpoint (git fast-forward +
+ *                  auto restart console/bridge), print single-line JSON
  *   open-url     - open an arbitrary URL in a normal Chrome tab
  *
  * Launches are detached so the PowerShell tray loop never blocks. check-update
@@ -101,6 +103,30 @@ if (action === 'open') {
       process.stdout.write(JSON.stringify({
         ok: false, hasUpdate: false, commit: null,
         checkedAt: null, error: String(err.message || err), disclaimer: '',
+      }) + '\n');
+    }
+  })();
+} else if (action === 'update') {
+  // 与控制台弹窗/设置页同一接口：后台 git fetch + fast-forward，成功自动重启
+  (async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/update`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
+        body: '{}',
+        signal: AbortSignal.timeout(180000),
+      });
+      const body = await res.json().catch(() => ({}));
+      process.stdout.write(JSON.stringify({
+        ok: res.ok && body.ok !== false,
+        updated: !!body.updated,
+        upToDate: !!body.upToDate,
+        to: body.to || body.sha || null,
+        error: body.error || null,
+      }) + '\n');
+    } catch (err) {
+      process.stdout.write(JSON.stringify({
+        ok: false, updated: false, upToDate: false, to: null, error: String(err.message || err),
       }) + '\n');
     }
   })();

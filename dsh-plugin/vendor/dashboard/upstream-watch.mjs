@@ -194,13 +194,19 @@ export function upstreamStatus() {
   };
 }
 
-/** 用户点「我已经更新了」：把当前 sha 确认为新基准，此后不再提示。 */
-export function acknowledgeUpstream() {
-  if (!cache.commit) return { ok: false, error: '尚无上游提交信息' };
+/**
+ * 用户点「我已经更新了」/ 一键更新成功：把指定 sha（缺省用最近检查到的提交）
+ * 确认为新基准，此后不再提示。
+ */
+export function acknowledgeUpstream(shaOverride = '') {
+  const sha = typeof shaOverride === 'string' && shaOverride.trim()
+    ? shaOverride.trim()
+    : (cache.commit?.sha || '');
+  if (!sha) return { ok: false, error: '尚无上游提交信息' };
   // 写状态失败不能回 ok：下次启动仍会按旧基准把它当新提交再弹一次，得如实告诉用户
-  if (!writeState({ lastSeenSha: cache.commit.sha, lastSeenAt: new Date().toISOString() })) {
+  if (!writeState({ lastSeenSha: sha, lastSeenAt: new Date().toISOString() })) {
     return { ok: false, error: '状态文件写入失败，确认未保存' };
   }
   cache.hasUpdate = false;
-  return { ok: true, sha: cache.commit.sha };
+  return { ok: true, sha };
 }
