@@ -36,6 +36,8 @@ const EXCLUDE_PREFIXES = [
   '.git/',
 ];
 const isExcluded = (rel) => EXCLUDE_PREFIXES.some((p) => rel === p.slice(0, -1) || rel.startsWith(p));
+// 扫描产物/评估报告本身会列出候选符号与路径；不排除会让下一轮扫描把报告当引用（自污染）。
+const ANALYSIS_DOCS = new Set(['dead-code-report.md', 'fix_plan.md', 'api-header-audit.md', 'env-injection-audit.md']);
 const isTestFile = (rel) => /(^|\/)(tests?|__tests__)\//.test(rel) || /\.(test|spec)\.(mjs|js|cjs|ts|tsx)$/.test(rel);
 const isCodeFile = (rel) => CODE_EXT.has(rel.slice(rel.lastIndexOf('.')).toLowerCase());
 const isTextFile = (rel) => TEXT_EXT.has(rel.slice(rel.lastIndexOf('.')).toLowerCase());
@@ -53,7 +55,7 @@ function trackedFiles() {
   return r.stdout.split('\0').filter(Boolean).map(norm);
 }
 
-const allFiles = trackedFiles().filter((f) => !isExcluded(f));
+const allFiles = trackedFiles().filter((f) => !isExcluded(f) && !ANALYSIS_DOCS.has(f));
 const codeFiles = allFiles.filter((f) => isCodeFile(f));
 const sourceCodeFiles = codeFiles.filter((f) => !isTestFile(f));
 const textFiles = allFiles.filter((f) => isTextFile(f));

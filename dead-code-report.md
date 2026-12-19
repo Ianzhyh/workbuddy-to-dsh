@@ -1,17 +1,17 @@
 # 死代码候选清单（自动扫描，供人工确认）
 
-生成时间：2026-12-19T16:45:41.269Z
-扫描范围：515 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 377 个。
+生成时间：2026-12-19T16:56:59.607Z
+扫描范围：515 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 378 个。
 
 > 限制：文本/标识符级扫描。动态字符串拼接、反射调用、外部运行时按约定消费（非包入口）可能误报。
 > 程序不会自动删除任何东西；请按分节确认后再分批删。
 
 ## 汇总
 
-- deadFiles: 26
+- deadFiles: 27
 - unusedExports: 9
 - internalOnlyExports: 54
-- testOrDocOnlyExports: 111
+- testOrDocOnlyExports: 114
 - duplicateExportNames: 80
 - duplicateFunctionGroups: 38
 - duplicateFileGroups: 1
@@ -20,6 +20,7 @@
 
 - `tools/cua-bridge.mjs`（539 行 / 17569 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/audit-ux.mjs`（229 行 / 11937 B）— 无相对 import、无路径提及、非入口/脚本/测试
+- `tools/dev/bench.mjs`（328 行 / 13585 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/codex-mcp-tools-probe/probe.mjs`（427 行 / 24481 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/probe-arrow-shot.mjs`（53 行 / 2211 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/probe-codex-standalone-websearch.mjs`（98 行 / 4228 B）— 无相对 import、无路径提及、非入口/脚本/测试
@@ -151,10 +152,12 @@
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:111` `releaseDownloadTarget` — same: L637; test: dsh-plugin/tests/plugin-update.test.mjs:22, dsh-plugin/tests/plugin-update.test.mjs:135, dsh-plugin/tests/plugin-update.test.mjs:137, dsh-plugin/tests/plugin-update.test.mjs:139, dsh-plugin/tests/plugin-update.test.mjs:141
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:219` `extractPackageEntries` — same: L695; test: dsh-plugin/tests/plugin-update.test.mjs:18, dsh-plugin/tests/plugin-update.test.mjs:144, dsh-plugin/tests/plugin-update.test.mjs:146, dsh-plugin/tests/plugin-update.test.mjs:155, dsh-plugin/tests/plugin-update.test.mjs:168
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:259` `validatePackageEntries` — same: L696; test: dsh-plugin/tests/plugin-update.test.mjs:24, dsh-plugin/tests/plugin-update.test.mjs:144, dsh-plugin/tests/plugin-update.test.mjs:148, dsh-plugin/tests/plugin-update.test.mjs:149, dsh-plugin/tests/plugin-update.test.mjs:150
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:282` `downloadWithCurl` — same: L499, L511; test: dsh-plugin/tests/plugin-update.test.mjs:17, dsh-plugin/tests/plugin-update.test.mjs:649, dsh-plugin/tests/plugin-update.test.mjs:680, dsh-plugin/tests/plugin-update.test.mjs:687, dsh-plugin/tests/plugin-update.test.mjs:705
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:416` `prepareApply` — same: L707; test: dsh-plugin/tests/plugin-update.test.mjs:20, dsh-plugin/tests/plugin-update.test.mjs:723
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:451` `applyEntries` — same: L712; test: dsh-plugin/tests/plugin-update.test.mjs:14, dsh-plugin/tests/plugin-update.test.mjs:710, dsh-plugin/tests/plugin-update.test.mjs:725
 - [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:467` `rollbackManifest` — same: L738, L843; test: dsh-plugin/tests/plugin-update.test.mjs:23, dsh-plugin/tests/plugin-update.test.mjs:710, dsh-plugin/tests/plugin-update.test.mjs:728
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:47` `compareVersions` — same: L77; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1513, dsh-plugin/tests/plugin.test.mjs:1514, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:18
+- [仅测试引用] `dsh-plugin/lib/release-update.mjs:61` `parseReleaseFeed` — same: L234; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1506, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:25, dsh-plugin/tests/release-update.test.mjs:26
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:213` `resetReleaseCache` — test: dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:45, dsh-plugin/tests/release-update.test.mjs:70
 - [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:15` `SEARCH_KEY_REF` — same: L63, L85, L97; test: dsh-plugin/tests/web-search-auto-apply.test.mjs:19, dsh-plugin/tests/web-search-auto-apply.test.mjs:208, dsh-plugin/tests/web-search-auto-apply.test.mjs:210, dsh-plugin/tests/web-search-auto-apply.test.mjs:238, dsh-plugin/tests/web-search-auto-apply.test.mjs:303
 - [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:32` `SEARCH_CHANNEL_DEEPSEEK` — same: L785; test: dsh-plugin/tests/web-search-switch.test.mjs:35, dsh-plugin/tests/web-search-switch.test.mjs:111, dsh-plugin/tests/web-search-switch.test.mjs:119
@@ -170,8 +173,9 @@
 - [仅测试引用] `lib/atrest.mjs:99` `deriveAtRestKey` — same: L153, L280, L314; test: lib/atrest.test.mjs:12, lib/atrest.test.mjs:23, lib/atrest.test.mjs:97, lib/atrest.test.mjs:99, lib/atrest.test.mjs:161
 - [仅测试引用] `lib/atrest.mjs:157` `sealEncryptedField` — same: L159; test: lib/atrest.test.mjs:29, lib/atrest.test.mjs:246, lib/atrest.test.mjs:254, lib/atrest.test.mjs:256, lib/atrest.test.mjs:263
 - [仅测试引用] `lib/atrest.mjs:342` `resetKeyPayloadCache` — test: lib/atrest.test.mjs:176, lib/atrest.test.mjs:236
-- [仅测试引用] `lib/autostart.mjs:19` `AUTOSTART_VALUE_NAME` — same: L40, L40, L45; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:32
-- [仅测试引用] `lib/autostart.mjs:24` `autostartCommand` — same: L127; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:7, lib/autostart.test.mjs:8, lib/autostart.test.mjs:52, lib/autostart.test.mjs:53
+- [仅测试引用] `lib/autostart.mjs:19` `AUTOSTART_VALUE_NAME` — same: L40, L40, L45; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:32, lib/autostart.test.mjs:95, lib/autostart.test.mjs:100
+- [仅测试引用] `lib/autostart.mjs:24` `autostartCommand` — same: L184; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:7, lib/autostart.test.mjs:8, lib/autostart.test.mjs:52, lib/autostart.test.mjs:53
+- [仅测试引用] `lib/autostart.mjs:114` `parseAutostartRegOutput` — same: L148; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:90, lib/autostart.test.mjs:92, lib/autostart.test.mjs:99, lib/autostart.test.mjs:100
 - [仅测试引用] `lib/busy.mjs:220` `busyDisplaySuffix` — test: bridge/busy.test.mjs:95, bridge/busy.test.mjs:96, bridge/busy.test.mjs:97, bridge/busy.test.mjs:98
 - [仅测试引用] `lib/busy.mjs:247` `attachBusyLevels` — test: bridge/busy.test.mjs:109, bridge/busy.test.mjs:112
 - [仅测试引用] `lib/client-connect.mjs:462` `tomlTopLevel` — same: L590, L630; test: lib/client-connect.test.mjs:37, lib/client-connect.test.mjs:412, lib/client-connect.test.mjs:429, lib/client-connect.test.mjs:440
@@ -197,7 +201,7 @@
 - [仅测试引用] `lib/dsh.mjs:679` `buildSettings` — same: L711, L718, L719; test: dsh-plugin/tests/security.test.mjs:87, dsh-plugin/tests/security.test.mjs:88, dsh-plugin/tests/security.test.mjs:90
 - [仅测试引用] `lib/failover.mjs:42` `accountRegionOf` — same: L86, L87, L202; test: lib/account-health.test.mjs:10, lib/account-health.test.mjs:169, lib/account-health.test.mjs:170, lib/account-health.test.mjs:171, lib/account-health.test.mjs:172
 - [仅测试引用] `lib/failover.mjs:117` `CREDITS_EXPIRING_MS` — same: L155; test: lib/expiring.test.mjs:18, lib/expiring.test.mjs:73
-- [仅测试引用] `lib/failover.mjs:459` `isAccountAuthInvalid` — test: lib/credential-health.test.mjs:20, lib/credential-health.test.mjs:133, lib/credential-health.test.mjs:134, lib/credential-health.test.mjs:135, lib/credential-health.test.mjs:136
+- [仅测试引用] `lib/failover.mjs:469` `isAccountAuthInvalid` — test: lib/credential-health.test.mjs:20, lib/credential-health.test.mjs:133, lib/credential-health.test.mjs:134, lib/credential-health.test.mjs:135, lib/credential-health.test.mjs:136
 - [仅测试引用] `lib/find-dsh.mjs:31` `looksLikeDshRuntime` — same: L21, L64, L99; test: lib/find-dsh.test.mjs:18, lib/find-dsh.test.mjs:57, lib/find-dsh.test.mjs:58, lib/find-dsh.test.mjs:59, lib/find-dsh.test.mjs:60
 - [仅测试引用] `lib/find-dsh.mjs:57` `dshRuntimeFromExecPath` — same: L169; test: lib/find-dsh.test.mjs:15, lib/find-dsh.test.mjs:143, lib/find-dsh.test.mjs:153, lib/find-dsh.test.mjs:159, lib/find-dsh.test.mjs:160
 - [仅测试引用] `lib/find-dsh.mjs:164` `staticDshRuntimeCandidates` — same: L284; test: lib/find-dsh.test.mjs:19, lib/find-dsh.test.mjs:128

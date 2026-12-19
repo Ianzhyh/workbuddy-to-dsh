@@ -8,7 +8,7 @@
 **无法证明「所有 `/api/*` 都强制要 `x-workbuddy-panel: 1`」不破坏兼容**：
 
 - 仓库内所有生产调用方里，还有 3 个内部/CLI 调用不带该头（见下表），可直接改；
-- 但 `tools/dev` 里有 33 个脚本、9 个测试文件共 100+ 处调用不带该头，文档/README 还公开了 `curl http://127.0.0.1:8792/api/overview` 这类无头用法；
+- 但 `tools/dev` 里有 33 个脚本、9 个测试文件共 100+ 处调用不带该头，`dashboard/README.md` 还公开了 `curl http://127.0.0.1:8792/api/overview` 这类无头用法；
 - 更关键的是**仓库外脚本/手工 curl 无法枚举**，强制全量加头属于破坏性接口变更，没有证据证明不会打断用户现有脚本。
 
 因此本轮**不落地全局强制头**，只交盘点、残余风险演示和可选方案，等拍板。
@@ -65,18 +65,19 @@
 |---|---:|---:|---:|---:|
 | `tools/dev` 脚本 | 33 | 92 | 5 | 87 |
 | 测试文件（root/bridge/dsh-plugin tests） | 9 | 25 | 3 | 22 |
-| `tools` 根 CLI | 4 | 7 | 4 | 3 |
-| `dsh-plugin/lib` 生产插件 | 2 | 4 | 3 | 1 |
-| `web/src` | 13 | 62 | 61（含 3 处 `api()` 路径拼接误报） | 0 真实 |
+| `tools` 根 CLI | 4 | 7 | 5 | 2（`restart-console.mjs`、`tray-start.mjs`；`check-opencode-config.mjs:28,36` 的 `HEAD` 常量在扫描窗口外，手工核对带头） |
+| `dsh-plugin/lib` 生产插件 | 2 | 4 | 3 | 1（`console.mjs:196`） |
+| `web/src` | 13 | 62 | 62（含 3 处被静态扫描误计的 `api()` 路径拼接，实际仍走带头的 `api()`） | 0 真实 |
 
 `tools/dev` 是本地验收/调试脚本（`tools/dev/test-*.mjs`、`shot-*.mjs` 等），被 `npm run` 或人工调起；如果只改代码不改它们，CI/本地验收会有大量 403，必须一起迁移。
 
 ### 5) 文档与仓库外调用方（不可证明）
 
-- `README.md:815`：`curl http://127.0.0.1:8792/api/overview`（无头，今天可用；若强制则断）
-- `README.md:816`：`curl http://127.0.0.1:8792/api/clients`（无头，**今天其实已经 403**，文档本身已过时，说明文档/外部脚本与闸门状态并不同步）
-- `README.md:817`：POST 示例已带 `-H "x-workbuddy-panel: 1"`
-- `docs/TROUBLESHOOTING.md:1212`、`SECURITY.md:126`：`/api/connect` 示例已带头。
+- `dashboard/README.md:815`：`curl http://127.0.0.1:8792/api/overview`（无头，今天可用；若强制则断）
+- `dashboard/README.md:816`：`curl http://127.0.0.1:8792/api/clients`（无头，**今天其实已经 403**，文档本身已过时，说明文档/外部脚本与闸门状态并不同步）
+- `dashboard/README.md:817`：POST 示例已带 `-H "x-workbuddy-panel: 1"`
+- `docs/TROUBLESHOOTING.md:1212`、`docs/SECURITY.md:126`：`/api/connect` 示例已带头。
+- 根 `README.md:815-816` 是 Discussions 链接，不是 curl 示例（静态扫描曾误归到根 README，已手工核对更正）；`docs/CLIENT-CONNECT-AUDIT.md:108,118` 是记录旧漏洞的审计文本，不是现行使用说明。
 - 仓库外：用户/第三方脚本、书签、监控、旧版插件/旧控制台组合无法枚举，**无法证明兼容**。
 
 ## 残余风险演示（真实控制台隔离进程，2026-12-20）
@@ -98,7 +99,7 @@
 - 必须同步：
   - 3 个生产调用点：`dsh-plugin/lib/console.mjs:196`、`tools/restart-console.mjs:97`、`tools/tray-start.mjs:37`；
   - 33 个 `tools/dev` 脚本的 87 处 + 9 个测试文件的 22 处（机械替换，但要全量跑测试/面板验收）；
-  - README/文档 curl 示例（更新 `README.md:815-816`）。
+  - 文档 curl 示例（更新 `dashboard/README.md:815-817`，并补 `docs/TROUBLESHOOTING.md` 等）。
 - 代价：仓库外 curl/旧脚本/旧插件全部 403；属于接口兼容变更，需要用户明确同意并写迁移提示/可能提供一次性兼容开关。
 - 收益：不依赖 `Sec-Fetch-Site`，老浏览器 CSRF 面清零。
 
