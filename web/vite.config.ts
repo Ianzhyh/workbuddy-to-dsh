@@ -67,7 +67,18 @@ function inlineBundleToTwoFiles(): Plugin {
           // Escape closing script tags inside string literals safely.
           // IMPORTANT: Use a callback in `.replace` so `$&` inside minified JS is NOT expanded to `</body>`!
           const safeCode = jsCode.replace(/<\/script/gi, '<\\/script');
-          html = html.replace('</body>', () => `<script>\n${safeCode}\n</script>\n</body>`);
+          /*
+           * 必须替换**最后一个** `</body>`：旧实现用 `html.replace('</body>', ...)` 换第一个，
+           * 只要页面里（注释 / JS 字符串）出现 `</body>` 字面量，整段 bundle 就会被塞进
+           * 注释里 —— 控制台白屏，且静态 grep 脚本标签还在，很难一眼看出来。
+           */
+          const beforeBody = (inject: string) => (src: string) => src.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${inject}\n</body>`);
+          html = beforeBody(`<script>\n${safeCode}\n</script>`)(html);
+
+          // PR #38 上游更新提醒弹窗：独立于 React 打包产物，必须重新挂回末尾。
+          // 上面那条剥外链脚本的正则会把 web/index.html 里的 <script src="/upstream-modal.js">
+          // 一起删掉（v1.26.0 的构建产物因此丢了弹窗）；在这里补回，构建产物才稳定带着它。
+          html = beforeBody('<script src="/upstream-modal.js" defer></script>')(html);
 
           htmlAsset.source = html;
           delete bundle[jsKey];

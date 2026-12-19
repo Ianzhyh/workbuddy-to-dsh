@@ -1373,6 +1373,24 @@ test('交叉校验（§6.0 纪律）：真产物 index.html 的识别标记必�
   );
 });
 
+test('PR #38 适配：真产物 index.html 与源模板都必须挂上游更新弹窗脚本', () => {
+  /**
+   * 弹窗脚本独立于 React 打包产物（dashboard/public/upstream-modal.js）。
+   * 只在构建产物里手加一行会被下一次 npm run web:build 覆盖掉 —— v1.26.0 就
+   * 这么把 PR #38 的提醒弹窗弄丢过；所以源模板 web/index.html 必须带着它，
+   * vite 构建（会剥外链脚本）也得把它补回产物。
+   */
+  const built = readFileSync(join(PLUGIN_ROOT, '..', 'dashboard', 'public', 'index.html'), 'utf8');
+  const template = readFileSync(join(PLUGIN_ROOT, '..', 'web', 'index.html'), 'utf8');
+  const tag = /<script[^>]*src="\/upstream-modal\.js"[^>]*>/;
+  assert.match(built, tag, '构建产物 index.html 缺少 /upstream-modal.js 脚本标签');
+  assert.match(template, tag, '源模板 web/index.html 缺少 /upstream-modal.js（web:build 会再次把它丢掉）');
+  assert.ok(existsSync(join(PLUGIN_ROOT, '..', 'dashboard', 'public', 'upstream-modal.js')), '弹窗脚本文件本身不存在');
+  // 构建产物里 `</body>` 只许出现一次：注释/字符串里的字面量会让 vite 插件把整段
+  // 内联 bundle 塞进注释（页面白屏，而脚本标签 grep 还在），这里钉住这个坑。
+  assert.equal((built.match(/<\/body>/gi) || []).length, 1, '构建产物里 </body> 出现了多次（内联脚本可能被塞进注释/字符串）');
+});
+
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {
   const { createRouteTable } = await import('../lib/routes.mjs');
   const consoleSupervisor = {
