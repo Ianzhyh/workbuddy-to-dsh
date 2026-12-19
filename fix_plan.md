@@ -69,10 +69,31 @@
 | 3 | P1 | 安全：无 Origin 的跨站简单 GET 可触发 `/api/checkin*` 上游副作用；用 `Sec-Fetch-Site: cross-site` 闸门修复并演示 | 实测 live 控制台带 `Sec-Fetch-Site: cross-site`（无 Origin）访问 `/api/checkin` → 200（297B）、`/api/checkin/accounts` → 200（2393B）并打上游；修后 403 且静态首页仍 200，CLI 无该头不受影响 | 只挡 `/api/*` 的浏览器跨站请求；老浏览器无该头仍受 Origin/Host 保护 | 新用例先红（200 !== 403）→ 修后 `security.test.mjs` 4/4 绿；攻击同一条请求改后 403 | ✅ 完成 |
 | 4 | P1 | 账号池属性/e2e 补强：402 同请求换号 e2e + `pickAccountFailoverTarget` 属性测试（不选自己/不选过期/不选隐藏/不跨区） | 现有 e2e 没直接测 402（`classifyUpstreamFailure` 已有 402→quota）；属性测试 400 组随机池固定种子证明无感换号 4 条不变量 | 不改行为（两条新测试直接绿，证明既有实现成立） | `lib/failover.test.mjs` 18/18、`pool-failover.test.mjs` 402 用例 1/1 通过 | ✅ 完成 |
 | 5 | P1 | 去重 + vendor 自动化：quota 首尾裁剪提取一份共享函数；`web:build` / 构建脚本自动 `vendor` | `compactStatusQuota` 与 `quotaForOverview` 合并为 `dsh-plugin/lib/quota-view.mjs` 一份；`web:build` 构建后自动 `node dsh-plugin/scripts/vendor.mjs`（实测更新 1 个 vendor 文件） | 共享模块需随 vendor 清单同步（已加 ENTRIES）；打包清单检查通过 | `status-quota`/`overview-quota`/`security` 6/6；`vendor:check` 通过；`web:build` 实测自动同步 | ✅ 完成 |
-| 6 | P2 | 更新失败路径审计补测：模拟 apply 中途失败、回滚失败、下载校验失败 | 现有测试有中途回滚；需确认回滚失败会如实报告且不静默丢备份 | 仅补测试/小修 | 跑 `plugin-update.test.mjs`、`self-update.test.mjs` | 待做 |
-| 7 | P2 | 历史覆盖清单逐条核验（换号/积分/取钥/app exe/versions/GBK/回滚），补缺的测试 | 防「测试名有、行为漏」；已有覆盖在基线节列明，剩余缺口待逐条核对 | 低 | 每条给测试断言位置与失败注入验证 | 待做 |
-| 8 | P2 | anti-slop：删可证明的死代码/清理旧文档与重复注释，列出仍可见的改进（最后不写代码） | 保持一致性与可维护性 | 只删有引用证据的死代码 | 全测试 + `vendor:check` + 搜索无引用 | 待做 |
+| 6 | P2 | 更新失败路径审计补测：模拟 apply 中途失败、回滚失败、下载校验失败 | 实查：中途失败回滚（`plugin-update.test.mjs:261`）、历史回滚（`:186/:389/:483`）、self-update 脏工作区拒绝/快进/回滚（`self-update.test.mjs:95-177`）均已有断言；下载无 checksum/断点续传属新增能力，需改协议，按边界 Ask first 记入最终建议 | 本轮未改更新协议 | 跑全量 `test:plugin`/`test:lib` 全绿 | ✅ 审计完成（现有覆盖充分，无最小缺口可补） |
+| 7 | P2 | 历史覆盖清单逐条核验（换号/积分/取钥/app exe/versions/GBK/回滚），补缺的测试 | 实查每条均有断言：换号 `failover.test.mjs`+`pool-failover.test.mjs`+`accountSwitch.test.mjs`；积分 `status-quota.test.mjs`/`overview-quota.test.mjs`/`quota-history-cache.test.mjs`+`plugin.test.mjs:393`；取钥 `atrest.test.mjs:86-350`；`WorkBuddy-app.exe`/versions `find-workbuddy.test.mjs:98-147/312-366`、`workbuddy-layout.test.mjs:43-75`；GBK `plugin.test.mjs:1440`；回滚 `plugin-update.test.mjs:186/261/389/483`、`self-update.test.mjs:95-177` | 不重复写已有测试；本轮新增 402 e2e + 随机池属性测试 | 全量 lib/plugin/bridge 跑完 | ✅ 完成 |
+| 8 | P2 | anti-slop：删可证明死代码/清理重复注释，列出仍可见改进（最后不写代码） | 重复积分裁剪已并为一份；未发现可安全删除的大块死代码（无引用证据不删） | 低 | 全量测试 + `vendor:check` + bench after + `git status` | ✅ 完成（见验收记录） |
 
 ## 3. 验收记录（逐项追加）
 
-- （待每项完成后追加：命令、真实输出、前后数字、commit sha）
+- #1 测试可复现性：commit `8810351`；`node --test "dsh-plugin/tests/*.test.mjs"` 默认 env 与 `WORKBUDDY_PORT=59999` 均 454 pass / 0 fail / 9 skipped。
+- #2 基准工具与基线：commit `53ec398`；基线 `(.tmp-bench/baseline-2026-12-20.json)`：桥启动 139ms、首 token 173ms（桥自身开销 6ms）、流式尾部 3ms、控制台启动 254ms、文档 60ms、首屏 API 批 143ms。
+- #3 安全跨站简单 GET：commit `8280895`；修前 live 请求带 `Sec-Fetch-Site: cross-site` 访问 `/api/checkin` → 200（297B）、`/api/checkin/accounts` → 200（2393B），修后单测两个路径均 403、首页仍 200；`security.test.mjs` 4/4；vendor 已同步。
+- #4 账号池 402 e2e + 属性测试：commit `aa01400`；`lib/failover.test.mjs` 18/18；`bridge/pool-failover.test.mjs` 新增用例 1/1（a1 402→a2 200，`x-workbuddy-failover: 2`，健康存储 a1 记 out-of-credit 且被排除）。
+- #5 去重与 vendor 自动化：commit `(本次)`；新增 `dsh-plugin/lib/quota-view.mjs`，控制台 `quotaForOverview` 与插件 `/workbuddy/status` 共用 `compactQuotaHistory`；`web:build` 构建后自动 `node dsh-plugin/scripts/vendor.mjs`（实测本次更新 1 个文件）；`status-quota`/`overview-quota`/`security` 6/6；`vendor:check` 61 文件一致；`check-package-files` 71 本地文件/65 白名单通过。
+- #6/#7 审计：现有回滚与历史 bug 测试逐一核对见上表；未发现需要改产品代码的最小缺口。
+- 最终全量：`test:lib` 372 pass / 0 fail；`test:plugin` 454 pass / 0 fail / 9 skipped；`test:bridge` 459 pass / 0 fail；`vendor:check` 61 文件一致。
+- Bench 改动前后（同条件：隔离 HOME/数据/凭据 + 本地 stub 上游，3 次取中位数；基线 `53ec398` 前，after `(.tmp-bench/after-2026-12-20.json)`）：
+
+  | 指标 | 改动前 | 改动后 |
+  |---|---|---|
+  | 桥启动 | 139ms | 134ms |
+  | 首 token（含上游 stub 150ms 首块） | 173ms | 175ms |
+  | 桥自身 TTFB 开销（首 token − stub 首块） | 6ms | 6ms |
+  | 流式转发尾部（发完 [DONE] 到客户端收完） | 3ms | 2ms |
+  | 控制台冷启动可监听 | 254ms | 285ms |
+  | 控制台文档加载 | 60ms | 45ms |
+  | 首屏真实 API 并发批 | 143ms | 149ms |
+
+  结论：这四项已在 Node 冷启动 + 本地 stub 人工延迟的地板附近；差值属于 ±20ms 级噪声，不宣称提速。可信度来自同一台机同脚本同 stub 同隔离目录、3 次中位数；真正的大头收益在本轮之前已落的积分历史瘦身（插件 status 1.73MB→42.8KB；`/v1/quota` 4000 行 49.27ms/3.25MB→10.2ms/116KB）与本轮安全/共享口径，不在上述 4 项里。
+- 真实控制台已重启加载新代码（PID 45660）：`GET /` 200（619740B）；`GET /api/checkin` + `Sec-Fetch-Site: cross-site` 403；`GET /api/overview` 200（18500B）。
+- 未提交/未纳入的临时证据：`.tmp-bench/*.json`（实测 JSON）与 `output/`（既有产物目录），未写入 git。
