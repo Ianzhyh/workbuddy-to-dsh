@@ -111,6 +111,7 @@
     "vendor": "node dsh-plugin/scripts/vendor.mjs",
     "vendor:check": "node dsh-plugin/scripts/vendor.mjs --check",
     "check:pack": "node tools/dev/check-package-files.mjs",
+    "dead:code": "node tools/dev/dead-code.mjs",
     "verify:standalone": "node dsh-plugin/scripts/verify-standalone.mjs",
     "verify:github": "node dsh-plugin/scripts/verify-github-install.mjs",
     "pack:plugin": "node dsh-plugin/scripts/vendor.mjs && cd dsh-plugin && npm pack",
