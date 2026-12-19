@@ -97,3 +97,10 @@
   结论：这四项已在 Node 冷启动 + 本地 stub 人工延迟的地板附近；差值属于 ±20ms 级噪声，不宣称提速。可信度来自同一台机同脚本同 stub 同隔离目录、3 次中位数；真正的大头收益在本轮之前已落的积分历史瘦身（插件 status 1.73MB→42.8KB；`/v1/quota` 4000 行 49.27ms/3.25MB→10.2ms/116KB）与本轮安全/共享口径，不在上述 4 项里。
 - 真实控制台已重启加载新代码（PID 45660）：`GET /` 200（619740B）；`GET /api/checkin` + `Sec-Fetch-Site: cross-site` 403；`GET /api/overview` 200（18500B）。
 - 未提交/未纳入的临时证据：`.tmp-bench/*.json`（实测 JSON）与 `output/`（既有产物目录），未写入 git。
+
+## 4. 第二轮开工复核（2026-12-20，如实记录）
+
+- 全套测试复核：`test:lib` 372/0；`test:plugin` 454/0/9 skipped；`test:bridge` 459/0（与上一轮记录一致）。
+- 抽查提交：`8810351`（测试隔离）、`53ec398`（bench）、`8280895`（Sec-Fetch-Site 闸门 + vendor 同步）、`aa01400`（402 e2e + 属性测试）、`8854c07`（共享 quota 裁剪 + web:build 自动 vendor）、`756e5c4`（验收记录）改动范围与说明一致，无夹带。
+- 跨站 GET 亲手复核：上一轮记录的 PID 45660 已不存在（该轮结束后进程未持久），控制台先起不来；本轮重新启动真实控制台（PID 516）后实测：`GET /` 200（619740B），`/api/checkin`、`/api/checkin/accounts`、`/api/accounts` 带 `Sec-Fetch-Site: cross-site` 均 403，带外来 `Origin` 403，`/api/overview` 200（18498B）。结论与上一轮一致，差异仅在 live PID 不持久。
+- 上一轮 #8 写「未发现可安全删除的大块死代码」但当时没有扫描工具/引用证据，属于**未经验证的判断**；本轮第 3 项用扫描工具补证据，最终以工具清单为准，不替上一轮圆。
