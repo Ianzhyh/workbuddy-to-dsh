@@ -324,19 +324,23 @@ export const ClientsPanel: React.FC = () => {
     if (catalog.length > 0) {
       return catalog.map((m) => {
         const rawContext = Number(m.context_window) || 0;
+        const autoContext = Number(m.context_window_auto) || Number(m.context_window_default) || rawContext;
         const contextMax = Math.max(
           Number(m.context_window_max) || 0,
           ...(Array.isArray(m.context_window_options) ? m.context_window_options.map(Number) : []),
           Number(m.context_window_default) || 0,
+          autoContext,
           rawContext,
         );
         const cOverride = Number(prefs?.contextWindowByModel?.[m.id]) || 0;
-        const context = cOverride > 0 ? (contextMax && cOverride > contextMax ? contextMax : cOverride) : (rawContext || 200000);
+        const context = cOverride > 0
+          ? (contextMax && cOverride > contextMax ? contextMax : cOverride)
+          : (autoContext || 200000);
         const cap = Number(m.max_output_tokens) || 0;
         const oOverride = Number(prefs?.paramsByModel?.[m.id]?.maxTokens) || 0;
         const maxOutput = oOverride > 0
           ? (cap && oOverride > cap ? cap : oOverride)
-          : (Number(m.max_output_tokens_effective) || cap || 16384);
+          : (cap || Number(m.max_output_tokens_effective) || 16384);
         return { id: m.id, name: m.name || m.id, context, maxOutput };
       });
     }

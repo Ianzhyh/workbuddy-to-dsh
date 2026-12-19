@@ -169,6 +169,7 @@ export const ModelsPanel: React.FC = () => {
     setProbeMeta,
     resetProbeState,
     loadModels,
+    patchModelPrefs,
     setMsg,
   } = useConsole();
   const { en, t, tu } = useI18n();
@@ -219,6 +220,10 @@ export const ModelsPanel: React.FC = () => {
   const [budgetPrefs, setBudgetPrefs] = useState<ModelPrefs | null>(null);
   const [budgetMsg, setBudgetMsg] = useState<{ id: string; text: string; bad: boolean } | null>(null);
   const budgetSaveSeq = useRef<Record<string, number>>({});
+  // 批量预算（对勾选的模型一次设置上下文 / 输出）
+  const [batchCtx, setBatchCtx] = useState('');
+  const [batchOut, setBatchOut] = useState('');
+  const [batchBusy, setBatchBusy] = useState(false);
 
   useEffect(() => {
     if (models?.modelPrefs) setBudgetPrefs(models.modelPrefs);
@@ -361,15 +366,77 @@ export const ModelsPanel: React.FC = () => {
       return false;
     }
     if (r?.contextWindowByModel && r?.paramsByModel) {
-      setBudgetPrefs({ contextWindowByModel: r.contextWindowByModel, paramsByModel: r.paramsByModel });
+      const nextPrefs = { contextWindowByModel: r.contextWindowByModel, paramsByModel: r.paramsByModel };
+      setBudgetPrefs(nextPrefs);
+      // 同步更新共享上下文里的 modelPrefs：不重拉整份模型目录（省一次请求 + 不闪屏）
+      patchModelPrefs(nextPrefs);
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'contextWindow')) clearLiveField(m.id, 'context');
     if (Object.prototype.hasOwnProperty.call(patch, 'maxTokens')) clearLiveField(m.id, 'output');
     setBudgetDrafts((prev) => { const next = { ...prev }; delete next[m.id]; return next; });
     setBudgetMsg({ id: m.id, text: okText, bad: false });
-    // 后台刷新桥侧生效值（不阻塞保存反馈）
-    void loadModels();
     return true;
+  };
+  const applyBatchBudget = async (mode: 'custom' | 'reset') => {
+    const ids = [...selectedIds];
+    if (!ids.length) {
+      setRegMsg({ text: t('请先在表格里勾选至少 1 个模型。', 'Select at least 1 model in the table first.'), tone: 'err' });
+      return;
+    }
+    if (batchBusy) return;
+    const patch: { models: string[]; contextWindow?: number; maxTokens?: number } = { models: ids };
+    if (mode === 'reset') {
+      patch.contextWindow = 0;
+      patch.maxTokens = 0;
+    } else {
+      const ctxParsed = batchCtx.trim() ? parseBudgetTokens(batchCtx) : { empty: true };
+      const outParsed = batchOut.trim() ? parseBudgetTokens(batchOut) : { empty: true };
+      if (ctxParsed.error || outParsed.error) {
+        setRegMsg({ text: t('请输入正整数（可带 K / M）', 'Enter a positive integer (K / M ok)'), tone: 'err' });
+        return;
+      }
+      if (ctxParsed.empty && outParsed.empty) {
+        setRegMsg({ text: t('请填写上下文或输出上限（至少一项）。', 'Enter context or output max (at least one).'), tone: 'err' });
+        return;
+      }
+      if (!ctxParsed.empty && ctxParsed.value) patch.contextWindow = ctxParsed.value;
+      if (!outParsed.empty && outParsed.value) patch.maxTokens = outParsed.value;
+    }
+    setBatchBusy(true);
+    try {
+      const r = await api<{
+        ok?: boolean;
+        error?: string;
+        contextWindowByModel?: Record<string, number>;
+        paramsByModel?: ModelPrefs['paramsByModel'];
+        count?: number;
+      }>('/api/model-prefs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!(r?._httpOk && r?.ok !== false)) {
+        const detail = r?.error || (r?._status ? `HTTP ${r._status}` : t('网络错误', 'network error'));
+        setRegMsg({ text: t('批量保存失败：', 'Batch save failed: ') + detail, tone: 'err' });
+        return;
+      }
+      if (r.contextWindowByModel && r.paramsByModel) {
+        const nextPrefs = { contextWindowByModel: r.contextWindowByModel, paramsByModel: r.paramsByModel };
+        setBudgetPrefs(nextPrefs);
+        patchModelPrefs(nextPrefs);
+      }
+      setBudgetDrafts((prev) => { const next = { ...prev }; for (const id of ids) delete next[id]; return next; });
+      setBudgetLive((prev) => { const next = { ...prev }; for (const id of ids) delete next[id]; return next; });
+      setRegMsg({
+        text: mode === 'reset'
+          ? t(`已将 ${ids.length} 个模型恢复为默认最高。`, `Reset ${ids.length} model(s) to max.`)
+          : t(`已为 ${ids.length} 个模型套用预算（超过各自上限的按上限收敛）。`, `Applied budget to ${ids.length} model(s) (clamped to each model max).`),
+        tone: 'good',
+      });
+      if (mode === 'custom') { setBatchCtx(''); setBatchOut(''); }
+    } finally {
+      setBatchBusy(false);
+    }
   };
   const commitContextValue = async (m: ModelItem, value: number) => {
     const max = contextMaxOf(m);
@@ -510,6 +577,7 @@ export const ModelsPanel: React.FC = () => {
       if (kind === 'probe-fail' && probeResults[m.id]?.ok !== false) return false;
       if (kind === 'probe-none' && probeResults[m.id] !== undefined) return false;
       if (kind === 'unlisted' && m.official !== false) return false;
+      if (kind === 'custom' && !contextIsCustom(m) && !outputIsCustom(m)) return false;
       return true;
     });
 
@@ -536,7 +604,7 @@ export const ModelsPanel: React.FC = () => {
     }
 
     return { visibleModels: list, hiddenUnlistedCount: hiddenU };
-  }, [catalog, hideUnlisted, kind, probeResults, probeSort, search, selectedIds, sortByCredits]);
+  }, [catalog, hideUnlisted, kind, probeResults, probeSort, search, selectedIds, sortByCredits, modelPrefs, budgetLive]);
 
   const badCheckedIds = useMemo(
     () => [...selectedIds].filter((id) => probeResults[id]?.ok === false),
@@ -1020,6 +1088,7 @@ export const ModelsPanel: React.FC = () => {
                   { value: 'probe-fail', label: t('仅不可用', 'Unavailable only') },
                   { value: 'probe-none', label: t('未测', 'Untested') },
                   { value: 'unlisted', label: t('仅未列出', 'Not listed only') },
+                  { value: 'custom', label: t('仅自定义预算', 'Custom budget only') },
                 ]}
                 menuMinWidth={154}
               />
@@ -1184,6 +1253,52 @@ export const ModelsPanel: React.FC = () => {
                 {t(`约 ${perModelCost.toFixed(2)}/个 · 共 ≈ ${estTotalCost.toFixed(1)} 积分`, `~${perModelCost.toFixed(2)}/ea · total ≈ ${estTotalCost.toFixed(1)} cr`)}
               </span>
             </div>
+
+            {/* Row 3 (按需显示): 批量预算 —— 对勾选的模型一次设置上下文 / 输出 */}
+            {selectedIds.size > 0 && (
+              <div id="batchBudgetBar" className="wb-inset p-3 flex flex-wrap items-center gap-2">
+                <span className="text-[12px] font-medium" style={{ color: 'var(--muted)' }}>
+                  {t(`批量预算（已勾选 ${selectedIds.size} 个）`, `Batch budget (${selectedIds.size} selected)`)}
+                </span>
+                <input
+                  type="text"
+                  value={batchCtx}
+                  onChange={(e) => setBatchCtx(e.target.value)}
+                  placeholder={t('上下文（留空不变）', 'Context (blank = keep)')}
+                  aria-label={t('批量设置上下文预算', 'Batch context budget')}
+                  className="wb-input wb-input-sm w-36 mono"
+                />
+                <input
+                  type="text"
+                  value={batchOut}
+                  onChange={(e) => setBatchOut(e.target.value)}
+                  placeholder={t('输出上限（留空不变）', 'Output max (blank = keep)')}
+                  aria-label={t('批量设置输出上限', 'Batch output max')}
+                  className="wb-input wb-input-sm w-36 mono"
+                />
+                <button
+                  type="button"
+                  id="batchBudgetApply"
+                  disabled={batchBusy}
+                  onClick={() => void applyBatchBudget('custom')}
+                  className="wb-btn wb-btn-primary wb-btn-sm"
+                >
+                  {batchBusy ? t('保存中…', 'Saving…') : t('套用', 'Apply')}
+                </button>
+                <button
+                  type="button"
+                  id="batchBudgetReset"
+                  disabled={batchBusy}
+                  onClick={() => void applyBatchBudget('reset')}
+                  className="wb-btn wb-btn-sm"
+                >
+                  {t('全部恢复最高', 'Reset to max')}
+                </button>
+                <span className="text-[11px] mono ml-auto" style={{ color: 'var(--faint)' }}>
+                  {t('超过各模型上限会按上限收敛', 'Values above a model limit are clamped')}
+                </span>
+              </div>
+            )}
 
             {regMsg.text && (
               <div
@@ -1441,14 +1556,20 @@ export const ModelsPanel: React.FC = () => {
                                         )}
                                       </div>
                                     </div>
-                                    <TokenSlider
-                                      steps={contextStepsOf(m)}
-                                      value={effectiveContextOf(m)}
-                                      format={fmtCompact}
-                                      ariaLabel={t(`${m.id} 输入上下文预算`, `${m.id} input context budget`)}
-                                      onChange={(v) => setLiveField(m.id, 'context', v)}
-                                      onCommit={(v) => void commitContextValue(m, v)}
-                                    />
+                                    {contextMaxOf(m) > 0 ? (
+                                      <TokenSlider
+                                        steps={contextStepsOf(m)}
+                                        value={effectiveContextOf(m)}
+                                        format={fmtCompact}
+                                        ariaLabel={t(`${m.id} 输入上下文预算`, `${m.id} input context budget`)}
+                                        onChange={(v) => setLiveField(m.id, 'context', v)}
+                                        onCommit={(v) => void commitContextValue(m, v)}
+                                      />
+                                    ) : (
+                                      <div className="text-[12px] py-2 text-center" style={{ color: 'var(--faint)' }}>
+                                        {t('官方未公开该模型的上下文上限', 'Official context max is not published')}
+                                      </div>
+                                    )}
                                     <div className="flex flex-wrap items-center gap-2">
                                       <input
                                         type="text"
@@ -1493,15 +1614,20 @@ export const ModelsPanel: React.FC = () => {
                                         )}
                                       </div>
                                     </div>
-                                    <TokenSlider
-                                      steps={outputStepsOf(m)}
-                                      value={effectiveOutputOf(m)}
-                                      format={fmtCompact}
-                                      ariaLabel={t(`${m.id} 输出上限`, `${m.id} output max`)}
-                                      disabled={outputCapOf(m) <= 0}
-                                      onChange={(v) => setLiveField(m.id, 'output', v)}
-                                      onCommit={(v) => void commitOutputValue(m, v)}
-                                    />
+                                    {outputCapOf(m) > 0 ? (
+                                      <TokenSlider
+                                        steps={outputStepsOf(m)}
+                                        value={effectiveOutputOf(m)}
+                                        format={fmtCompact}
+                                        ariaLabel={t(`${m.id} 输出上限`, `${m.id} output max`)}
+                                        onChange={(v) => setLiveField(m.id, 'output', v)}
+                                        onCommit={(v) => void commitOutputValue(m, v)}
+                                      />
+                                    ) : (
+                                      <div className="text-[12px] py-2 text-center" style={{ color: 'var(--faint)' }}>
+                                        {t('官方未公开该模型的输出上限', 'Official output max is not published')}
+                                      </div>
+                                    )}
                                     <div className="flex flex-wrap items-center gap-2">
                                       <input
                                         type="text"

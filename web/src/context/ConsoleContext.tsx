@@ -119,6 +119,8 @@ export interface ConsoleContextValue {
   refreshAll: () => Promise<void>;
   loadOverview: () => Promise<boolean>;
   loadModels: (opts?: { refresh?: boolean }) => Promise<ModelsResponse | null>;
+  /** 保存按模型预算后本地更新 modelPrefs（不重拉整份模型目录） */
+  patchModelPrefs: (prefs: NonNullable<ModelsResponse['modelPrefs']>) => void;
   loadProbeResults: () => Promise<void>;
   resetProbeState: () => void;
   loadAccounts: () => Promise<void>;
@@ -431,6 +433,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setModels((prev) => (prev ? { ...prev, error: d.error } : ({ ...d, models: [] } as ModelsResponse)));
     }
     return null;
+  }, []);
+
+  const patchModelPrefs = useCallback((prefs: NonNullable<ModelsResponse['modelPrefs']>) => {
+    setModels((prev) => (prev ? { ...prev, modelPrefs: prefs } : prev));
   }, []);
 
   const loadProbeResults = useCallback(async () => {
@@ -955,6 +961,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         refreshAll,
         loadOverview,
         loadModels,
+        patchModelPrefs,
         loadProbeResults,
         resetProbeState,
         loadAccounts,

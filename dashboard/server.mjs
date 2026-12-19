@@ -75,6 +75,7 @@ import {
   modelBudgetSnapshot,
   readModelPrefs as readSharedModelPrefs,
   updateModelBudget,
+  updateModelBudgetsBatch,
 } from '../lib/model-prefs.mjs';
 import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
@@ -2811,10 +2812,14 @@ const server = createServer(async (req, res) => {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
         return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
       }
-      const patch = { model: typeof body?.model === 'string' ? body.model : '' };
+      // 单个（`{ model }`）与批量（`{ models: [...] }`）共用同一套校验与落盘逻辑
+      const isBatch = Array.isArray(body?.models);
+      const patch = isBatch
+        ? { models: body.models }
+        : { model: typeof body?.model === 'string' ? body.model : '' };
       if (Object.prototype.hasOwnProperty.call(body || {}, 'contextWindow')) patch.contextWindow = body.contextWindow;
       if (Object.prototype.hasOwnProperty.call(body || {}, 'maxTokens')) patch.maxTokens = body.maxTokens;
-      const result = updateModelBudget(patch);
+      const result = isBatch ? updateModelBudgetsBatch(patch) : updateModelBudget(patch);
       if (!result.ok) {
         sendJson(res, 400, { ok: false, error: result.error });
         return;

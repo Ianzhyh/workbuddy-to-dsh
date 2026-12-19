@@ -95,7 +95,8 @@ export const TokenSlider: React.FC<TokenSliderProps> = ({
     return best;
   }, [list, value]);
 
-  const maxIdx = Math.max(1, list.length - 1);
+  const lastIndex = Math.max(0, list.length - 1);
+  const maxIdx = Math.max(1, lastIndex);
   const [dragFraction, setDragFraction] = useState<number | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ active: boolean; detach: (() => void) | null }>({ active: false, detach: null });
@@ -146,7 +147,7 @@ export const TokenSlider: React.FC<TokenSliderProps> = ({
     const update = (clientX: number) => {
       const fraction = fractionAt(clientX);
       setDragFraction(fraction);
-      const idx = Math.round(fraction * maxIdxRef.current);
+      const idx = Math.min(maxIdxRef.current, Math.round(fraction * maxIdxRef.current));
       if (idx !== lastIndexRef.current) {
         lastIndexRef.current = idx;
         const next = listRef.current[idx];
@@ -197,9 +198,11 @@ export const TokenSlider: React.FC<TokenSliderProps> = ({
   };
 
   const dragging = dragFraction !== null;
-  const fraction = dragging ? dragFraction : (list.length <= 1 ? 1 : index / maxIdx);
-  const chosenIndex = dragging ? Math.round(fraction * maxIdx) : index;
-  const shownValue = list[Math.min(maxIdx, Math.max(0, chosenIndex))] ?? value;
+  const fraction = dragging ? dragFraction : (list.length <= 1 ? 1 : index / lastIndex);
+  const chosenIndex = dragging
+    ? Math.min(lastIndex, Math.max(0, Math.round(fraction * lastIndex)))
+    : index;
+  const shownValue = list[Math.min(lastIndex, Math.max(0, chosenIndex))] ?? value;
   const energy = energyAt(fraction);
   const visibleStars = Math.round(MAX_STARS * energy);
   const endColor = fillEndColor(fraction);
@@ -215,7 +218,7 @@ export const TokenSlider: React.FC<TokenSliderProps> = ({
         tabIndex={disabled ? -1 : 0}
         aria-label={ariaLabel}
         aria-valuemin={list[0]}
-        aria-valuemax={list[maxIdx]}
+        aria-valuemax={list[lastIndex]}
         aria-valuenow={value}
         aria-valuetext={format(shownValue)}
         aria-disabled={disabled ? 'true' : undefined}
@@ -254,7 +257,7 @@ export const TokenSlider: React.FC<TokenSliderProps> = ({
             <span
               key={s}
               className={`wb-token-slider-dot${i <= chosenIndex ? ' is-in' : ''}`}
-              style={{ left: edgeOf(list.length <= 1 ? 1 : i / maxIdx) }}
+              style={{ left: edgeOf(list.length <= 1 ? 1 : i / lastIndex) }}
               title={format(s)}
             />
           ))}
