@@ -4,7 +4,7 @@ import {
   defaultExecutableCandidates,
   deriveAtRestKeyId,
   envelopeKeyId,
-  fetchKeyFor,
+  fetchDesktopKey,
   isEncryptedFieldWrapper,
   openEncryptedField,
 } from '../lib/atrest.mjs';
@@ -23,7 +23,7 @@ console.log('candidates   :', candidates.length ? candidates.join('\n           
 if (candidates.length === 0) process.exit(1);
 
 const t0 = Date.now();
-const { exe, key, payloadJson } = await fetchKeyFor(candidates, targetKeyId);
+const { exe, key, payloadJson } = await fetchDesktopKey(targetKeyId, { candidates });
 console.log('exe          :', exe);
 console.log('key fetch ms :', Date.now() - t0);
 console.log('payload keys :', Object.keys(JSON.parse(payloadJson)).join(', '));

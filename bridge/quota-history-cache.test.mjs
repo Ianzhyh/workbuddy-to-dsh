@@ -123,6 +123,8 @@ test('/v1/quota 积分历史：文件被外部改写 / 删除 / 重建后缓存�
       const r = await fetch(`${bridge.baseUrl}/v1/quota`, { headers: auth, signal: AbortSignal.timeout(15000) });
       assert.equal(r.status, 200);
       const body = await r.json();
+      assert.ok((body.history || []).every((x) => !('packages' in x)),
+        '/v1/quota 的 history 只回轻量余额快照（t/account/total），不能把重复 packages 带进 7 天历史');
       return (body.history || []).map((x) => x.total);
     };
 

@@ -123,11 +123,15 @@ function versionedInstallExes(base) {
      * 产品改名时（WorkBuddy-app.exe → 别的）仍能命中。
      * 体积门槛放在调用方（这里不 stat，避免每层都付 IO）。
      */
-    for (const f of files) {
-      if (f.isDirectory() || !/\.exe$/i.test(f.name)) continue;
-      if (/^(?:unins|uninstall|repair|update|setup)/i.test(f.name)) continue;
-      out.push(join(vdir, f.name));
-    }
+    const exes = files
+      .filter((f) => !f.isDirectory() && /\.exe$/i.test(f.name) && !/^(?:unins|uninstall|repair|update|setup)/i.test(f.name))
+      .map((f) => f.name)
+      /* 主程序名优先，其次 *-app.exe，最后其它 exe —— 避免 helper exe 排在前面被 findWorkBuddyExe 选中 */
+      .sort((a, b) => {
+        const rank = (name) => (EXE_NAME_RE.test(name) ? 0 : /-app\.exe$/i.test(name) ? 1 : 2);
+        return rank(a) - rank(b) || a.localeCompare(b);
+      });
+    for (const f of exes) out.push(join(vdir, f));
   }
   return out;
 }
@@ -307,24 +311,34 @@ function doScan() {
      * 400 额度吃光，E 盘上的安装永远轮不到（与结构通道同一个坑）。
      */
     const budget = { dirs: SCAN_DIR_BUDGET };
+    /*
+     * 名字通道命中的目录也要探 `versions\<ver>\`：目录名含 workbuddy 时，
+     * 第一版实现只放进外层 launcher，版本目录里的 `-app.exe` 仍会漏掉。
+     */
+    const pushDir = (dir) => {
+      const versioned = [];
+      pushVersionedAppCandidates(dir, versioned);
+      for (const p of versioned) push(p);
+      push(exeInDir(dir));
+    };
     for (const name1 of listDirs(drive, budget)) {
       const p1 = join(drive, name1);
       if (DIR_KEYWORD_RE.test(name1)) {
         // E:\App\WorkbuddyInternational\WorkBuddy.exe（盘根一级就是安装目录）
-        push(exeInDir(p1));
+        pushDir(p1);
         // 再看一层：WorkBuddy\app\WorkBuddy.exe 这类"外壳目录"
-        for (const name2 of listDirs(p1, budget)) push(exeInDir(join(p1, name2)));
+        for (const name2 of listDirs(p1, budget)) pushDir(join(p1, name2));
       } else if (DESCEND_RE.test(name1)) {
         for (const name2 of listDirs(p1, budget)) {
           const p2 = join(p1, name2);
           if (DIR_KEYWORD_RE.test(name2)) {
             // E:\App\WorkbuddyInternational\WorkBuddy.exe
-            push(exeInDir(p2));
-            for (const name3 of listDirs(p2, budget)) push(exeInDir(join(p2, name3)));
+            pushDir(p2);
+            for (const name3 of listDirs(p2, budget)) pushDir(join(p2, name3));
           } else if (DESCEND_RE.test(name2)) {
             // C:\Program Files\Tencent\WorkBuddy\WorkBuddy.exe
             for (const name3 of listDirs(p2, budget)) {
-              if (DIR_KEYWORD_RE.test(name3)) push(exeInDir(join(p2, name3)));
+              if (DIR_KEYWORD_RE.test(name3)) pushDir(join(p2, name3));
             }
           }
         }
@@ -429,9 +443,15 @@ export function staticWorkBuddyExeCandidates({ platform = process.platform, env 
     ].filter(Boolean);
     for (const root of roots) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
-        for (const name of names) out.push(join(root, dir, name));
-        // 5.12.3+：真正的 Electron 主程序在 versions\<版本>\ 下（issue #36）
-        pushVersionedAppCandidates(join(root, dir), out);
+        const base = join(root, dir);
+        /*
+         * 5.12.3+ 主程序在 versions\<版本>\ 下（issue #36）。必须排在 launcher
+         * 前面：config.workbuddy.exe / findWorkBuddyExe 会取第一个存在的候选，
+         * 若先给 launcher，会把 launcher 注入 WORKBUDDY_APP_EXECUTABLE，桥每次
+         * 取密钥都先白启动一次 launcher（activation-log launch…）。
+         */
+        pushVersionedAppCandidates(base, out);
+        for (const name of names) out.push(join(base, name));
       }
     }
     // 已知的自定义安装历史（本项目用户群常见于非默认盘）
@@ -740,9 +760,10 @@ export function findWorkBuddyExe() {
  */
 function clientProductOf(exePath) {
   const base = basename(String(exePath || '')).toLowerCase();
-  if (/^workbuddy\s*ai\.exe$/.test(base)) return 'workbuddy-ai';
-  if (/^workbuddy\.exe$/.test(base)) return 'workbuddy';
-  if (/^codebuddy(?:\s*ai)?\.exe$/.test(base)) return 'codebuddy';
+  // 5.12.3+ 主程序名带 `-app`（WorkBuddy-app.exe / WorkBuddyAI-app.exe），不认就漏检合并安装
+  if (/^workbuddy\s*ai(?:-app)?\.exe$/.test(base)) return 'workbuddy-ai';
+  if (/^workbuddy(?:-app)?\.exe$/.test(base)) return 'workbuddy';
+  if (/^codebuddy(?:\s*ai)?(?:-app)?\.exe$/.test(base)) return 'codebuddy';
   return '';
 }
 
@@ -759,12 +780,22 @@ function clientProductOf(exePath) {
 export function inspectClientInstalls(exePaths) {
   /** Windows 路径大小写不敏感：按小写去重/分组，避免同一个文件被探针报两次。 */
   const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  /*
+   * 5.12.3+ 主程序在 `<安装根>\versions\<版本>\WorkBuddy-app.exe`：按「安装根」
+   * 分组，不能按版本目录分组 —— 否则同一套安装的 launcher 与 -app.exe 被拆成
+   * 两个 installs，甚至把同根下不同版本目录里的两个产品误判成可以共存。
+   */
+  const installDirOf = (p) => {
+    const dir = dirname(p);
+    if (/^versions$/i.test(basename(dirname(dir)))) return dirname(dirname(dir));
+    return dir;
+  };
   const byDir = new Map();
   for (const p of exePaths || []) {
     if (!p) continue;
     const product = clientProductOf(p);
     if (!product) continue;
-    const dir = dirname(p);
+    const dir = installDirOf(p);
     const key = norm(dir);
     if (!byDir.has(key)) byDir.set(key, { dir, exes: [], products: [] });
     const rec = byDir.get(key);
@@ -814,14 +845,23 @@ function pushVersionedAppCandidates(base, out) {
     const vdir = join(versionsDir, v);
     let files = [];
     try {
-      files = readdirSync(vdir);
+      files = readdirSync(vdir, { withFileTypes: true });
     } catch {
       continue;
     }
-    // 优先 WorkBuddy-app.exe，再退到任何 *-app.exe（产品改名时仍能命中）
-    if (files.includes('WorkBuddy-app.exe')) out.push(join(vdir, 'WorkBuddy-app.exe'));
-    for (const f of files) {
-      if (f.endsWith('-app.exe') && f !== 'WorkBuddy-app.exe') out.push(join(vdir, f));
-    }
+    /*
+     * 与 versionedInstallExes 同口径：版本目录里除卸载/更新器外都是候选
+     * （产品改名成不带 `-app` 的 exe 也不漏），只是排序上优先主程序名、
+     * 其次 `*-app.exe`、最后其它 exe。文件名比较要大小写不敏感 —— Windows
+     * 目录大小写保留原样，不能假设一定叫 `WorkBuddy-app.exe`。
+     */
+    const exes = files
+      .filter((f) => !f.isDirectory() && /\.exe$/i.test(f.name) && !/^(?:unins|uninstall|repair|update|setup)/i.test(f.name))
+      .map((f) => f.name)
+      .sort((a, b) => {
+        const rank = (name) => (EXE_NAME_RE.test(name) ? 0 : /-app\.exe$/i.test(name) ? 1 : 2);
+        return rank(a) - rank(b) || a.localeCompare(b);
+      });
+    for (const f of exes) out.push(join(vdir, f));
   }
 }

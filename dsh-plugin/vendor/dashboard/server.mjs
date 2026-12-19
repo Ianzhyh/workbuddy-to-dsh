@@ -2217,14 +2217,21 @@ const server = createServer(async (req, res) => {
        * 顺序不能反过来：桌面端换号后，桥的账号是唯一权威；拿 `effectiveAuthFile`
        * （.state.json 里的钉住文件）去配积分会出现「账号新、余额旧」（issue #6）。
        */
-      const health = await bridgeHealth();
+      // 三个互不依赖的读取并行：桥 /health、本机凭据状态、dsh 配置状态。
+      // 原先串行时每次轮询白付 credentialStatus(~7ms) + readDshStatus(~1ms) 的等待。
+      const expectedBuild = fileBuildHash(config.paths.bridgeScript);
+      const [health, initialCreds, dsh] = await Promise.all([
+        bridgeHealth(),
+        credentialStatus(),
+        Promise.resolve().then(() => readDshStatus()),
+      ]);
       let bridgeAccount = health.body?.auth?.userId || '';
       const bridgePid = Number(health.body?.pid) || 0;
       if (bridgePid && bridgePid !== lastBridgePid) {
         if (lastBridgePid) invalidateQuotaCache();
         lastBridgePid = bridgePid;
       }
-      let creds = await credentialStatus();
+      let creds = initialCreds;
       /*
        * 钉住状态过期：桥已经跟随桌面换号（来源=desktop），或来源是插件
        * 但桌面登录文件已经换了人 —— 两种情况下 `.state.json` 里的旧快照
@@ -2263,9 +2270,7 @@ const server = createServer(async (req, res) => {
       }
       // 积分在账号校正之后再取：即使桥刚被重启，也拿当前这个账号的余额。
       const quota = await bridgeQuota({ expectedAccount: bridgeAccount });
-      const expectedBuild = fileBuildHash(config.paths.bridgeScript);
       const runningBuild = health.body?.build || '';
-      const dsh = readDshStatus();
       sendJson(res, 200, {
         bridge: {
           running: health.running,

@@ -1488,22 +1488,32 @@ function wbScan() {
     for (const seed of wbVersionedScanSeeds(drive, seedBudget)) {
       for (const p of wbScanVersionedLayouts(seed, seedBudget)) push(p);
     }
+    /*
+     * 名字通道命中的目录也要探 `versions\<ver>\`：只放外层 launcher 的话，
+     * 版本目录里的 `-app.exe` 仍会漏掉（与 lib/find-workbuddy.mjs 同步）。
+     */
+    const pushDir = (dir) => {
+      const versioned = [];
+      pushVersionedAppCandidates(dir, versioned);
+      for (const p of versioned) push(p);
+      push(wbExeInDir(dir));
+    };
     for (const name1 of wbListDirs(drive, budget)) {
       const p1 = join(drive, name1);
       if (WB_DIR_KEYWORD_RE.test(name1)) {
         // E:\App\WorkbuddyInternational\WorkBuddy.exe
-        push(wbExeInDir(p1));
-        for (const name2 of wbListDirs(p1, budget)) push(wbExeInDir(join(p1, name2)));
+        pushDir(p1);
+        for (const name2 of wbListDirs(p1, budget)) pushDir(join(p1, name2));
       } else if (WB_DESCEND_RE.test(name1)) {
         for (const name2 of wbListDirs(p1, budget)) {
           const p2 = join(p1, name2);
           if (WB_DIR_KEYWORD_RE.test(name2)) {
-            push(wbExeInDir(p2));
-            for (const name3 of wbListDirs(p2, budget)) push(wbExeInDir(join(p2, name3)));
+            pushDir(p2);
+            for (const name3 of wbListDirs(p2, budget)) pushDir(join(p2, name3));
           } else if (WB_DESCEND_RE.test(name2)) {
             // C:\Program Files\Tencent\WorkBuddy\WorkBuddy.exe
             for (const name3 of wbListDirs(p2, budget)) {
-              if (WB_DIR_KEYWORD_RE.test(name3)) push(wbExeInDir(join(p2, name3)));
+              if (WB_DIR_KEYWORD_RE.test(name3)) pushDir(join(p2, name3));
             }
           }
         }
@@ -1571,11 +1581,15 @@ function wbVersionedInstallExes(base) {
       continue;
     }
     /* exe 名不做关键词限制：产品改名时仍能命中；只挡掉卸载器/更新器 */
-    for (const f of files) {
-      if (f.isDirectory() || !/\.exe$/i.test(f.name)) continue;
-      if (/^(?:unins|uninstall|repair|update|setup)/i.test(f.name)) continue;
-      out.push(join(vdir, f.name));
-    }
+    const exes = files
+      .filter((f) => !f.isDirectory() && /\.exe$/i.test(f.name) && !/^(?:unins|uninstall|repair|update|setup)/i.test(f.name))
+      .map((f) => f.name)
+      /* 主程序名优先，其次 *-app.exe，最后其它 exe —— 避免 helper exe 排在前面被当成主程序 */
+      .sort((a, b) => {
+        const rank = (name) => (WB_EXE_NAME_RE.test(name) ? 0 : /-app\.exe$/i.test(name) ? 1 : 2);
+        return rank(a) - rank(b) || a.localeCompare(b);
+      });
+    for (const f of exes) out.push(join(vdir, f));
   }
   return out;
 }
@@ -1745,15 +1759,24 @@ function pushVersionedAppCandidates(base, out) {
     const vdir = join(versionsDir, v);
     let files = [];
     try {
-      files = readdirSync(vdir);
+      files = readdirSync(vdir, { withFileTypes: true });
     } catch {
       continue;
     }
-    // 优先 WorkBuddy-app.exe，再退到任何 *-app.exe（产品改名时仍能命中）
-    if (files.includes('WorkBuddy-app.exe')) out.push(join(vdir, 'WorkBuddy-app.exe'));
-    for (const f of files) {
-      if (f.endsWith('-app.exe') && f !== 'WorkBuddy-app.exe') out.push(join(vdir, f));
-    }
+    /*
+     * 与 wbVersionedInstallExes 同口径：版本目录里除卸载/更新器外都是候选
+     * （产品改名成不带 `-app` 的 exe 也不漏）；排序优先主程序名、其次
+     * `*-app.exe`、最后其它 exe。Windows 文件名大小写不敏感，按 /i 匹配，
+     * 不能假设磁盘上一定叫 `WorkBuddy-app.exe`。
+     */
+    const exes = files
+      .filter((f) => !f.isDirectory() && /\.exe$/i.test(f.name) && !/^(?:unins|uninstall|repair|update|setup)/i.test(f.name))
+      .map((f) => f.name)
+      .sort((a, b) => {
+        const rank = (name) => (WB_EXE_NAME_RE.test(name) ? 0 : /-app\.exe$/i.test(name) ? 1 : 2);
+        return rank(a) - rank(b) || a.localeCompare(b);
+      });
+    for (const f of exes) out.push(join(vdir, f));
   }
 }
 
@@ -1768,9 +1791,13 @@ function workBuddyStaticCandidates() {
       process.env['ProgramFiles(x86)'],
     ].filter(Boolean)) {
       for (const dir of ['WorkBuddy', 'WorkBuddy AI', 'WorkBuddyAI', 'CodeBuddy']) {
-        for (const name of names) out.push(join(root, dir, name));
-        // 5.12.3+：真正的 Electron 主程序在 versions\<版本>\ 下（issue #36）
-        pushVersionedAppCandidates(join(root, dir), out);
+        const base = join(root, dir);
+        /*
+         * 5.12.3+ 主程序在 versions\<版本>\ 下（issue #36），排在 launcher 前：
+         * 外层同名 exe 只是 launcher，先试它只会得到 `activation-log launch …`。
+         */
+        pushVersionedAppCandidates(base, out);
+        for (const name of names) out.push(join(base, name));
       }
     }
     out.push('E:\\App\\WorkBuddy\\WorkBuddy.exe');
@@ -2066,6 +2093,12 @@ function detectDesktopVersionsFromExe(exe) {
     join(exeDir, 'resources'),
     join(exeDir, 'Resources'),
     join(dirname(exeDir), 'Resources'),
+    /*
+     * 版本化布局 `root\versions\<ver>\WorkBuddy-app.exe` 的 resources 也可能
+     * 挂在安装根（再上两级）而不是版本目录里；老布局 launcher 则在根目录。
+     */
+    join(dirname(dirname(exeDir)), 'resources'),
+    join(dirname(dirname(exeDir)), 'Resources'),
   ])];
   let app = '';
   let cli = '';
@@ -17629,9 +17662,20 @@ if (url.pathname === '/v1/quota') {
            * 不限量账号的 -1 也要滤掉：老版本可能已经写入过，两个 -1 相减
            * 会得到 0，看起来像"余额没动过"。
            */
+          /*
+           * 只回轻量余额快照（t / account / total）：落盘文件保留完整 packages，
+           * 但没有任何消费方读历史快照里的套餐明细（账实核对只比 total，当前套餐
+           * 明细用顶层的 quota.packages）。真实 7 天 774 行里重复的 packages 把
+           * 响应撑到 1.66MB；裁剪后约 50KB，序列化与传输都降一个数量级。
+           */
           history: readQuotaHistory(7)
             .filter((row) => !row.account || row.account === (auth.userId || auth.uid || ''))
-            .filter((row) => Number(row.total) >= 0),
+            .filter((row) => Number(row.total) >= 0)
+            .map((row) => ({
+              t: row.t,
+              ...(row.account ? { account: row.account } : {}),
+              total: row.total,
+            })),
           snapshotIntervalMs: QUOTA_SNAPSHOT_INTERVAL_MS,
         });
       } catch (e) {

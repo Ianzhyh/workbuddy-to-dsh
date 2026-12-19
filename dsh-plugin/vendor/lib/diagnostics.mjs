@@ -11,7 +11,7 @@ import {
   defaultExecutableCandidates,
   deriveAtRestKeyId,
   envelopeKeyId,
-  fetchKeyFor,
+  fetchDesktopKey,
   isEncryptedFieldWrapper,
   openEncryptedField,
 } from './atrest.mjs';
@@ -569,7 +569,7 @@ export async function listAccountFiles() {
     } catch {
       /* 读不动就不设基准 */
     }
-    key = (await fetchKeyFor(candidates, targetKeyId)).key;
+    key = (await fetchDesktopKey(targetKeyId, { candidates })).key;
   } catch (err) {
     out.keyError = String(err.message || err);
   }
@@ -1423,7 +1423,7 @@ export async function credentialStatus() {
       throw new Error('未找到 WorkBuddy 可执行文件（已探测默认位置并扫描常见安装目录）');
     }
     // 以本文件信封的 keyId 为基准挑 build —— 机器上多客户端并存时必需
-    const { key } = await fetchKeyFor(candidates, fileKeyId);
+    const { key } = await fetchDesktopKey(fileKeyId, { candidates });
     const keyId = deriveAtRestKeyId(key);
 
     const token = encrypted ? openEncryptedField(field, key) : String(field || '');
@@ -1510,7 +1510,7 @@ export function describeClientInstall(exeCandidates) {
     return {
       status: 'fail',
       detail: '未找到 WorkBuddy 客户端（已探测默认位置并扫描常见安装目录）',
-      hint: '客户端似乎未安装；若装在非常规目录，设置 WORKBUDDY_APP_EXECUTABLE 指向其 WorkBuddy.exe',
+      hint: '客户端似乎未安装；若装在非常规目录，设置 WORKBUDDY_APP_EXECUTABLE 指向客户端主程序（5.12.3+ 在 versions\\<版本>\\ 下的 WorkBuddy-app.exe）',
     };
   }
   if (mergedInstall) {

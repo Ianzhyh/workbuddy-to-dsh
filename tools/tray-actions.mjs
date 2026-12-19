@@ -14,8 +14,9 @@
  * tray to parse, which is why it does not call detached()).
  * Called by tools/tray-manager.ps1 via the same Node.exe that runs the bridge.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,7 +36,18 @@ function resolveDashboardPort() {
   } catch { /* 没有 .env：用默认 */ }
   return 8792;
 }
+function resolveBridgePort() {
+  const fromEnv = Number(process.env.WORKBUDDY_PORT);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.trunc(fromEnv);
+  try {
+    const text = readFileSync(join(ROOT, '.env'), 'utf8');
+    const m = /^\s*(?:export\s+)?WORKBUDDY_PORT\s*=\s*['"]?(\d+)/m.exec(text);
+    if (m) return Number(m[1]);
+  } catch { /* 没有 .env：用默认 */ }
+  return 8790;
+}
 const DASHBOARD_PORT = resolveDashboardPort();
+const BRIDGE_PORT = resolveBridgePort();
 const URL = `http://127.0.0.1:${DASHBOARD_PORT}/`;
 const action = process.argv[2];
 
@@ -106,6 +118,8 @@ if (action === 'open') {
         ok: res.ok && body.ok !== false,
         hasUpdate: !!body.hasUpdate,
         commit: body.commit || null,
+        commits: Array.isArray(body.commits) ? body.commits : [],
+        commitsTruncated: !!body.commitsTruncated,
         checkedAt: body.checkedAt || null,
         error: body.error || null,
         disclaimer: body.disclaimer || '',
@@ -113,6 +127,7 @@ if (action === 'open') {
     } catch (err) {
       process.stdout.write(asciiJson({
         ok: false, hasUpdate: false, commit: null,
+        commits: [], commitsTruncated: false,
         checkedAt: null, error: String(err.message || err), disclaimer: '',
       }) + '\n');
     }
@@ -143,6 +158,113 @@ if (action === 'open') {
       }) + '\n');
     }
   })();
+} else if (action === 'stop-services' || action === 'start-services' || action === 'restart-services') {
+  // 托盘「服务状态」里的启动/重启/停止：放在 Node 子进程里跑，不阻塞托盘消息循环。
+  (async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const cleanEnv = () => {
+      const env = { ...process.env };
+      delete env.NODE_OPTIONS;
+      return env;
+    };
+    const panelHeaders = { 'x-workbuddy-panel': '1' };
+    const consoleUp = async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/version`, {
+          headers: panelHeaders, signal: AbortSignal.timeout(900),
+        });
+        return res.ok;
+      } catch { return false; }
+    };
+    const portUp = (port) => new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; resolve(v); } };
+      const sock = connect({ host: '127.0.0.1', port });
+      const timer = setTimeout(() => { try { sock.destroy(); } catch {} finish(false); }, 500);
+      sock.once('connect', () => { clearTimeout(timer); sock.destroy(); finish(true); });
+      sock.once('error', () => { clearTimeout(timer); try { sock.destroy(); } catch {} finish(false); });
+    });
+    const waitUntil = async (fn, timeoutMs, step = 150) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await fn()) return true;
+        await sleep(step);
+      }
+      return !!(await fn());
+    };
+    /*
+     * 端口归属进程：用独立 PowerShell 查询（Node 侧不在托盘 UI 线程，慢一点没
+     * 关系），不依赖 netstat 的本地化列名。
+     */
+    const portOwners = (ports) => {
+      if (process.platform !== 'win32') return [];
+      const full = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const ps = existsSync(full) ? full : 'powershell.exe';
+      try {
+        const r = spawnSync(ps, [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `$ErrorActionPreference='SilentlyContinue'; Get-NetTCPConnection -State Listen -LocalPort ${ports.join(',')} | Select-Object -ExpandProperty OwningProcess -Unique`,
+        ], { encoding: 'utf8', timeout: 12000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        if (r.error || !r.stdout) return [];
+        return [...new Set(String(r.stdout).split(/\r?\n/).map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0))];
+      } catch { return []; }
+    };
+    const stopAll = async () => {
+      const pids = portOwners([DASHBOARD_PORT, BRIDGE_PORT]).filter((pid) => pid !== process.pid);
+      for (const pid of pids) {
+        try { process.kill(pid); } catch { /* 已退出 */ }
+      }
+      const down = await waitUntil(async () => !(await portUp(DASHBOARD_PORT)) && !(await portUp(BRIDGE_PORT)), 6000);
+      return { down, stopped: pids };
+    };
+    const startAll = async () => {
+      let cUp = await consoleUp();
+      if (!cUp) {
+        detached(process.execPath, [join(ROOT, 'tools', 'launch-detached.mjs')], false);
+        cUp = await waitUntil(consoleUp, 14000);
+      }
+      if (!cUp) {
+        return { ok: false, console: false, bridge: false, error: '控制台启动超时，请查看 dashboard\\server.err.log' };
+      }
+      let bUp = await portUp(BRIDGE_PORT);
+      if (!bUp) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridge/start`, {
+            method: 'POST', headers: panelHeaders, signal: AbortSignal.timeout(35000),
+          });
+          const body = await res.json().catch(() => ({}));
+          bUp = await waitUntil(() => portUp(BRIDGE_PORT), 6000);
+          if (!bUp) {
+            return { ok: false, console: true, bridge: false, error: String(body.error || `桥启动失败（HTTP ${res.status}）`) };
+          }
+        } catch (err) {
+          return { ok: false, console: true, bridge: false, error: String((err && err.message) || err) };
+        }
+      }
+      return { ok: true, console: true, bridge: true };
+    };
+    try {
+      let out;
+      if (action === 'stop-services') {
+        const r = await stopAll();
+        out = { ok: r.down, console: false, bridge: false, stopped: r.stopped.length, error: r.down ? null : '停止超时（可能有进程未退出）' };
+      } else if (action === 'restart-services') {
+        const r = await stopAll();
+        if (!r.down) {
+          out = { ok: false, console: await consoleUp(), bridge: await portUp(BRIDGE_PORT), error: '旧服务停止超时，无法重启' };
+        } else {
+          const sleepMs = 350;
+          await sleep(sleepMs);
+          out = await startAll();
+        }
+      } else {
+        out = await startAll();
+      }
+      process.stdout.write(asciiJson(out) + '\n');
+    } catch (err) {
+      process.stdout.write(asciiJson({ ok: false, console: false, bridge: false, error: String((err && err.message) || err) }) + '\n');
+    }
+  })();
 } else if (action === 'open-url') {
   const target = process.argv[3];
   if (!target) {
@@ -160,6 +282,6 @@ if (action === 'open') {
   detached('cmd', ['/c', 'start', '', target]);
   process.stdout.write('open-url pid=default-browser\n');
 } else {
-  process.stderr.write('usage: tray-actions.mjs <open|log|check-update|open-url>\n');
+  process.stderr.write('usage: tray-actions.mjs <open|log|check-update|update|start-services|stop-services|restart-services|open-url>\n');
   process.exit(1);
 }

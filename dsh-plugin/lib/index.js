@@ -2107,6 +2107,29 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
+  /** 后台刷新积分（在途去重）。同账号缓存过期时先回旧值，不让 8 秒轮询被上游拖住。 */
+  let bgQuotaInflight = null;
+  function refreshQuotaInBackground(account) {
+    if (bgQuotaInflight) return;
+    bgQuotaInflight = (async () => {
+      try {
+        const value = await client.quota();
+        const quotaAccount = value && typeof value.account === 'string' ? value.account : '';
+        if (quotaAccount && account && quotaAccount !== account) return;
+        if (state.bridgeAccount === account) {
+          state.quotaCache = { at: Date.now(), value, error: '', account: quotaAccount || account };
+        }
+      } catch (error) {
+        if (state.bridgeAccount === account) {
+          state.quotaCache = { ...state.quotaCache, at: Date.now(), error: String(error?.message || error), account };
+        }
+      } finally {
+        bgQuotaInflight = null;
+      }
+    })();
+    bgQuotaInflight.catch(() => {});
+  }
+
   async function snapshot({ signal, quota = false } = {}) {
     // 面板切号只改 .state.json；插件每次取快照前同步，保证下面的探测/重启
     // 用的是当前账号，而不是加载插件时的旧值。
@@ -2132,11 +2155,21 @@ export function apply(ctx, rawConfig = {}) {
     let quotaValue = state.quotaCache.value;
     let quotaError = state.quotaCache.error;
     const staleQuota = state.quotaCache.value && state.quotaCache.account !== state.bridgeAccount;
+    const expiredQuota = Boolean(state.quotaCache.value) && !staleQuota
+      && Date.now() - state.quotaCache.at > QUOTA_TTL_MS;
     const wantQuota = quota
       || !state.quotaCache.value
       || staleQuota
-      || Date.now() - state.quotaCache.at > QUOTA_TTL_MS;
+      || expiredQuota;
     if (probe.state === 'running' && wantQuota) {
+      if (expiredQuota && !quota) {
+        /*
+         * 同账号 TTL 过期：stale-while-revalidate。先返回手里的旧值（带 quotaAt 给界面
+         * 标注更新时间），后台去取新值，下一次轮询拿到；不再每 120 秒把 status 拖慢
+         * 一个上游往返（实测 550–680ms）。强制刷新（?quota=1 / /workbuddy/quota）仍同步等新值。
+         */
+        refreshQuotaInBackground(state.bridgeAccount);
+      } else {
       try {
         quotaValue = await client.quota(signal);
         /*
@@ -2164,6 +2197,7 @@ export function apply(ctx, rawConfig = {}) {
         if (state.bridgeAccount === reconciliation.account) {
           state.quotaCache = { ...state.quotaCache, at: Date.now(), error: quotaError, account: reconciliation.account };
         }
+      }
       }
     }
     // 签到状态：TTL 30 分钟，而且**绝不阻塞** status。

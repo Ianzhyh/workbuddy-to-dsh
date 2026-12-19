@@ -2668,8 +2668,8 @@ body.dark .wb-root,
         'WorkBuddy client not found (probed the default location and scanned common install dirs)',
       '未找到 WorkBuddy 可执行文件（已探测默认位置并扫描常见安装目录）':
         'WorkBuddy executable not found (probed the default location and scanned common install dirs)',
-      '客户端似乎未安装；若装在非常规目录，设置 WORKBUDDY_APP_EXECUTABLE 指向其 WorkBuddy.exe':
-        'The client does not appear to be installed; if it lives in an unusual directory, point WORKBUDDY_APP_EXECUTABLE at its WorkBuddy.exe',
+      '客户端似乎未安装；若装在非常规目录，设置 WORKBUDDY_APP_EXECUTABLE 指向客户端主程序（5.12.3+ 在 versions\\<版本>\\ 下的 WorkBuddy-app.exe）':
+        'The client does not appear to be installed; if it lives in an unusual directory, point WORKBUDDY_APP_EXECUTABLE at its main executable (WorkBuddy-app.exe under versions\\<version>\\ since 5.12.3)',
       '把国内版与国际版分别重装到两个不同目录，并清掉共用的更新缓存（%TEMP%\\workbuddy-update-x64*、%LOCALAPPDATA%\\@genieworkbuddy-desktop-updater）—— 残留着对方的安装包时，客户端会把它当成自己的更新装进当前目录；卸载重装不会丢账号（登录态在共享数据目录）；详见 docs/TROUBLESHOOTING.md 的「两个客户端被装进同一目录」':
         'Reinstall the domestic and international builds into two different directories and clear the shared update cache (%TEMP%\\workbuddy-update-x64*, %LOCALAPPDATA%\\@genieworkbuddy-desktop-updater) — a leftover package from the other product is treated as this product\'s update and installed into the current directory. Uninstalling does not lose your accounts (login state lives in the shared data directory); see "Two clients installed into the same directory" in docs/TROUBLESHOOTING.md',
       '未能取得 AtRest 密钥': 'could not obtain the AtRest key',

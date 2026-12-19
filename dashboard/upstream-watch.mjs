@@ -2,8 +2,9 @@
  * 上游提交监听 —— 控制台启动后异步查一次 GitHub，不阻塞启动。
  *
  * 设计要点：
- * - 只查官方仓库 main 分支最新的 commit Atom feed（`/commits/main.atom`），
- *   拿 sha / 日期 / 提交说明 —— 该 feed 不受 GitHub API 匿名限流影响，也无需 token；
+ * - 只查官方仓库 main 分支的 commit Atom feed（`/commits/main.atom`），
+ *   解析一页内的全部提交（sha / 日期 / 说明），按基准 sha 截出新提交列表 ——
+ *   该 feed 不受 GitHub API 匿名限流影响，也无需 token；
  * - 基准 sha 存在 `.upstream-state.json`（已在 .gitignore 中忽略），首次运行只记
  *   基准、不弹窗；sha 变化才标记为「有更新」；
  * - 用户点「我已经更新了」后由前端调 POST 把当前 sha 确认为新基准；
@@ -29,8 +30,10 @@ const DISCLAIMER_ZH = '仅反映仓库变化，不代表本地功能落后——
 const cache = {
   checkedAt: null,
   error: null,
-  commit: null,      // { sha, date, message, url }
-  hasUpdate: false,  // 是否发现新提交且未被用户确认
+  commit: null,           // 最新提交 { sha, date, message, url }
+  commits: [],            // 相对基准的全部新提交（最新在前），供托盘弹窗展示多个提交
+  commitsTruncated: false, // feed 只含最近一页；基准不在其中时可能还有更早的新提交
+  hasUpdate: false,       // 是否发现新提交且未被用户确认
 };
 
 /** 正在进行的检查；`runCheck` 用它把并发的启动检查 / 手动检查合并成一次网络请求。 */
@@ -65,30 +68,50 @@ function decodeXml(s) {
     .replace(/&amp;/g, '&');
 }
 
-/** 解析 commits/main.atom 的第一条 <entry>，取出 sha / 日期 / 标题 / 链接。 */
-function parseCommit(stdout) {
+/** 解析 commits/main.atom 的全部 <entry>，按 feed 顺序（最新在前）取出提交列表。 */
+export function parseCommitFeed(stdout) {
   const xml = String(stdout || '');
-  const entry = xml.match(/<entry\b[^>]*>([\s\S]*?)<\/entry>/i);
-  if (!entry) throw new Error('提交 feed 响应中没有 <entry>');
-  const body = entry[1];
-  const idMatch = body.match(/<id\b[^>]*>\s*([^<]+?)\s*<\/id>/i);
-  const shaMatch = String(idMatch ? idMatch[1] : '').match(/([0-9a-f]{40})\s*$/i);
-  if (!shaMatch) throw new Error('提交 feed 响应缺少 sha');
-  const titleMatch = body.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-  const linkMatch = body.match(/<link\b[^>]*rel=["']alternate["'][^>]*href=["']([^"']+)["']/i)
-    || body.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']alternate["']/i);
-  const dateMatch = body.match(/<updated\b[^>]*>\s*([^<]+?)\s*<\/updated>/i);
-  const sha = shaMatch[1].toLowerCase();
-  return {
-    sha,
-    date: dateMatch ? decodeXml(dateMatch[1]).trim() : '',
-    message: titleMatch ? decodeXml(titleMatch[1]).trim().split('\n')[0] : '',
-    url: linkMatch ? decodeXml(linkMatch[1]) : `${REPO_URL}/commit/${sha}`,
-  };
+  const re = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  const list = [];
+  let m;
+  while ((m = re.exec(xml))) {
+    const body = m[1];
+    const idMatch = body.match(/<id\b[^>]*>\s*([^<]+?)\s*<\/id>/i);
+    const shaMatch = String(idMatch ? idMatch[1] : '').match(/([0-9a-f]{40})\s*$/i);
+    if (!shaMatch) continue;
+    const titleMatch = body.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const linkMatch = body.match(/<link\b[^>]*rel=["']alternate["'][^>]*href=["']([^"']+)["']/i)
+      || body.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']alternate["']/i);
+    const dateMatch = body.match(/<updated\b[^>]*>\s*([^<]+?)\s*<\/updated>/i);
+    const sha = shaMatch[1].toLowerCase();
+    list.push({
+      sha,
+      date: dateMatch ? decodeXml(dateMatch[1]).trim() : '',
+      message: titleMatch ? decodeXml(titleMatch[1]).trim().split('\n')[0] : '',
+      url: linkMatch ? decodeXml(linkMatch[1]) : `${REPO_URL}/commit/${sha}`,
+    });
+  }
+  if (list.length === 0) throw new Error('提交 feed 响应中没有 <entry>');
+  return list;
 }
 
-/** 取官方仓库 main 最新 commit 的 Atom feed（无 API 限流、无需凭据）。 */
-function fetchLatestCommit() {
+/**
+ * 从 feed 列表中截出相对基准 sha 的新提交（最新在前）。
+ * - 基准在列表中：它之前的条目就是精确的新提交；
+ * - 基准不在列表中（领先超过一页/20 条）：所有条目都算新提交并标记 truncated。
+ */
+export function selectNewCommits(commits, baselineSha) {
+  const list = Array.isArray(commits) ? commits : [];
+  const base = String(baselineSha || '').toLowerCase();
+  if (!base || list.length === 0) return { commits: [], truncated: false };
+  const idx = list.findIndex((c) => String(c && c.sha || '').toLowerCase() === base);
+  if (idx === 0) return { commits: [], truncated: false };
+  if (idx > 0) return { commits: list.slice(0, idx), truncated: false };
+  return { commits: list.slice(), truncated: true };
+}
+
+/** 取官方仓库 main 的 commit Atom feed（无 API 限流、无需凭据），返回提交列表。 */
+function fetchCommits() {
   return new Promise((resolve, reject) => {
     // 不改动代理环境：用了代理的用户需要它，curl 会读取自己的 http_proxy / https_proxy。
     // 若旧代理环境指向已退出的本地代理，curl 会失败并把 stderr 带出来（不再吞错误）。
@@ -115,7 +138,7 @@ function fetchLatestCommit() {
         return;
       }
       try {
-        resolve(parseCommit(stdout));
+        resolve(parseCommitFeed(stdout));
       } catch (err) {
         reject(err);
       }
@@ -131,7 +154,8 @@ async function runCheck() {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      const commit = await fetchLatestCommit();
+      const commits = await fetchCommits();
+      const commit = commits[0];
       const state = readState();
       cache.checkedAt = new Date().toISOString();
       cache.commit = commit;
@@ -140,12 +164,19 @@ async function runCheck() {
       if (!state.lastSeenSha) {
         writeState({ lastSeenSha: commit.sha, lastSeenAt: cache.checkedAt });
         cache.hasUpdate = false;
+        cache.commits = [];
+        cache.commitsTruncated = false;
         console.log(`[upstream-watch] 已记录上游基准提交 ${commit.sha.slice(0, 8)}（首次运行不提示）`);
       } else if (state.lastSeenSha !== commit.sha) {
-        cache.hasUpdate = true;
-        console.log(`[upstream-watch] 发现上游新提交 ${commit.sha.slice(0, 8)}`);
+        const picked = selectNewCommits(commits, state.lastSeenSha);
+        cache.hasUpdate = picked.commits.length > 0;
+        cache.commits = picked.commits;
+        cache.commitsTruncated = picked.truncated;
+        console.log(`[upstream-watch] 发现上游新提交 ${picked.commits.length}${picked.truncated ? '+' : ''} 个（最新 ${commit.sha.slice(0, 8)}）`);
       } else {
         cache.hasUpdate = false;
+        cache.commits = [];
+        cache.commitsTruncated = false;
         console.log(`[upstream-watch] 无新提交（${commit.sha.slice(0, 8)}）`);
       }
     } catch (err) {
@@ -190,6 +221,8 @@ export function upstreamStatus() {
     checkedAt: cache.checkedAt,
     error: cache.error,
     commit: cache.commit,
+    commits: cache.hasUpdate ? cache.commits : [],
+    commitsTruncated: cache.hasUpdate ? cache.commitsTruncated : false,
     disclaimer: DISCLAIMER_ZH,
   };
 }
@@ -208,5 +241,7 @@ export function acknowledgeUpstream(shaOverride = '') {
     return { ok: false, error: '状态文件写入失败，确认未保存' };
   }
   cache.hasUpdate = false;
+  cache.commits = [];
+  cache.commitsTruncated = false;
   return { ok: true, sha };
 }

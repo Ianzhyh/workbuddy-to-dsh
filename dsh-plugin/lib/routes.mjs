@@ -21,6 +21,18 @@ import { checkReleaseUpdate } from './release-update.mjs';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 
+/**
+ * `/workbuddy/status` 下发的积分块裁剪：只保留首尾两条余额快照。
+ * 与控制台 `/api/overview` 的 quotaForOverview 同口径：面板每 8 秒轮询一次
+ * 状态，只消费 total / packages / quotaAt，不消费 history；首尾两条仍足以
+ * 支撑任何「余额变化 = 最早 − 最新」的消费方。不修改入参（缓存的完整历史
+ * 继续留给 `/workbuddy/quota` 做账实核对）。
+ */
+function compactStatusQuota(quota) {
+  if (!quota || typeof quota !== 'object' || !Array.isArray(quota.history) || quota.history.length <= 2) return quota;
+  return { ...quota, history: [quota.history[0], quota.history[quota.history.length - 1]] };
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, { ...JSON_HEADERS, 'content-length': Buffer.byteLength(body) });
@@ -211,7 +223,8 @@ export function createRouteTable(deps) {
           // ?quota=1：**强制**重读积分（平时 120 秒缓存；面板上的"刷新"按钮要立刻看到新值）
           const url = new URL(req.url, 'http://127.0.0.1');
           const forceQuota = url.searchParams.get('quota') === '1';
-          sendJson(res, 200, { ok: true, ...(await snapshot({ quota: forceQuota })) });
+          const snap = await snapshot({ quota: forceQuota });
+          sendJson(res, 200, { ok: true, ...snap, quota: compactStatusQuota(snap.quota) });
         } catch (error) {
           log('panel status failed', error);
           sendJson(res, 500, { ok: false, error: String(error?.message || error) });

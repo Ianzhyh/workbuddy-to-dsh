@@ -285,6 +285,59 @@ export async function fetchKeyFor(candidates, targetKeyId = '') {
   return pickKeyCandidate(entries, targetKeyId);
 }
 
+/**
+ * 与桥侧 atRestKey() 同口径的取密钥流程：两轮候选 + 系统信号兜底。
+ *
+ * 第一版只按 `workBuddyExeCandidates()` 过滤存在的候选试一遍 —— 5.12.3+
+ * 外层 launcher 是存在的，所以候选非空、系统信号兜底永远不触发；而且第一轮
+ * 有"能取到密钥但 keyId 不匹配"的 fallback 时，不会再去试系统信号给出的、
+ * 真正写登录文件的主程序（`versions\<ver>\WorkBuddy-app.exe`）。
+ *
+ * 依赖可注入（候选列表 / 系统探测 / 取载荷），便于单测覆盖这三类分支。
+ */
+export async function fetchDesktopKey(targetKeyId = '', opts = {}) {
+  const probe = typeof opts.probeSystemSignals === 'function' ? opts.probeSystemSignals : probeSystemSignalsExe;
+  const fetchPayload = typeof opts.fetchPayload === 'function' ? opts.fetchPayload : fetchKeyPayload;
+  let candidates = (Array.isArray(opts.candidates) ? opts.candidates : workBuddyExeCandidates())
+    .filter((p) => p && existsSync(p));
+  if (candidates.length === 0) candidates = probe().filter((p) => p && existsSync(p));
+  if (candidates.length === 0) {
+    throw new Error('未找到 WorkBuddy 可执行文件（已探测默认位置并扫描常见安装目录）');
+  }
+
+  const failures = [];
+  let fallback = null;
+  const tryList = async (exes) => {
+    for (const exe of exes) {
+      try {
+        const payloadJson = await fetchPayload(exe);
+        const key = deriveAtRestKey(payloadJson);
+        const hit = { exe, key, payloadJson };
+        if (!targetKeyId || deriveAtRestKeyId(key) === targetKeyId) return hit;
+        if (!fallback) fallback = hit; // 可能不是写登录文件的那个 build：先留着
+      } catch (err) {
+        failures.push(err);
+      }
+    }
+    return null;
+  };
+
+  const first = await tryList(candidates);
+  if (first) return first;
+  /*
+   * 第一轮失败（或只有 keyId 不匹配的 fallback）后补探系统信号：
+   * launcher 存在时 candidates 非空，只有运行中进程的镜像路径能指向真正的 -app.exe。
+   */
+  const extra = probe().filter((p) => p && existsSync(p) && !candidates.includes(p));
+  if (extra.length) {
+    const second = await tryList(extra);
+    if (second) return second;
+  }
+  if (fallback) return fallback;
+  if (failures.length) throw failures[failures.length - 1];
+  throw new Error('未找到可用的 WorkBuddy 可执行文件');
+}
+
 /** 清空密钥缓存（客户端换版本、重新登录后需要重新取）。 */
 export function resetKeyPayloadCache() {
   keyPayloadCache.clear();
