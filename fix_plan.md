@@ -43,6 +43,7 @@
 | 插件 `/workbuddy/status` | 42,802 B（原 1,727,406 B，约 40x 缩小），首包 611ms（上游积分 roundtrip） | `.tmp-perf-20261219/plugin-load-probe.mjs` |
 | 桥大账本合成基准（4000 行） | 10.2ms / 116,320 B（上一轮 49.27ms / 3,248,410 B） | `bridge-quota-bench.mjs` |
 | 现有性能审计 | 历史数字见 `docs/perf-audit-2026-12-19.md`；本轮需重新测同条件改动前后 | 该文档部分「边界」已被上一轮改动推翻，需同步更新 |
+| **本轮四项基线**（`node tools/dev/bench.mjs --runs 3`，隔离临时目录 + 打桩上游首块 150ms/间隔 30ms×5 块，Node 24.8.0） | 桥启动 **139ms**；首 token **173ms**（桥自身 TTFB overhead **6ms**）；流式转发尾部 **3ms**；控制台启动 **254ms**、文档 620KB **60ms**、首屏真实 API 并发批 **143ms**（最慢 `/api/accounts` 135ms、`/api/overview` 119ms） | `.tmp-bench/baseline-2026-12-20.json`；瓶颈在 Node/浏览器解析与上游 150ms 延迟，桥转发本身只剩个位数 ms；控制台首屏冷启动另有 ~100ms 首请求模块冷加载 |
 | 换号 e2e | 429/6004、12153、HTML 401、11140、quota/all 等已有测试 | `bridge/pool-failover.test.mjs`、`lib/failover.test.mjs`、`lib/credential-health.test.mjs` |
 | 历史 bug 测试（初核） | GBK 已有测试（`plugin.test.mjs:1440` 输出纯 ASCII JSON）；`WorkBuddy-app.exe`/`versions` 在 `lib/atrest.test.mjs`；更新失败回滚在 `dsh-plugin/tests/plugin-update.test.mjs`（中途出错自动回滚） | 需逐条确认断言强度，防「测试名有、行为漏」 |
 | vendor 自动化 | `lib/vendor-sync.test.mjs:14` 已把 `vendor.mjs --check` 并入 `test:lib`；CI `release-check.yml` 首步也跑 `vendor --check` | 仍缺构建入口自动同步（`web:build` 不触发 vendor） |
@@ -64,7 +65,7 @@
 | # | 优先级 | 事项 | 证据 / 预期收益 | 风险 | 验证方法 | 状态 |
 |---|---|---|---|---|---|---|
 | 1 | P0 | 修复 `test:plugin` 非 hermetic：隔离 `WORKBUDDY_PORT` 与实时桥 8790 | 默认环境 1 fail；隔离 env 又因 readProjectEnv 1 fail。修后 `npm run test:plugin` 无任何环境变量可稳定全绿 | 仅测试改动，零产品风险 | 不设 env 跑完整 plugin 测试；另起真实桥 8790 再跑一次仍绿 | ✅ 完成（454 pass / 0 fail / 9 skipped，默认环境与 `WORKBUDDY_PORT=59999` 均通过） |
-| 2 | P0 | 新增 `tools/dev/bench.mjs`，同条件测启动/首 token/流式转发/控制台加载并记录改动前后数字 | 现在没有统一可复跑基准；Done 要求四项同条件实测 + 解释瓶颈 | 仅开发工具/临时进程，不碰生产数据 | 跑两次数字稳定；分别对改动前后 commit 跑；输出 JSON 存档到 `docs/` 或 `output/` | 待做 |
+| 2 | P0 | 新增 `tools/dev/bench.mjs`，同条件测启动/首 token/流式转发/控制台加载并记录改动前后数字 | 现在没有统一可复跑基准；Done 要求四项同条件实测 + 解释瓶颈 | 仅开发工具/临时进程，不碰生产数据 | 已跑 3 次：桥启动 139ms / 首 token 173ms（桥 TTFB 开销 6ms）/ 尾部转发 3ms / 控制台启动 254ms、文档 60ms、首屏 API 批 143ms；全程隔离 | ✅ 基线完成（末尾再跑一次同条件对比） |
 | 3 | P1 | 安全：无 Origin 的跨站简单 GET 可触发 `/api/checkin*` 上游副作用；用 `Sec-Fetch-Site: cross-site` 闸门修复并演示 | 浏览器 `<img>` 不带 Origin、但带 `Sec-Fetch-Site: cross-site`，当前会 200 并打上游；修后 403 且零上游调用，CLI 无该头不受影响（不改内部 API 契约） | 需兼容老浏览器（无该头仍受 Origin/Host 保护）；需测试 | 攻击请求隔离实例演示（改前 200/改后 403）+ 新测试 | 待做 |
 | 4 | P1 | 账号池属性/e2e 补强：402 同请求换号 e2e + `pickAccountFailoverTarget` 属性测试（不选自己/不选过期/不选隐藏/不跨区） | 现有 e2e 没直接测 402；属性测试把无感换号不变量钉死 | 不改行为（若发现真 bug 则先红后修） | 新测试在旧代码红/新代码绿；跑 `test:bridge`/`test:lib` | 待做 |
 | 5 | P1 | 去重 + vendor 自动化：quota 首尾裁剪提取一份共享函数；`web:build` / 构建脚本自动 `vendor` | `compactStatusQuota`（`dsh-plugin/lib/routes.mjs:24-40`）与 `quotaForOverview`（`dashboard/server.mjs`）重复；构建后仍需人手跑 `npm run vendor` | 共享模块需在 repo/vendor 两种路径都可加载；需 vendor 同步 | 单测 + `vendor:check` + 分别跑 web:build 验证 vendor 自动更新 | 待做 |
