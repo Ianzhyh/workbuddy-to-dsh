@@ -3,10 +3,14 @@ import { ArrowDownToLine, BellRing, CheckCircle2, ExternalLink, GitCommitHorizon
 import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import {
+  UPDATE_STAGE_LABELS,
   UPSTREAM_NOTIFY_EVENT,
   applyUpstreamUpdate,
+  fetchUpstreamPreview,
   formatUpstreamDate,
   getUpstreamNotify,
+  type UpdateJob,
+  type UpstreamPreview,
   type UpstreamStatus,
 } from '../lib/upstream';
 
@@ -47,6 +51,8 @@ export const UpstreamUpdateModal: React.FC = () => {
   const [notify, setNotify] = useState(getUpstreamNotify);
   const [info, setInfo] = useState<UpstreamStatus | null>(null);
   const [updating, setUpdating] = useState(false);
+  const [job, setJob] = useState<UpdateJob | null>(null);
+  const [preview, setPreview] = useState<UpstreamPreview | null>(null);
   const [updateState, setUpdateState] = useState<{ tone: 'good' | 'err'; text: string } | null>(null);
 
   const check = useCallback(async () => {
@@ -91,6 +97,19 @@ export const UpstreamUpdateModal: React.FC = () => {
     };
   }, [notify, check]);
 
+  // 弹窗出现后拉一次更新预览（会带来哪些提交 / 改动规模）；失败静默
+  const infoSha = info?.commit?.sha || '';
+  useEffect(() => {
+    if (!infoSha) {
+      setPreview(null);
+      return undefined;
+    }
+    let alive = true;
+    setPreview(null);
+    void fetchUpstreamPreview().then((p) => { if (alive) setPreview(p); }).catch(() => {});
+    return () => { alive = false; };
+  }, [infoSha]);
+
   // Esc 关闭（更新进行中不允许误关）
   useEffect(() => {
     if (!info) return undefined;
@@ -123,8 +142,9 @@ export const UpstreamUpdateModal: React.FC = () => {
   const doUpdate = async () => {
     setUpdating(true);
     setUpdateState(null);
+    setJob(null);
     try {
-      const r = await applyUpstreamUpdate();
+      const r = await applyUpstreamUpdate((j) => setJob(j));
       if (!r.ok) {
         setUpdateState({ tone: 'err', text: t(`更新失败：${r.error || '未知原因'}`, `Update failed: ${r.error || 'unknown error'}`) });
         return;
@@ -216,6 +236,38 @@ export const UpstreamUpdateModal: React.FC = () => {
           </div>
         </div>
 
+        {preview?.ok && !preview.upToDate && ((preview.commits?.length || 0) > 0 || preview.shortstat) && (
+          <div className="wb-inset mt-3 rounded-xl p-3">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+              <span className="font-medium">
+                {t(`本次将更新 ${preview.commits?.length || 0} 个提交`, `${preview.commits?.length || 0} commit(s) will be applied`)}
+              </span>
+              {preview.shortstat && <span style={{ color: 'var(--muted)' }}>{preview.shortstat}</span>}
+              {preview.dirty && (
+                <span style={{ color: 'var(--fail)' }}>{t('本地有未提交改动，更新会被拒绝', 'Uncommitted changes detected; update will be refused')}</span>
+              )}
+              {preview.canFastForward === false && (
+                <span style={{ color: 'var(--fail)' }}>{t('本地分支与上游分叉，无法快进', 'Local branch diverged; fast-forward unavailable')}</span>
+              )}
+            </div>
+            {(preview.commits || []).length > 0 && (
+              <ul className="mt-2 space-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                {(preview.commits || []).slice(0, 5).map((item) => (
+                  <li key={item.short} className="flex items-start gap-2 leading-snug">
+                    <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{item.short}</span>
+                    <span className="min-w-0 break-words">{item.subject}</span>
+                  </li>
+                ))}
+                {(preview.commits || []).length > 5 && (
+                  <li className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                    {t(`… 还有 ${(preview.commits || []).length - 5} 个提交`, `… and ${(preview.commits || []).length - 5} more`)}
+                  </li>
+                )}
+              </ul>
+            )}
+          </div>
+        )}
+
         {info.disclaimer && (
           <div
             className="mt-3 rounded-xl px-3.5 py-2.5 text-[12px] leading-relaxed"
@@ -267,8 +319,25 @@ export const UpstreamUpdateModal: React.FC = () => {
           </button>
         </div>
         {updating && (
-          <div className="mt-2 text-right text-[11.5px]" style={{ color: 'var(--muted)' }}>
-            {t('正在后台拉取最新代码并重启服务，请稍候（不会关闭页面）。', 'Pulling the latest code in the background and restarting services…')}
+          <div className="mt-3">
+            <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              <span>
+                {t(
+                  UPDATE_STAGE_LABELS[job?.stage || 'preflight']?.zh || '正在后台更新…',
+                  UPDATE_STAGE_LABELS[job?.stage || 'preflight']?.en || 'Updating…',
+                )}
+              </span>
+              <span className="mono">{Math.max(0, Math.min(100, job?.progress ?? 5))}%</span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full" style={{ background: 'var(--surface-muted)' }}>
+              <div
+                className="h-full rounded-full transition-[width] duration-300"
+                style={{ width: `${Math.max(4, Math.min(100, job?.progress ?? 5))}%`, background: 'var(--primary)' }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              {t('正在后台拉取最新代码并重启服务，请稍候（不会关闭页面）。', 'Pulling the latest code in the background and restarting services…')}
+            </div>
           </div>
         )}
       </div>

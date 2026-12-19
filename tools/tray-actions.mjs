@@ -125,11 +125,13 @@ if (action === 'open') {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
         body: '{}',
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.timeout(30000),
       });
       const body = await res.json().catch(() => ({}));
       process.stdout.write(asciiJson({
         ok: res.ok && body.ok !== false,
+        started: !!body.started,
+        alreadyRunning: !!body.alreadyRunning,
         updated: !!body.updated,
         upToDate: !!body.upToDate,
         to: body.to || body.sha || null,
@@ -137,7 +139,7 @@ if (action === 'open') {
       }) + '\n');
     } catch (err) {
       process.stdout.write(asciiJson({
-        ok: false, updated: false, upToDate: false, to: null, error: String(err.message || err),
+        ok: false, started: false, updated: false, upToDate: false, to: null, error: String(err.message || err),
       }) + '\n');
     }
   })();

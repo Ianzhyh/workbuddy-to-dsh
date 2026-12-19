@@ -47,14 +47,55 @@ export interface UpstreamStatus {
   autoUpdate?: UpstreamAutoUpdate;
 }
 
-export interface UpstreamUpdateResult {
+export interface UpstreamPreviewCommit {
+  short: string;
+  date: string;
+  subject: string;
+}
+
+export interface UpstreamPreview {
   ok: boolean;
-  updated?: boolean;
+  supported?: boolean;
+  dirty?: boolean;
   upToDate?: boolean;
+  canFastForward?: boolean;
   from?: string;
   to?: string;
-  sha?: string;
+  commits?: UpstreamPreviewCommit[];
+  shortstat?: string;
   error?: string;
+}
+
+export interface UpdateJob {
+  id: string;
+  action?: 'update' | 'rollback' | string;
+  state: 'running' | 'done' | 'error';
+  stage: string;
+  progress: number;
+  startedAt: string;
+  finishedAt?: string | null;
+  from?: string;
+  to?: string;
+  error?: string;
+  upToDate?: boolean;
+}
+
+export interface UpdateHistoryEntry {
+  at: string;
+  action?: 'update' | 'rollback' | string;
+  from?: string;
+  to?: string;
+  status: 'restarting' | 'ok' | 'failed' | 'rolled-back' | string;
+  error?: string;
+  finishedAt?: string;
+  pid?: number;
+}
+
+export interface UpdateStatusResponse {
+  ok: boolean;
+  job: UpdateJob | null;
+  history: UpdateHistoryEntry[];
+  capability?: UpstreamAutoUpdate;
 }
 
 export interface AppliedUpdate {
@@ -66,31 +107,145 @@ export interface AppliedUpdate {
   error?: string;
 }
 
-/**
- * 一键更新（后台拉取 + 控制台自动重启）：不跳转 GitHub，页面轮询 /api/version
- * 直到 pid 变化（新进程起来）再交给调用方刷新页面。
- */
-export async function applyUpstreamUpdate(): Promise<AppliedUpdate> {
-  const before = await api<{ ok?: boolean; pid?: number }>('/api/version', { timeoutMs: 3000 });
-  const oldPid = Number(before.pid) || 0;
-  const r = await api<UpstreamUpdateResult>('/api/upstream-commits/update', { method: 'POST', timeoutMs: 180_000 });
-  if (!r.ok) return { ok: false, updated: false, error: r.error || '' };
-  if (r.upToDate) return { ok: true, updated: false, upToDate: true, to: r.sha };
-  if (!r.updated) return { ok: true, updated: false, error: r.error };
-  let restarted = false;
-  if (oldPid > 0) {
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => { setTimeout(resolve, 900); });
-      const v = await api<{ ok?: boolean; pid?: number }>('/api/version', { timeoutMs: 1500 });
-      if (v._httpOk && Number(v.pid) > 0 && Number(v.pid) !== oldPid) {
-        restarted = true;
-        break;
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+async function currentPid(): Promise<number> {
+  const v = await api<{ ok?: boolean; pid?: number }>('/api/version', { timeoutMs: 3000 });
+  return Number(v.pid) || 0;
+}
+
+async function waitForRestart(oldPid: number, timeoutMs: number): Promise<boolean> {
+  if (!oldPid) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(800);
+    const v = await api<{ ok?: boolean; pid?: number }>('/api/version', { timeoutMs: 1500 });
+    if (v._httpOk && Number(v.pid) > 0 && Number(v.pid) !== oldPid) return true;
+  }
+  return false;
+}
+
+async function pollJob(
+  start: {
+    ok?: boolean;
+    started?: boolean;
+    alreadyRunning?: boolean;
+    job?: UpdateJob;
+    updated?: boolean;
+    upToDate?: boolean;
+    to?: string;
+    error?: string;
+  },
+  oldPid: number,
+  onProgress?: (job: UpdateJob) => void,
+): Promise<AppliedUpdate> {
+  if (start.started !== true && start.updated !== true && start.upToDate !== true) {
+    return { ok: false, updated: false, error: start.error || '' };
+  }
+  // 兼容旧服务端的同步返回（updated/upToDate 直接带回结果）
+  if (start.updated === true && start.started !== true) {
+    const restarted = await waitForRestart(oldPid, 32000);
+    return { ok: true, updated: true, to: start.to, restarted };
+  }
+  if (start.upToDate === true && start.started !== true) {
+    return { ok: true, updated: false, upToDate: true, to: start.to };
+  }
+
+  let lastJob: UpdateJob | null = start.job || null;
+  if (lastJob) onProgress?.(lastJob);
+  if (lastJob && lastJob.state === 'error') {
+    return { ok: false, updated: false, error: lastJob.error || '' };
+  }
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    await sleep(400);
+    const st = await api<UpdateStatusResponse>('/api/upstream-commits/update/status', { timeoutMs: 3000 });
+    if (!st._httpOk) {
+      // 控制台正在重启（端口暂时不可达）→ 进入等待新 pid 阶段
+      break;
+    }
+    if (st.job) {
+      lastJob = st.job;
+      onProgress?.(st.job);
+      if (st.job.state === 'error') {
+        return { ok: false, updated: false, error: st.job.error || '' };
       }
+      if (st.job.state === 'done') {
+        if (st.job.upToDate) return { ok: true, updated: false, upToDate: true, to: st.job.to };
+        return { ok: true, updated: false, error: st.job.error || '' };
+      }
+      if (st.job.stage === 'restarting-console') break;
     }
   }
-  return { ok: true, updated: true, to: r.to, restarted };
+  const restarted = await waitForRestart(oldPid, 34_000);
+  if (!restarted && lastJob && lastJob.state === 'running' && lastJob.stage !== 'restarting-console') {
+    return { ok: false, updated: false, error: '更新任务超时，请稍后在设置页查看记录' };
+  }
+  return { ok: true, updated: true, to: lastJob?.to, restarted };
 }
+
+/** 更新前预览：fetch 后返回会带来的提交列表与改动规模（不修改工作区）。 */
+export async function fetchUpstreamPreview(): Promise<UpstreamPreview> {
+  return api<UpstreamPreview>('/api/upstream-commits/preview', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    timeoutMs: 70_000,
+  });
+}
+
+/** 更新任务状态 + 历史 + 能力（设置页用）。 */
+export async function fetchUpdateStatus(): Promise<UpdateStatusResponse> {
+  const r = await api<UpdateStatusResponse>('/api/upstream-commits/update/status', { timeoutMs: 5000 });
+  return {
+    ok: r._httpOk === true && r.ok !== false,
+    job: r.job || null,
+    history: Array.isArray(r.history) ? r.history : [],
+    capability: r.capability,
+  };
+}
+
+/**
+ * 一键更新（后台任务 + 控制台自动重启）：立即返回 started，随后轮询阶段/进度，
+ * 等新控制台进程起来（pid 变化）再交给调用方刷新页面。
+ */
+export async function applyUpstreamUpdate(onProgress?: (job: UpdateJob) => void): Promise<AppliedUpdate> {
+  const oldPid = await currentPid();
+  const start = await api<{
+    ok?: boolean; started?: boolean; alreadyRunning?: boolean; job?: UpdateJob;
+    updated?: boolean; upToDate?: boolean; to?: string; error?: string;
+  }>('/api/upstream-commits/update', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    timeoutMs: 30_000,
+  });
+  return pollJob(start, oldPid, onProgress);
+}
+
+/** 回滚到上一版本（同样后台任务 + 自动重启）。 */
+export async function applyUpstreamRollback(sha: string, onProgress?: (job: UpdateJob) => void): Promise<AppliedUpdate> {
+  const oldPid = await currentPid();
+  const start = await api<{
+    ok?: boolean; started?: boolean; alreadyRunning?: boolean; job?: UpdateJob;
+    updated?: boolean; upToDate?: boolean; to?: string; error?: string;
+  }>('/api/upstream-commits/rollback', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sha }),
+    timeoutMs: 30_000,
+  });
+  return pollJob(start, oldPid, onProgress);
+}
+
+export const UPDATE_STAGE_LABELS: Record<string, { zh: string; en: string }> = {
+  preflight: { zh: '检查工作区', en: 'Checking workspace' },
+  fetching: { zh: '拉取上游提交', en: 'Fetching upstream' },
+  merging: { zh: '快进合并代码', en: 'Fast-forwarding code' },
+  'restarting-bridge': { zh: '重启桥服务', en: 'Restarting bridge' },
+  'restarting-console': { zh: '重启控制台', en: 'Restarting console' },
+  done: { zh: '完成', en: 'Done' },
+};
 
 export function formatUpstreamDate(iso: string | undefined, en: boolean): string {
   if (!iso) return '';

@@ -27,6 +27,10 @@ hours1.json
 # 上游更新检查的本地基准（dashboard/upstream-watch.mjs 写入）
 dashboard/.upstream-state.json
 
+# 一键更新的本地历史 / 重启日志（运行期状态，不入库）
+dashboard/.update-history.json
+dashboard/update.log
+
 # 凭据：任何情况下都不得提交
 *.info
 *.info.bak-*

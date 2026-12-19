@@ -136,7 +136,10 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
    console, right-click for live log / check for updates / update now / start at login /
    restart or stop services. The **Settings** tab in the console also has switches for
    update popups and start-at-login, plus a one-click background update (git fetch +
-   fast-forward, auto-restart; never jumps to GitHub).
+   fast-forward, auto-restart; never jumps to GitHub). Before updating you get a preview
+   of the incoming commits and diff stat, live stage/progress feedback, an update history,
+   a manual "Roll back to previous version" action, and automatic rollback if the new
+   console fails to start.
 3. Open the **Client setup** tab for one-click client configuration or Base URL & token:
    - OpenAI-compatible: `http://127.0.0.1:8790/v1`
    - Anthropic: `http://127.0.0.1:8790` (no `/v1`)

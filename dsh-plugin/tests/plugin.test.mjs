@@ -1388,9 +1388,13 @@ test('控制台真产物：React 更新弹窗 + 设置板块，不再依赖外�
   assert.match(modal, /\/api\/upstream-commits/, '弹窗必须读取上游更新状态');
   assert.match(modal, /applyUpstreamUpdate/, '弹窗必须提供一键后台更新');
   assert.match(modal, /getUpstreamNotify/, '弹窗必须受「更新提醒」开关控制');
+  assert.match(modal, /fetchUpstreamPreview/, '弹窗必须展示更新预览（将带来的提交）');
+  assert.match(modal, /UPDATE_STAGE_LABELS/, '弹窗必须展示更新阶段/进度');
   const settings = readFileSync(join(root, 'web', 'src', 'components', 'panels', 'SettingsPanel.tsx'), 'utf8');
   assert.match(settings, /id="upstreamNotifySwitch"/, '设置页缺少「更新提醒」开关');
   assert.match(settings, /id="autostartSwitch"/, '设置页缺少「开机自动启动」开关');
+  assert.match(settings, /id="settingsRollbackBtn"/, '设置页缺少「回滚到上一版本」按钮');
+  assert.match(settings, /fetchUpdateStatus/, '设置页必须读取更新记录/任务状态');
   assert.match(settings, /\/api\/system\/autostart/, '设置页开机自启必须走后端接口');
   assert.ok(!existsSync(join(root, 'dashboard', 'public', 'upstream-modal.js')), '独立弹窗脚本应已删除');
 });

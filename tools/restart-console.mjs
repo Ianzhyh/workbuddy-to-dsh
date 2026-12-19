@@ -1,21 +1,38 @@
 /**
- * 自更新后重启控制台：等旧进程退出释放端口，再以 detached 方式拉起
- * `dashboard/server.mjs`（输出仍写 dashboard/server.log / server.err.log）。
+ * 自更新 / 回滚后重启控制台：等旧进程退出释放端口，拉起新控制台，并做健康探测；
+ * 新版本起不来时自动 git 回退到 --rollback-sha 再拉起旧版本（避免更新后打不开）。
  *
- * 用法：node tools/restart-console.mjs --parent <旧进程 pid>
+ * 用法：
+ *   node tools/restart-console.mjs --parent <旧 pid> --port <端口>
+ *     [--action update|rollback] [--from <旧 sha>] [--to <新 sha>]
+ *     [--rollback-sha <失败时回退到的 sha>]
  *
  * 为什么要独立进程：旧控制台进程没法在自己退出后拉起自己；先 spawn 本脚本
  * （detached），再让旧进程关服务退出，本脚本等 pid 消失后启动新进程。
  */
-import { spawn } from 'node:child_process';
-import { openSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const HISTORY_FILE = join(ROOT, 'dashboard', '.update-history.json');
+const LOG_FILE = join(ROOT, 'dashboard', 'update.log');
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-const argIndex = process.argv.indexOf('--parent');
-const parentPid = argIndex >= 0 ? Number(process.argv[argIndex + 1]) : 0;
+
+function argValue(name, fallback = '') {
+  const i = process.argv.indexOf(name);
+  return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
+}
+function log(msg) {
+  try { appendFileSync(LOG_FILE, `${new Date().toISOString()} ${msg}\n`, 'utf8'); } catch { /* 忽略 */ }
+}
+const parentPid = Number(argValue('--parent', '0')) || 0;
+const port = Number(argValue('--port', process.env.DASHBOARD_PORT || '8792')) || 8792;
+const action = argValue('--action', 'update');
+const fromSha = argValue('--from', '');
+const toSha = argValue('--to', '');
+const rollbackSha = argValue('--rollback-sha', '');
 
 function alive(pid) {
   try {
@@ -26,11 +43,21 @@ function alive(pid) {
   }
 }
 
-if (Number.isInteger(parentPid) && parentPid > 0) {
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline && alive(parentPid)) await sleep(120);
-  // 给端口释放留一点余量（Windows TIME_WAIT / 句柄回收）
-  await sleep(200);
+/** 更新 .update-history.json 里最后一条 restarting 记录的状态（不覆盖其它记录）。 */
+function updateHistory(status, extra = {}) {
+  try {
+    const arr = JSON.parse(readFileSync(HISTORY_FILE, 'utf8'));
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    const hit = arr.find((e) => e && e.status === 'restarting'
+      && (!toSha || e.to === toSha) && (!fromSha || e.from === fromSha)) || arr[0];
+    if (!hit) return;
+    hit.status = status;
+    hit.finishedAt = new Date().toISOString();
+    Object.assign(hit, extra);
+    writeFileSync(HISTORY_FILE, `${JSON.stringify(arr, null, 2)}\n`, 'utf8');
+  } catch (err) {
+    log(`updateHistory failed: ${err?.message || err}`);
+  }
 }
 
 let outFd = 'ignore';
@@ -40,14 +67,83 @@ try {
   errFd = openSync(join(ROOT, 'dashboard', 'server.err.log'), 'a');
 } catch { /* 日志打不开就丢弃输出，不能挡住重启 */ }
 
-const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
-  cwd: ROOT,
-  detached: true,
-  windowsHide: true,
-  stdio: ['ignore', outFd, errFd],
-  // 重启是后台行为：不要再弹一个浏览器标签（页面自己会轮询到新进程后刷新）
-  env: (() => { const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' }; delete e.NODE_OPTIONS; return e; })(),
-});
-child.on('error', () => { process.exitCode = 1; });
-child.unref();
-process.exit(0);
+function cleanEnv() {
+  const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' };
+  delete e.NODE_OPTIONS;
+  return e;
+}
+
+function startServer() {
+  const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
+    cwd: ROOT,
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', outFd, errFd],
+    // 重启是后台行为：不要再弹一个浏览器标签（页面自己会轮询到新进程后刷新）
+    env: cleanEnv(),
+  });
+  child.on('error', (err) => { log(`spawn server failed: ${err?.message || err}`); });
+  child.unref();
+  return Number(child.pid) || 0;
+}
+
+async function waitHealthy(oldPid, timeoutMs = 22000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/version`, { signal: AbortSignal.timeout(900) });
+      if (res.ok) {
+        const body = await res.json().catch(() => null);
+        const pid = Number(body?.pid) || 0;
+        if (pid > 0 && pid !== oldPid) return pid;
+      }
+    } catch { /* 还没起来 */ }
+    await sleep(350);
+  }
+  return 0;
+}
+
+if (Number.isInteger(parentPid) && parentPid > 0) {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline && alive(parentPid)) await sleep(120);
+  // 给端口释放留一点余量（Windows TIME_WAIT / 句柄回收）
+  await sleep(220);
+}
+
+log(`restart start action=${action} from=${fromSha.slice(0, 8)} to=${toSha.slice(0, 8)} port=${port}`);
+const newPid = startServer();
+const healthyPid = await waitHealthy(parentPid, 22000);
+if (healthyPid) {
+  log(`restart ok pid=${healthyPid}`);
+  updateHistory('ok', { pid: healthyPid });
+  process.exit(0);
+}
+
+// 新版本起不来：自动回退（只在提供了 rollbackSha 且确实是 git 工作区时）
+log(`new console unhealthy after ${action}; rollbackSha=${rollbackSha.slice(0, 8) || '(none)'}`);
+if (rollbackSha) {
+  try {
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    const reset = spawnSync('git', ['-C', ROOT, 'reset', '--hard', rollbackSha], {
+      cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env,
+    });
+    log(`rollback git reset status=${reset.status} stderr=${String(reset.stderr || '').trim().slice(0, 200)}`);
+  } catch (err) {
+    log(`rollback git reset threw: ${err?.message || err}`);
+  }
+  const rolledBackPid = startServer();
+  const okPid = await waitHealthy(healthyPid || newPid || parentPid, 18000);
+  if (okPid) {
+    log(`rollback server ok pid=${okPid}`);
+    updateHistory('rolled-back', {
+      error: `新版本（${toSha.slice(0, 8)}）启动失败，已自动回退到 ${rollbackSha.slice(0, 8)}`,
+      pid: okPid,
+    });
+    process.exit(0);
+  }
+  log('rollback server also failed');
+  updateHistory('failed', { error: `新版本启动失败，回退到 ${rollbackSha.slice(0, 8)} 也未能启动；请查看 dashboard/server.err.log` });
+  process.exit(1);
+}
+updateHistory('failed', { error: '新版本控制台启动超时，且没有可回退的版本；请查看 dashboard/server.err.log' });
+process.exit(1);

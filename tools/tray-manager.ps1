@@ -320,7 +320,11 @@ function Check-Updates {
       Write-TrayTrace ('update raw: ' + $updRaw)
       $upd = $null
       if ($updRaw) { try { $upd = $updRaw | ConvertFrom-Json } catch { $upd = $null } }
-      if ($upd -and $upd.ok -and $upd.updated) {
+      if ($upd -and $upd.ok -and $upd.started) {
+        [System.Windows.Forms.MessageBox]::Show(
+          "已开始后台更新：正在拉取最新代码并重启控制台与桥。`n稍等几秒刷新控制台页面即可（进度与记录见控制台「设置」）。",
+          'WorkBuddy Bridge · 后台更新', 'OK', 'Information')
+      } elseif ($upd -and $upd.ok -and $upd.updated) {
         $to = [string]$upd.to
         if ($to.Length -gt 8) { $to = $to.Substring(0, 8) }
         [System.Windows.Forms.MessageBox]::Show(

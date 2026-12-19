@@ -97,7 +97,7 @@ import {
 // 本地增强：上游提交监控（fire-and-forget，前端据此弹窗提醒新 commit）。
 import { acknowledgeUpstream, checkUpstreamNow, startUpstreamWatch, upstreamStatus } from './upstream-watch.mjs';
 import { readAutostart, setAutostart } from '../lib/autostart.mjs';
-import { runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
+import { previewSelfUpdate, runSelfRollback, runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
 
 // ── 基础工具 ────────────────────────────────────────────────────────────
 
@@ -1738,18 +1738,79 @@ function startIdleExitWatchdog() {
   timer.unref?.();
 }
 
-/** 一键更新进行中（防并发重复 git fetch / merge）。 */
-let upstreamUpdateTask = null;
+/** 一键更新 / 回滚任务（内存状态；重启后从 .update-history.json 读历史）。 */
+let updateJob = null;
 let consoleRestartScheduled = false;
 
+const UPDATE_HISTORY_FILE = join(config.paths.root, 'dashboard', '.update-history.json');
+
+function readUpdateHistory() {
+  try {
+    const arr = JSON.parse(readFileSync(UPDATE_HISTORY_FILE, 'utf8'));
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function appendUpdateHistory(entry) {
+  try {
+    const arr = readUpdateHistory();
+    arr.unshift({ at: new Date().toISOString(), ...entry });
+    writeFileSync(UPDATE_HISTORY_FILE, `${JSON.stringify(arr.slice(0, 12), null, 2)}\n`, 'utf8');
+  } catch (err) {
+    console.warn(`写更新记录失败：${err?.message || err}`);
+  }
+}
+
+function publicUpdateJob() {
+  return updateJob ? { ...updateJob } : null;
+}
+
+function setUpdateJob(patch) {
+  if (updateJob) Object.assign(updateJob, patch);
+}
+
 /**
- * 自更新成功后让新代码生效：先重启桥（若在跑），再由独立脚本等本进程退出后
- * 拉起新的控制台进程。页面侧会轮询 /api/version 直到 pid 变化再刷新。
+ * 执行一次更新/回滚任务：git 操作 → 确认基准 → 重启桥 → 安排控制台重启。
+ * 进度写入 updateJob 供前端轮询；成功后由 restart-console.mjs 拉起新进程并校验健康，
+ * 校验失败会自动回退到 `from`（旧版本）再拉起，避免更新后控制台起不来。
  */
-function scheduleConsoleRestartForUpdate() {
-  if (consoleRestartScheduled) return;
-  consoleRestartScheduled = true;
-  setTimeout(async () => {
+async function runUpdateJob(action, sha = '') {
+  const job = updateJob;
+  const onStage = (stage, progress, detail = {}) => {
+    if (!job) return;
+    job.stage = stage;
+    job.progress = progress;
+    if (detail.from) job.from = detail.from;
+    if (detail.to) job.to = detail.to;
+  };
+  try {
+    const result = action === 'rollback'
+      ? await runSelfRollback(config.paths.root, sha, { onStage })
+      : await runSelfUpdate(config.paths.root, { onStage });
+    if (!result.ok) {
+      setUpdateJob({ state: 'error', error: result.error || '更新失败', finishedAt: new Date().toISOString() });
+      appendUpdateHistory({ action, from: result.from || job?.from || '', to: result.to || job?.to || '', status: 'failed', error: result.error || '更新失败' });
+      return;
+    }
+    if (job) {
+      job.from = result.from || job.from;
+      job.to = result.to || result.from || job.to;
+    }
+    if (result.upToDate) {
+      setUpdateJob({ state: 'done', stage: 'done', progress: 100, upToDate: true, finishedAt: new Date().toISOString() });
+      acknowledgeUpstream(result.sha || result.to || '');
+      return;
+    }
+    if (!result.updated) {
+      setUpdateJob({ state: 'done', stage: 'done', progress: 100, finishedAt: new Date().toISOString() });
+      return;
+    }
+    acknowledgeUpstream(result.to || '');
+    appendUpdateHistory({ action, from: result.from || '', to: result.to || '', status: 'restarting' });
+
+    setUpdateJob({ stage: 'restarting-bridge', progress: 82 });
     try {
       const health = await bridgeHealth().catch(() => null);
       if (health?.running) {
@@ -1761,13 +1822,41 @@ function scheduleConsoleRestartForUpdate() {
     } catch (err) {
       console.warn(`更新后重启桥失败（不影响控制台重启）：${err?.message || err}`);
     }
+    setUpdateJob({ stage: 'restarting-console', progress: 92 });
+    scheduleConsoleRestartForUpdate({ action, from: result.from || '', to: result.to || '' });
+  } catch (err) {
+    const message = String(err?.message || err);
+    setUpdateJob({ state: 'error', error: message, finishedAt: new Date().toISOString() });
+    appendUpdateHistory({ action, from: job?.from || '', to: job?.to || '', status: 'failed', error: message });
+  }
+}
+
+/**
+ * 让新代码生效：由独立脚本等本进程退出后拉起新的控制台进程并做健康探测；
+ * 新版本起不来时自动 git 回退到 `from` 再拉起旧版本。
+ */
+function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = '' } = {}) {
+  if (consoleRestartScheduled) return;
+  consoleRestartScheduled = true;
+  setTimeout(() => {
     try {
-      const child = spawn(process.execPath, [join(config.paths.root, 'tools', 'restart-console.mjs'), '--parent', String(process.pid)], {
+      const args = [
+        join(config.paths.root, 'tools', 'restart-console.mjs'),
+        '--parent', String(process.pid),
+        '--port', String(config.dashboard.port),
+        '--action', action,
+        '--from', from,
+        '--to', to,
+        '--rollback-sha', from,
+      ];
+      const env = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' };
+      delete env.NODE_OPTIONS;
+      const child = spawn(process.execPath, args, {
         cwd: config.paths.root,
         detached: true,
         windowsHide: true,
         stdio: 'ignore',
-        env: { ...process.env, DASHBOARD_OPEN_BROWSER: '0' },
+        env,
       });
       child.on('error', () => { /* 拉起失败时用户可手动重启 */ });
       child.unref();
@@ -1778,7 +1867,7 @@ function scheduleConsoleRestartForUpdate() {
     server.closeAllConnections?.();
     const force = setTimeout(() => process.exit(0), 2000);
     force.unref?.();
-  }, 400);
+  }, 450);
 }
 
 const server = createServer(async (req, res) => {
@@ -1900,24 +1989,74 @@ const server = createServer(async (req, res) => {
     }
     /*
      * 一键更新（后台快进拉取，不跳转浏览器）：POST 需面板头。
-     * git 子进程异步执行，不阻塞事件循环；成功后记录新基准并安排控制台/桥重启。
+     * 立即返回 started，git/重启在后台跑；前端轮询 update/status 看阶段与进度。
      */
     if (route === '/api/upstream-commits/update' && req.method === 'POST') {
-      if (upstreamUpdateTask) return sendJson(res, 200, { ok: false, error: '已有更新任务在进行中，请稍候' });
-      upstreamUpdateTask = runSelfUpdate(config.paths.root);
-      let result;
+      if (updateJob && updateJob.state === 'running') {
+        return sendJson(res, 200, { ok: true, started: false, alreadyRunning: true, job: publicUpdateJob() });
+      }
+      updateJob = {
+        id: `${Date.now().toString(36)}`,
+        action: 'update',
+        state: 'running',
+        stage: 'preflight',
+        progress: 5,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        from: '',
+        to: '',
+        error: '',
+        upToDate: false,
+      };
+      void runUpdateJob('update');
+      return sendJson(res, 200, { ok: true, started: true, job: publicUpdateJob() });
+    }
+    /* 更新/回滚任务状态 + 历史 + 当前目录能力。 */
+    if (route === '/api/upstream-commits/update/status' && (req.method === 'GET' || req.method === 'HEAD')) {
+      return sendJson(res, 200, {
+        ok: true,
+        job: publicUpdateJob(),
+        history: readUpdateHistory(),
+        capability: selfUpdateCapability(config.paths.root),
+      });
+    }
+    /* 更新前预览：fetch 后返回本次会带来的提交列表与改动规模（不修改工作区）。 */
+    if (route === '/api/upstream-commits/preview' && req.method === 'POST') {
       try {
-        result = await upstreamUpdateTask;
+        return sendJson(res, 200, await previewSelfUpdate(config.paths.root));
       } catch (err) {
-        result = { ok: false, error: String(err?.message || err) };
-      } finally {
-        upstreamUpdateTask = null;
+        return sendJson(res, 200, { ok: false, error: String(err?.message || err) });
       }
-      if (result.ok && (result.updated || result.upToDate)) {
-        acknowledgeUpstream(result.to || result.sha || '');
+    }
+    /* 回滚到上一版本（仅本地已有提交 + 工作区干净）。 */
+    if (route === '/api/upstream-commits/rollback' && req.method === 'POST') {
+      let body;
+      try {
+        body = JSON.parse(await readBody(req, 32 * 1024));
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
       }
-      if (result.ok && result.updated) scheduleConsoleRestartForUpdate();
-      return sendJson(res, 200, result);
+      const sha = String(body?.sha || '').trim();
+      if (!sha) return sendJson(res, 400, { ok: false, error: '缺少要回滚到的提交' });
+      if (updateJob && updateJob.state === 'running') {
+        return sendJson(res, 200, { ok: false, error: '已有更新任务在进行中，请稍候' });
+      }
+      updateJob = {
+        id: `${Date.now().toString(36)}`,
+        action: 'rollback',
+        state: 'running',
+        stage: 'preflight',
+        progress: 5,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        from: '',
+        to: sha,
+        error: '',
+        upToDate: false,
+      };
+      void runUpdateJob('rollback', sha);
+      return sendJson(res, 200, { ok: true, started: true, job: publicUpdateJob() });
     }
     /* 设置页：开机自启动开关（HKCU Run，与托盘菜单同一条值；仅 Windows 支持）。 */
     if (route === '/api/system/autostart' && (req.method === 'GET' || req.method === 'HEAD')) {

@@ -4,21 +4,32 @@ import {
   BellRing,
   CheckCircle2,
   ExternalLink,
+  GitCommitHorizontal,
+  History,
   Loader2,
   Power,
   RefreshCw,
+  RotateCcw,
   Settings,
 } from 'lucide-react';
 import { useConsole } from '../../context/ConsoleContext';
 import { api } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import {
+  UPDATE_STAGE_LABELS,
+  applyUpstreamRollback,
   applyUpstreamUpdate,
+  fetchUpdateStatus,
+  fetchUpstreamPreview,
   formatUpstreamDate,
   getUpstreamNotify,
   setUpstreamNotify,
+  type UpdateHistoryEntry,
+  type UpdateJob,
+  type UpstreamPreview,
   type UpstreamStatus,
 } from '../../lib/upstream';
+import { useDialog } from '../ui/Dialog';
 import { Panel } from '../ui/Panel';
 import { Switch } from '../ui/Switch';
 
@@ -37,14 +48,33 @@ interface AutostartState {
 export const SettingsPanel: React.FC = () => {
   const { t, en } = useI18n();
   const { setMsg } = useConsole();
+  const { confirm } = useDialog();
 
   const [notify, setNotify] = useState(getUpstreamNotify);
   const [status, setStatus] = useState<UpstreamStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [job, setJob] = useState<UpdateJob | null>(null);
+  const [preview, setPreview] = useState<UpstreamPreview | null>(null);
+  const [history, setHistory] = useState<UpdateHistoryEntry[]>([]);
   const [updateNote, setUpdateNote] = useState<{ tone: 'good' | 'err'; text: string } | null>(null);
   const [autostart, setAutostart] = useState<AutostartState>({ supported: true, enabled: false, loading: true, busy: false });
+
+  const loadPreview = useCallback(async () => {
+    try {
+      const p = await fetchUpstreamPreview();
+      setPreview(p);
+    } catch { /* 预览失败不影响检查/更新 */ }
+  }, []);
+
+  const loadUpdateState = useCallback(async () => {
+    const st = await fetchUpdateStatus();
+    if (st.ok) {
+      setHistory(st.history);
+      if (st.job && st.job.state === 'running') setJob(st.job);
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
     const r = await api<UpstreamStatus>('/api/upstream-commits', { timeoutMs: 5000 });
@@ -58,9 +88,10 @@ export const SettingsPanel: React.FC = () => {
         disclaimer: r.disclaimer || '',
         autoUpdate: r.autoUpdate,
       });
+      if (r.hasUpdate) void loadPreview();
     }
     setStatusLoading(false);
-  }, []);
+  }, [loadPreview]);
 
   const loadAutostart = useCallback(async () => {
     const r = await api<{ ok?: boolean; supported?: boolean; enabled?: boolean }>('/api/system/autostart', { timeoutMs: 10_000 });
@@ -75,7 +106,8 @@ export const SettingsPanel: React.FC = () => {
   useEffect(() => {
     void loadStatus();
     void loadAutostart();
-  }, [loadStatus, loadAutostart]);
+    void loadUpdateState();
+  }, [loadStatus, loadAutostart, loadUpdateState]);
 
   const toggleNotify = (next: boolean) => {
     setNotify(next);
@@ -103,11 +135,13 @@ export const SettingsPanel: React.FC = () => {
           disclaimer: r.disclaimer || '',
           autoUpdate: r.autoUpdate,
         });
+        if (r.hasUpdate) void loadPreview();
+        else setPreview(null);
         setMsg(
           r.hasUpdate
             ? t('发现上游新提交。', 'New upstream commit found.')
             : t('当前已是最新版本。', 'Already up to date.'),
-          r.hasUpdate ? 'good' : 'good',
+          'good',
         );
       } else {
         setMsg(t('检查更新失败：', 'Update check failed: ') + (r.error || ''), 'err');
@@ -120,8 +154,9 @@ export const SettingsPanel: React.FC = () => {
   const handleUpdate = async () => {
     setUpdating(true);
     setUpdateNote(null);
+    setJob(null);
     try {
-      const r = await applyUpstreamUpdate();
+      const r = await applyUpstreamUpdate((j) => setJob(j));
       if (!r.ok) {
         setUpdateNote({ tone: 'err', text: t(`更新失败：${r.error || '未知原因'}`, `Update failed: ${r.error || 'unknown error'}`) });
         return;
@@ -146,6 +181,43 @@ export const SettingsPanel: React.FC = () => {
       }
     } finally {
       setUpdating(false);
+      void loadUpdateState();
+    }
+  };
+
+  const handleRollback = async (sha: string) => {
+    if (!sha) return;
+    const ok = await confirm(
+      t(`确定回滚到上一版本（${sha.slice(0, 8)}）？\n\n会恢复该版本的代码并自动重启控制台与桥；当前目录有未提交改动时会被拒绝。`,
+        `Roll back to the previous version (${sha.slice(0, 8)})?\n\nThis restores that code and restarts the console + bridge; it will be refused if there are uncommitted changes.`),
+      { danger: true, okText: t('回滚', 'Roll back') },
+    );
+    if (!ok) return;
+    setUpdating(true);
+    setUpdateNote(null);
+    setJob(null);
+    try {
+      const r = await applyUpstreamRollback(sha, (j) => setJob(j));
+      if (!r.ok) {
+        setUpdateNote({ tone: 'err', text: t(`回滚失败：${r.error || '未知原因'}`, `Rollback failed: ${r.error || 'unknown error'}`) });
+        return;
+      }
+      const shortSha = (r.to || sha).slice(0, 8);
+      if (r.restarted) {
+        setUpdateNote({
+          tone: 'good',
+          text: t(`已回滚到 ${shortSha}，控制台已重启，页面即将刷新…`, `Rolled back to ${shortSha}; console restarted, reloading…`),
+        });
+        window.setTimeout(() => { window.location.reload(); }, 1200);
+      } else {
+        setUpdateNote({
+          tone: 'good',
+          text: t(`已回滚到 ${shortSha}，但控制台重启超时，请手动刷新页面。`, `Rolled back to ${shortSha}, but console restart timed out; refresh manually.`),
+        });
+      }
+    } finally {
+      setUpdating(false);
+      void loadUpdateState();
     }
   };
 
@@ -178,6 +250,10 @@ export const SettingsPanel: React.FC = () => {
   const commit = status?.commit;
   const canUpdate = status?.autoUpdate ? status.autoUpdate.supported !== false : false;
   const autoUpdateReason = status?.autoUpdate?.reason || '';
+  const lastHistory = history[0] || null;
+  const canRollback = Boolean(
+    lastHistory && lastHistory.status === 'ok' && lastHistory.action !== 'rollback' && lastHistory.from,
+  );
 
   return (
     <div className="space-y-4">
@@ -240,6 +316,39 @@ export const SettingsPanel: React.FC = () => {
             )}
           </div>
 
+          {preview?.ok && !preview.upToDate && ((preview.commits?.length || 0) > 0 || preview.shortstat) && (
+            <div className="wb-inset rounded-xl p-3">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                <GitCommitHorizontal className="h-3.5 w-3.5" />
+                <span className="font-medium">
+                  {t(`本次将更新 ${preview.commits?.length || 0} 个提交`, `${preview.commits?.length || 0} commit(s) will be applied`)}
+                </span>
+                {preview.shortstat && <span style={{ color: 'var(--muted)' }}>{preview.shortstat}</span>}
+                {preview.dirty && (
+                  <span style={{ color: 'var(--fail)' }}>{t('本地有未提交改动，更新会被拒绝', 'Uncommitted changes detected; update will be refused')}</span>
+                )}
+                {preview.canFastForward === false && (
+                  <span style={{ color: 'var(--fail)' }}>{t('本地分支与上游分叉，无法快进', 'Local branch diverged; fast-forward unavailable')}</span>
+                )}
+              </div>
+              {(preview.commits || []).length > 0 && (
+                <ul className="mt-2 space-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                  {(preview.commits || []).slice(0, 5).map((item) => (
+                    <li key={item.short} className="flex items-start gap-2 leading-snug">
+                      <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{item.short}</span>
+                      <span className="min-w-0 break-words">{item.subject}</span>
+                    </li>
+                  ))}
+                  {(preview.commits || []).length > 5 && (
+                    <li className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                      {t(`… 还有 ${(preview.commits || []).length - 5} 个提交`, `… and ${(preview.commits || []).length - 5} more`)}
+                    </li>
+                  )}
+                </ul>
+              )}
+            </div>
+          )}
+
           {status?.autoUpdate && !status.autoUpdate.supported && (
             <div className="text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
               {t(`无法一键更新：${autoUpdateReason}`, `Auto-update unavailable: ${autoUpdateReason}`)}
@@ -284,8 +393,76 @@ export const SettingsPanel: React.FC = () => {
             </div>
           )}
           {updating && (
-            <div className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
-              {t('正在后台拉取最新代码并重启服务，请稍候（不会关闭页面）。', 'Pulling the latest code in the background and restarting services…')}
+            <div>
+              <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                <span>
+                  {t(
+                    UPDATE_STAGE_LABELS[job?.stage || 'preflight']?.zh || '正在后台更新…',
+                    UPDATE_STAGE_LABELS[job?.stage || 'preflight']?.en || 'Updating…',
+                  )}
+                </span>
+                <span className="mono">{Math.max(0, Math.min(100, job?.progress ?? 5))}%</span>
+              </div>
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full" style={{ background: 'var(--surface-muted)' }}>
+                <div
+                  className="h-full rounded-full transition-[width] duration-300"
+                  style={{ width: `${Math.max(4, Math.min(100, job?.progress ?? 5))}%`, background: 'var(--primary)' }}
+                />
+              </div>
+              <div className="mt-1.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                {t('正在后台拉取最新代码并重启服务，请稍候（不会关闭页面）。', 'Pulling the latest code in the background and restarting services…')}
+              </div>
+            </div>
+          )}
+
+          {history.length > 0 && (
+            <div className="wb-inset rounded-xl p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  <History className="h-3.5 w-3.5" />
+                  {t('更新记录', 'Update history')}
+                </div>
+                {canRollback && (
+                  <button
+                    type="button"
+                    id="settingsRollbackBtn"
+                    className="wb-btn wb-btn-sm"
+                    disabled={updating || checking}
+                    title={t('回滚到上一次更新前的版本并自动重启（工作区有未提交改动时会被拒绝）', 'Roll back to the version before the last update and restart (refused if there are uncommitted changes)')}
+                    onClick={() => void handleRollback(lastHistory?.from || '')}
+                  >
+                    {updating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                    {t(`回滚到 ${(lastHistory?.from || '').slice(0, 8)}`, `Roll back to ${(lastHistory?.from || '').slice(0, 8)}`)}
+                  </button>
+                )}
+              </div>
+              <ul className="mt-2 space-y-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                {history.slice(0, 4).map((entry, idx) => {
+                  const statusZh = entry.status === 'ok' ? '已完成'
+                    : entry.status === 'rolled-back' ? '已自动回退'
+                      : entry.status === 'failed' ? '失败'
+                        : '重启中';
+                  const statusEn = entry.status === 'ok' ? 'done'
+                    : entry.status === 'rolled-back' ? 'auto-rolled back'
+                      : entry.status === 'failed' ? 'failed'
+                        : 'restarting';
+                  const tone = entry.status === 'ok' ? 'var(--primary-text)'
+                    : entry.status === 'failed' ? 'var(--fail)'
+                      : 'var(--muted)';
+                  return (
+                    <li key={`${entry.at}-${idx}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug">
+                      <span className="mono text-[11px]" style={{ color: 'var(--faint)' }}>
+                        {formatUpstreamDate(entry.at, en)}
+                      </span>
+                      <span className="mono text-[11px]">
+                        {(entry.action === 'rollback' ? '↩ ' : '')}{(entry.from || '').slice(0, 7)}{entry.to && entry.to !== entry.from ? ` → ${entry.to.slice(0, 7)}` : ''}
+                      </span>
+                      <span style={{ color: tone }}>{t(statusZh, statusEn)}</span>
+                      {entry.error && <span className="break-words" style={{ color: 'var(--fail)' }}>{entry.error}</span>}
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
         </div>
