@@ -75,7 +75,7 @@ import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAcco
 import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../lib/account-health.mjs';
-import { inspectDesktopEditions, prepareDesktopSafeSwitch } from '../lib/desktop-safe-switch.mjs';
+import { inspectDesktopEditionsAsync, prepareDesktopSafeSwitch } from '../lib/desktop-safe-switch.mjs';
 import { updateProjectEnv } from '../lib/env-file.mjs';
 import { detectClients, groupByClientAndUser, listWorkBuddySessionsAsync, runImportRequest } from '../dsh-plugin/lib/workbuddy-import.mjs';
 import { readAccountNicknames } from '../dsh-plugin/lib/workbuddy-accounts.mjs';
@@ -96,7 +96,7 @@ import {
 } from '../lib/limits.mjs';
 // 本地增强：上游提交监控（fire-and-forget，前端据此弹窗提醒新 commit）。
 import { acknowledgeUpstream, checkUpstreamNow, startUpstreamWatch, upstreamStatus } from './upstream-watch.mjs';
-import { readAutostart, setAutostart } from '../lib/autostart.mjs';
+import { readAutostartAsync, setAutostart } from '../lib/autostart.mjs';
 import { previewSelfUpdate, runSelfRollback, runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
 
 // ── 基础工具 ────────────────────────────────────────────────────────────
@@ -1457,6 +1457,65 @@ function restartAccountFailoverWatchdog() {
   startAccountFailoverWatchdog();
 }
 
+// ── 首屏热路径「系统状态」缓存（autostart / safe-switch / checkin/accounts）──
+/*
+ * /api/system/autostart 与 /api/account/safe-switch 每次进控制台都会被请求。
+ * 两者原先都 spawnSync 起 PowerShell（autostart 1 次 ~350ms；safe-switch 2 次
+ * ~1000ms），同步阻塞整个事件循环 —— 页面并发请求全被卡住 ~1.3s，是「每次进
+ * 控制台加载很久」的主因。现在：
+ *   1. 进程查询换异步 spawn（lib 中的 async 版），不阻塞事件循环；
+ *   2. 结果按 TTL 缓存（页面内重复请求零成本）；过期后等一次真实异步刷新，
+ *      不返回陈旧状态（托盘/客户端状态变化不会被掩盖）；
+ *   3. 服务启动时后台预热；POST 写操作成功后立即回写/清空缓存。
+ */
+const SYSTEM_STATE_TTL_MS = 30_000;
+function makeCachedLoader(loader, ttlMs = SYSTEM_STATE_TTL_MS) {
+  const state = { at: 0, value: null, inflight: null };
+  const refresh = () => {
+    if (state.inflight) return state.inflight;
+    state.inflight = Promise.resolve()
+      .then(() => loader())
+      .then((value) => { state.value = value; state.at = Date.now(); return value; })
+      .finally(() => { state.inflight = null; });
+    return state.inflight;
+  };
+  return {
+    async get() {
+      if (state.value && Date.now() - state.at < ttlMs) return state.value;
+      return refresh();
+    },
+    warm() { return refresh().catch(() => {}); },
+    set(value) { state.value = value; state.at = Date.now(); },
+    clear() { state.value = null; state.at = 0; },
+  };
+}
+const autostartState = makeCachedLoader(() => readAutostartAsync());
+const safeSwitchState = makeCachedLoader(() => inspectDesktopEditionsAsync());
+
+/** 签到账号只读状态：15 秒内复用（领取/手动签到成功后立即作废）。 */
+const CHECKIN_ACCOUNTS_TTL_MS = 15_000;
+let checkinAccountsCache = { at: 0, value: null };
+function invalidateCheckinAccountsCache() { checkinAccountsCache = { at: 0, value: null }; }
+
+/** 首屏概览依赖的慢上游（配额/凭据）在启动时后台预热，避免首个页面请求等冷启动。 */
+async function warmOverviewCaches() {
+  try { await credentialStatus(); } catch { /* 预热失败不影响后续请求 */ }
+  try {
+    const health = await bridgeHealth();
+    if (!health?.running) return;
+    const uid = health.body?.auth?.userId || '';
+    await Promise.allSettled([
+      bridgeQuota({ expectedAccount: uid }),
+      // 账号表（/api/accounts）依赖全账号余额：预热后，进程启动后的第一次进页面
+      // 不必等上游串行取完全部账号（实测 2~3 秒）；过期后由桥侧 stale-while-revalidate 兜底。
+      fetch(`${config.bridge.url}/v1/quota/all`, {
+        headers: { Authorization: `Bearer ${config.bridge.token}` },
+        signal: AbortSignal.timeout(15000),
+      }).then((r) => r.arrayBuffer()).catch(() => {}),
+    ]);
+  } catch { /* 同上 */ }
+}
+
 /**
  * 停桥并等端口真正释放，避免重启时撞上 TIME_WAIT。
  *
@@ -2091,7 +2150,11 @@ const server = createServer(async (req, res) => {
     }
     /* 设置页：开机自启动开关（HKCU Run，与托盘菜单同一条值；仅 Windows 支持）。 */
     if (route === '/api/system/autostart' && (req.method === 'GET' || req.method === 'HEAD')) {
-      return sendJson(res, 200, { ok: true, ...readAutostart() });
+      try {
+        return sendJson(res, 200, { ok: true, ...(await autostartState.get()) });
+      } catch (err) {
+        return sendJson(res, 200, { ok: true, supported: true, enabled: false, command: '', error: String(err?.message || err) });
+      }
     }
     if (route === '/api/system/autostart' && req.method === 'POST') {
       let body;
@@ -2102,6 +2165,12 @@ const server = createServer(async (req, res) => {
         return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
       }
       const result = setAutostart(body?.enabled === true, { root: config.paths.root, nodePath: process.execPath });
+      // 系统命令刚写完：立刻把真实结果写进缓存，下一次页面加载不必再等 PowerShell
+      autostartState.set({
+        supported: result.supported !== false,
+        enabled: result.enabled === true,
+        command: result.command || '',
+      });
       return sendJson(res, result.error ? 500 : 200, { ok: !result.error, ...result });
     }
     if (route === '/api/version' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -2643,6 +2712,7 @@ const server = createServer(async (req, res) => {
 
     if (route === '/api/bridge/start' && req.method === 'POST') {
       const result = await runBridgeLifecycle(() => startBridgeAndWait());
+      if (result.started) setImmediate(() => { void warmOverviewCaches(); });
       sendJson(res, result.started ? 200 : 400, result);
       return;
     }
@@ -2672,6 +2742,7 @@ const server = createServer(async (req, res) => {
         const started = await startBridgeAndWait();
         return { ...started, wasRunning };
       });
+      if (result.started) setImmediate(() => { void warmOverviewCaches(); });
       sendJson(res, result.started ? 200 : 400, result);
       return;
     }
@@ -3395,7 +3466,7 @@ const server = createServer(async (req, res) => {
 
     if (route === '/api/account/safe-switch' && req.method === 'GET') {
       try {
-        sendJson(res, 200, inspectDesktopEditions());
+        sendJson(res, 200, await safeSwitchState.get());
       } catch (err) {
         sendJson(res, 500, { ok: false, error: String(err?.message || err) });
       }
@@ -3418,6 +3489,9 @@ const server = createServer(async (req, res) => {
         });
         if (result.ok) {
           try { await bridgeAccountsArchiveSweep(); } catch { /* 刷新快照索引 */ }
+          // 换号准备会关闭/重启客户端：版本运行态缓存立刻作废，并后台重读
+          safeSwitchState.clear();
+          void safeSwitchState.warm();
         }
         sendJson(res, result.ok ? 200 : 400, result);
       } catch (err) {
@@ -3522,6 +3596,7 @@ const server = createServer(async (req, res) => {
         // 领取成功后余额会变，缓存必须失效，否则页面还显示旧的积分
         if (req.method === 'POST') {
           invalidateQuotaCache();
+          invalidateCheckinAccountsCache();
           // 手动签到也记一笔：面板上的「上次尝试」要能区分自动 / 手动
           const s = body && body.status;
           writeCheckinState({
@@ -3564,7 +3639,8 @@ const server = createServer(async (req, res) => {
      * 凭据，透传时必须带上本地令牌 —— `bridgeFetch` 已经统一做了。
      *
      * 红线不变：**只读登录文件、只做签到，不参与模型请求路由**（仍然是单账号
-     * 供给）。逐账号串行：这些请求打向不同网关，并发没有收益反而容易触发限流。
+     * 供给）。只读状态查询在桥侧按小并发拉取（各账号独立，输出顺序不变）；
+     * 领取（POST）保持逐账号串行，避免有副作用的操作撞上游限流。
      */
     if (route === '/api/checkin/accounts' || route === '/api/checkin/all') {
       const claim = route === '/api/checkin/all';
@@ -3574,6 +3650,11 @@ const server = createServer(async (req, res) => {
       }
       if (!claim && req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { ok: false, error: 'GET only' });
+        return;
+      }
+      // 只读状态 15 秒内复用：页面每次进入都会拉这张表，而它要逐账号打上游
+      if (!claim && checkinAccountsCache.value && Date.now() - checkinAccountsCache.at < CHECKIN_ACCOUNTS_TTL_MS) {
+        sendJson(res, 200, checkinAccountsCache.value);
         return;
       }
       try {
@@ -3593,6 +3674,10 @@ const server = createServer(async (req, res) => {
             lastError: Number(totals.failed) > 0 ? '有账号领取失败' : null,
             lastSource: 'manual',
           });
+          invalidateCheckinAccountsCache();
+        }
+        if (!claim && upstream.ok && body && body.ok !== false) {
+          checkinAccountsCache = { at: Date.now(), value: body };
         }
         sendJson(res, upstream.ok ? 200 : upstream.status, body);
       } catch (err) {
@@ -3773,6 +3858,8 @@ function startConsoleServer() {
   startAccountFailoverWatchdog();
   // 本地增强：上游提交检查 fire-and-forget，不阻塞控制台启动（失败静默）。
   startUpstreamWatch();
+  // 首屏会请求的两项系统状态（开机自启 / 桌面版本检测）后台预热，别让第一个页面请求替 PowerShell 冷启动买单
+  setImmediate(() => { void autostartState.warm(); void safeSwitchState.warm(); });
   /*
    * 端口被占用时必须给**人话**，不能让 Node 以裸栈崩掉。
    *
@@ -3835,6 +3922,8 @@ function startConsoleServer() {
     const result = await runBridgeLifecycle(() => startBridgeAndWait());
     if (result.started) {
       console.log(`桥地址            ->  ${config.bridge.url}/v1（${result.reused ? '已在运行，复用' : '已就绪'}，PID ${result.pid}）`);
+      // 概览首屏依赖的配额/凭据在后台先取一次：否则进程启动后的第一次进控制台仍要等上游计费接口
+      setImmediate(() => { void warmOverviewCaches(); });
     } else {
       console.log(`桥启动失败        ->  ${result.error || result.warning || '未知原因'}`);
       console.log('可在页面上点「启动桥服务」重试。');

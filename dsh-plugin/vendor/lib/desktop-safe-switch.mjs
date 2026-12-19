@@ -28,7 +28,7 @@ import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync } from 'no
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import config, { legacyAuthDir, sharedAuthDirs } from '../config.mjs';
-import { probeSystemSignalsExe, workBuddyExeCandidates } from './find-workbuddy.mjs';
+import { probeSystemSignalsExe, probeSystemSignalsExeAsync, workBuddyExeCandidates } from './find-workbuddy.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -106,13 +106,8 @@ export function resolveEditionActiveAuthFile(edition, opts = {}) {
  * 从候选 exe 里挑出指定版本的可执行文件，优先返回适合重启拉起的启动器路径
  * （例如 `E:\App\WB\CN\versions\5.13.1\WorkBuddy-app.exe` → `E:\App\WB\CN\WorkBuddy.exe`）。
  */
-export function resolveEditionLauncherExe(edition, opts = {}) {
-  const ed = normalizeEdition(edition);
-  const spec = EDITION_SPECS[ed];
-  if (!spec) return '';
-  const rawList = Array.isArray(opts.candidates)
-    ? opts.candidates
-    : [...new Set([...workBuddyExeCandidates(), ...probeSystemSignalsExe()])];
+/** 在候选列表里挑指定版本的启动器（纯 existsSync，开销只在本地路径检查）。 */
+function pickEditionLauncher(ed, spec, rawList) {
   const existing = rawList.filter((p) => p && existsSync(p));
   const matched = existing.filter((p) => {
     const base = basename(p);
@@ -140,6 +135,72 @@ export function resolveEditionLauncherExe(edition, opts = {}) {
   return matched[0];
 }
 
+export function resolveEditionLauncherExe(edition, opts = {}) {
+  const ed = normalizeEdition(edition);
+  const spec = EDITION_SPECS[ed];
+  if (!spec) return '';
+  if (Array.isArray(opts.candidates)) return pickEditionLauncher(ed, spec, opts.candidates);
+  /*
+   * 先用便宜的两层（静态路径 + 磁盘扫描）；全落空才动系统信号兜底。
+   * 兜底要起 PowerShell（冷启动实测可达数秒），而常规安装位置前两层已命中；
+   * 原实现每次无条件把系统信号拼进来，每次页面加载都白付这笔开销。
+   */
+  const primary = pickEditionLauncher(ed, spec, workBuddyExeCandidates());
+  if (primary) return primary;
+  return pickEditionLauncher(ed, spec, probeSystemSignalsExe());
+}
+
+/**
+ * 异步版启动器解析：与同步版同一挑选规则，但兜底的系统信号探测走异步
+ * （spawn 不阻塞事件循环 + 命中结果落盘，见 find-workbuddy.mjs）。
+ */
+export async function resolveEditionLauncherExeAsync(edition, opts = {}) {
+  const ed = normalizeEdition(edition);
+  const spec = EDITION_SPECS[ed];
+  if (!spec) return '';
+  if (Array.isArray(opts.candidates)) return pickEditionLauncher(ed, spec, opts.candidates);
+  const primary = pickEditionLauncher(ed, spec, workBuddyExeCandidates());
+  if (primary) return primary;
+  return pickEditionLauncher(ed, spec, await probeSystemSignalsExeAsync());
+}
+
+/** 查询正在运行的 WorkBuddy/CodeBuddy 进程（PowerShell 脚本返回 base64 JSON）。 */
+const LIST_RUNNING_SCRIPT = `$ErrorActionPreference='SilentlyContinue'; `
+  + `$p = Get-Process | Where-Object { $_.Name -match '^(WorkBuddy|CodeBuddy)' } | ForEach-Object { @{ id = $_.Id; name = $_.Name; path = "$($_.Path)" } }; `
+  + `[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@($p) | ConvertTo-Json -Depth 3 -Compress)))`;
+
+/** 解析进程清单 stdout；解析不出返回 null（与"空列表"区分）。 */
+function decodeProcessRows(stdout) {
+  try {
+    const decoded = Buffer.from(String(stdout || '').replace(/\s+/g, ''), 'base64').toString('utf8');
+    const parsed = JSON.parse(decoded || '[]');
+    return Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+  } catch {
+    return null;
+  }
+}
+
+/** 把进程行按版本过滤（判据与原先 spawnSync 版本逐条一致）。 */
+function matchEditionProcessRows(rows, edition) {
+  const ed = normalizeEdition(edition);
+  const spec = EDITION_SPECS[ed];
+  if (!spec) return [];
+  const out = [];
+  for (const row of rows) {
+    if (!row || !Number.isInteger(Number(row.id))) continue;
+    const name = String(row.name || '').trim();
+    const path = String(row.path || '').trim();
+    const byPath = path ? (ed === 'global'
+      ? /workbuddy\s*ai|codebuddy\s*ai|\\ai\\|international/i.test(path)
+      : !/workbuddy\s*ai|codebuddy\s*ai|\\ai\\|international/i.test(path)) : null;
+    const hit = byPath !== null
+      ? (byPath && (/^(?:workbuddy|codebuddy)/i.test(name)))
+      : spec.procMatch(name);
+    if (hit) out.push({ pid: Number(row.id), name, path });
+  }
+  return out;
+}
+
 /** 查询指定版本正在运行的客户端进程 PID 列表（Windows / POSIX）。 */
 export function findRunningEditionProcesses(edition, opts = {}) {
   const ed = normalizeEdition(edition);
@@ -147,10 +208,7 @@ export function findRunningEditionProcesses(edition, opts = {}) {
   if (!spec) return [];
   const platform = opts.platform || process.platform;
   if (platform === 'win32') {
-    const script = `$ErrorActionPreference='SilentlyContinue'; `
-      + `$p = Get-Process | Where-Object { $_.Name -match '^(WorkBuddy|CodeBuddy)' } | ForEach-Object { @{ id = $_.Id; name = $_.Name; path = "$($_.Path)" } }; `
-      + `[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@($p) | ConvertTo-Json -Depth 3 -Compress)))`;
-    const r = spawnSync(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    const r = spawnSync(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', LIST_RUNNING_SCRIPT], {
       encoding: 'utf8',
       timeout: 12_000,
       windowsHide: true,
@@ -158,26 +216,8 @@ export function findRunningEditionProcesses(edition, opts = {}) {
       maxBuffer: 1024 * 1024,
     });
     if (r.error || r.status !== 0 || !r.stdout) return [];
-    let rows = [];
-    try {
-      const decoded = Buffer.from(String(r.stdout).replace(/\s+/g, ''), 'base64').toString('utf8');
-      const parsed = JSON.parse(decoded || '[]');
-      rows = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
-    } catch { return []; }
-    const out = [];
-    for (const row of rows) {
-      if (!row || !Number.isInteger(Number(row.id))) continue;
-      const name = String(row.name || '').trim();
-      const path = String(row.path || '').trim();
-      const byPath = path ? (ed === 'global'
-        ? /workbuddy\s*ai|codebuddy\s*ai|\\ai\\|international/i.test(path)
-        : !/workbuddy\s*ai|codebuddy\s*ai|\\ai\\|international/i.test(path)) : null;
-      const hit = byPath !== null
-        ? (byPath && (/^(?:workbuddy|codebuddy)/i.test(name)))
-        : spec.procMatch(name);
-      if (hit) out.push({ pid: Number(row.id), name, path });
-    }
-    return out;
+    const rows = decodeProcessRows(r.stdout);
+    return rows ? matchEditionProcessRows(rows, ed) : [];
   }
   // macOS / Linux：只按精确可执行名查
   const pattern = ed === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
@@ -285,6 +325,82 @@ export function inspectDesktopEditions(opts = {}) {
     const activePath = resolveAuth(ed, opts);
     const launcherExe = resolveExe(ed, opts);
     const procs = findProcs(ed, opts);
+    const meta = activePath ? peekSafeAccountMeta(activePath) : { uid: '', uin: '', domain: '', nickname: '' };
+    editions[ed] = {
+      edition: ed,
+      label: spec.label,
+      labelEn: spec.labelEn,
+      installed: Boolean(launcherExe || activePath),
+      hasActiveLogin: Boolean(activePath),
+      activePath,
+      launcherExe,
+      running: procs.length > 0,
+      runningCount: procs.length,
+      account: {
+        uid: meta.uid,
+        uin: meta.uin,
+        domain: meta.domain,
+      },
+    };
+  }
+  return { ok: true, editions, platform: opts.platform || process.platform };
+}
+
+/** 异步列出全部版本进程行（单次 PowerShell，spawn 不阻塞事件循环）。 */
+function listEditionProcessRowsAsync() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') { resolve(null); return; }
+    let child;
+    try {
+      child = spawn(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', LIST_RUNNING_SCRIPT], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let stdout = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* 已退出 */ }
+      finish(null);
+    }, 12_000);
+    child.stdout?.setEncoding?.('utf8');
+    child.stdout?.on('data', (chunk) => { if (stdout.length < 1024 * 1024) stdout += chunk; });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? stdout : null));
+  });
+}
+
+/**
+ * inspectDesktopEditions 的异步版（控制台热路径用）。
+ *
+ * 与同步版的差别：
+ *   - 进程清单只起**一次** PowerShell（spawn，不阻塞事件循环），同时供两个版本过滤；
+ *     同步版各自 spawnSync 一次，两次冷启动合起来约 1~1.1s，且会把事件循环整段卡住；
+ *   - 其它判定（登录文件、exe 候选）与同步版同一口径。
+ */
+export async function inspectDesktopEditionsAsync(opts = {}) {
+  const resolveAuth = opts.resolveEditionActiveAuthFile || resolveEditionActiveAuthFile;
+  const resolveExe = opts.resolveEditionLauncherExe || resolveEditionLauncherExeAsync;
+  const injected = typeof opts.findRunningEditionProcesses === 'function' ? opts.findRunningEditionProcesses : null;
+  const allRows = injected ? null : await listEditionProcessRowsAsync();
+  const rows = allRows === null ? null : decodeProcessRows(allRows);
+  const editions = {};
+  for (const ed of ['cn', 'global']) {
+    const spec = EDITION_SPECS[ed];
+    const activePath = resolveAuth(ed, opts);
+    const launcherExe = await resolveExe(ed, opts);
+    let procs;
+    if (injected) procs = injected(ed, opts) || [];
+    else if (process.platform === 'win32') procs = rows ? matchEditionProcessRows(rows, ed) : [];
+    else procs = findRunningEditionProcesses(ed, opts);
     const meta = activePath ? peekSafeAccountMeta(activePath) : { uid: '', uin: '', domain: '', nickname: '' };
     editions[ed] = {
       edition: ed,

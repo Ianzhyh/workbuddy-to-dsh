@@ -19,8 +19,8 @@
  * 与 bridge/workbuddy-bridge.mjs 的 resolveWorkBuddyExe() 是同一套算法
  * （桥刻意保持自包含单文件、不 import 本项目其它模块，改动时两边需同步）。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -467,6 +467,54 @@ export function workBuddyExeCandidates() {
 const SYS_PROBE_MIN_INTERVAL_MS = 120_000;
 let sysHitsCache = null;
 let sysProbeAt = 0;
+let sysProbeInflight = null;
+
+/*
+ * 兜底探测一次 PowerShell 要 6~7 秒（枚举卸载项注册表）；系统信号命中的路径
+ * 只随安装变化，没必要每个新进程重新付这笔钱（控制台按需拉起 + 闲置退出）。
+ * 命中结果落盘复用，载入/使用时仍校验 exe 仍存在。单测进程默认不读写用户缓存。
+ */
+const SYS_HITS_FILE = (() => {
+  const raw = String(process.env.WORKBUDDY_EXE_HITS_CACHE || '').trim();
+  if (raw === '0' || raw === 'off') return '';
+  if (raw) return raw;
+  if (process.env.NODE_TEST_CONTEXT) return '';
+  return join(homedir(), '.workbuddy-bridge', 'workbuddy-exe-hits.json');
+})();
+let sysHitsDiskLoaded = false;
+function loadSysHitsFromDisk() {
+  if (sysHitsDiskLoaded) return;
+  sysHitsDiskLoaded = true;
+  if (!SYS_HITS_FILE) return;
+  try {
+    const arr = JSON.parse(readFileSync(SYS_HITS_FILE, 'utf8'));
+    const hits = Array.isArray(arr) ? arr.filter((p) => typeof p === 'string' && existsSync(p)) : [];
+    if (hits.length && !sysHitsCache) sysHitsCache = hits;
+  } catch { /* 无缓存/损坏：照常探测 */ }
+}
+function saveSysHitsToDisk(hits) {
+  if (!SYS_HITS_FILE || !Array.isArray(hits) || !hits.length) return;
+  try {
+    mkdirSync(dirname(SYS_HITS_FILE), { recursive: true });
+    const tmp = `${SYS_HITS_FILE}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(hits), 'utf8');
+    renameSync(tmp, SYS_HITS_FILE);
+  } catch { /* 写不进去不影响功能 */ }
+}
+
+function parseSystemSignalOutput(stdout) {
+  try {
+    const signal = JSON.parse(Buffer.from(String(stdout || '').replace(/\s+/g, ''), 'base64').toString('utf8'));
+    const hits = extractExePathsFromSignals(signal).filter((p) => existsSync(p));
+    if (hits.length) {
+      sysHitsCache = hits;
+      saveSysHitsToDisk(hits);
+    }
+    return hits;
+  } catch {
+    return [];
+  }
+}
 
 /** PowerShell 全路径（PATH 异常时也稳）。 */
 function powershellPath() {
@@ -562,13 +610,13 @@ export function extractExePathsFromSignals(signal) {
  * 会让兜底层永远失效，直至进程重启。
  */
 export function probeSystemSignalsExe() {
+  loadSysHitsFromDisk();
   if (sysHitsCache && sysHitsCache.some((p) => existsSync(p))) return sysHitsCache;
   sysHitsCache = null; // 陈旧：命中都已不存在 → 允许重探（由防抖限制频率）
   if (process.platform !== 'win32') return [];
   if (Date.now() - sysProbeAt < SYS_PROBE_MIN_INTERVAL_MS) return [];
   sysProbeAt = Date.now();
 
-  let signal;
   try {
     const res = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', SYS_PROBE_SCRIPT], {
       encoding: 'utf8',
@@ -579,13 +627,52 @@ export function probeSystemSignalsExe() {
       maxBuffer: 1024 * 1024,
     });
     if (res.error || res.status !== 0 || !res.stdout) return [];
-    signal = JSON.parse(Buffer.from(String(res.stdout).replace(/\s+/g, ''), 'base64').toString('utf8'));
+    return parseSystemSignalOutput(res.stdout);
   } catch {
     return [];
   }
-  const hits = extractExePathsFromSignals(signal).filter((p) => existsSync(p));
-  if (hits.length) sysHitsCache = hits;
-  return hits;
+}
+
+/**
+ * 异步版系统信号探测（控制台热路径用）：spawn 不阻塞事件循环；与同步版共用
+ * 命中缓存 / 落盘 / 防抖，并做在途去重。冷启动仍需数秒，但只占后台，不卡页面。
+ */
+export function probeSystemSignalsExeAsync() {
+  loadSysHitsFromDisk();
+  if (sysHitsCache && sysHitsCache.some((p) => existsSync(p))) return Promise.resolve(sysHitsCache);
+  sysHitsCache = null;
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  if (sysProbeInflight) return sysProbeInflight;
+  if (Date.now() - sysProbeAt < SYS_PROBE_MIN_INTERVAL_MS) return Promise.resolve([]);
+  sysProbeAt = Date.now();
+  sysProbeInflight = new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', SYS_PROBE_SCRIPT], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      resolve([]);
+      return;
+    }
+    let stdout = '';
+    let done = false;
+    const finish = (hits) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(hits);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* 已退出 */ }
+      finish([]);
+    }, 20_000);
+    child.stdout?.setEncoding?.('utf8');
+    child.stdout?.on('data', (chunk) => { if (stdout.length < 1024 * 1024) stdout += chunk; });
+    child.on('error', () => finish([]));
+    child.on('close', (code) => finish(code === 0 ? parseSystemSignalOutput(stdout) : []));
+  }).finally(() => { sysProbeInflight = null; });
+  return sysProbeInflight;
 }
 
 /**

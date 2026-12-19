@@ -170,3 +170,42 @@ node .tmp-perf-20261219/bridge-quota-bench.mjs 4000
 # 新增回归测试
 node --test bridge/quota-history-cache.test.mjs dsh-plugin/tests/overview-quota.test.mjs dsh-plugin/tests/import-index-cache.test.mjs lib/self-update.test.mjs
 ```
+
+## 6. 控制台首屏加载专项（2026-12-19 19:31–19:55）
+
+### 6.1 为什么「每次进控制台加载很久」
+
+控制台在插件侧是**按需拉起 + 闲置退出**的，每次进控制台都可能是新进程；首屏请求分两批发出（先 7~9 个状态接口，再 `overview/models/accounts/checkin/...`），Chrome 对同一 host 只开 6 个连接，任何一个同步阻塞都会让整批排队。实测（无头 Chromium + CDP，热控制台）：
+
+- `/api/account/safe-switch` 每次挂起 **~1000 ms**：`inspectDesktopEditions()` 里对两个版本各 `spawnSync(powershell)` 枚举进程（各 ~500ms），同步卡死控制台事件循环 1 秒（心跳探测实测阻塞 **1035ms**）。
+- `/api/system/autostart` 每次挂起 **~353 ms**：`readAutostart()` `spawnSync(powershell)` 查注册表（第二次心跳阻塞 **284ms**）。
+- `/api/import` 新进程冷扫描 4 个客户端约 1GB jsonl：**8.1~8.9 s**（「对话导入」区块骨架屏一直不消失；摘要缓存原先只在内存，闲置退出即丢）。
+- `/api/accounts` 首次/过期后：等桥 `/v1/quota/all` 逐账号串行打上游 **~3.06 s**（60s 缓存过期后，控制台每次打开都会撞上）。
+- `/api/checkin/accounts`：逐账号串行取签到状态 **~850 ms**。
+- `/api/overview` 冷启动：等一次上游配额 **~600–900 ms**（`quotaCache` 为空时）。
+
+### 6.2 改动
+
+1. **桌面版本检测异步化** — `lib/desktop-safe-switch.mjs` 新增 `inspectDesktopEditionsAsync()`：两个版本共用**一次**异步 PowerShell 查询（`spawn`，不阻塞事件循环），输出与同步版逐字段一致；`resolveEditionLauncherExeAsync()` 改为先查便宜的本地候选，全部落空才走**异步**系统信号兜底（`probeSystemSignalsExeAsync`，同一脚本，`spawn` 不阻塞事件循环；原先无条件 `spawnSync`，冷启动实测 7.1s 并卡死事件循环）。`find-workbuddy.mjs` 把系统信号命中的 exe 路径落盘到 `~/.workbuddy-bridge/workbuddy-exe-hits.json`（载入时校验存在性），普通新进程不再重付 6~7s 探测：带磁盘命中时 `inspectDesktopEditionsAsync` 冷启动 **614 ms**（单次异步进程查询；过期缓存路径命中后 2–3 ms）。
+2. **自启读取异步化** — `lib/autostart.mjs` 新增 `readAutostartAsync()`（`spawn` 收集 stdout，8s 超时）；`readAutostart()` 保留给单测/同步调用方。
+3. **控制台首屏状态缓存与预热** — `dashboard/server.mjs`：`autostart` / `safe-switch` 走 30s TTL 的异步缓存加载器（`makeCachedLoader`：TTL 内命中直接返回；过期后等一次**异步**真实刷新，返回非陈旧状态；POST 成功立即回写/清空）；服务启动 + 桥 start/restart 成功后后台预热 `credentialStatus`、`bridgeQuota`、`/v1/quota/all`；`/api/checkin/accounts` 只读状态 15s 缓存（手动/批量签到成功后作废）。
+4. **桥侧** — `bridge/workbuddy-bridge.mjs`：
+   - `/v1/quota/all` 改为 stale-while-revalidate + 在途刷新去重：有旧缓存即立刻返回（带 `stale:true`）并后台刷新，保留健康结论清理逻辑；无缓存/`refresh=1` 仍同步取。
+   - `handleCheckinAccounts` 的 GET（只读）按小并发（上限 4）并发取各账号状态、保持输出顺序；POST 领取（`/v1/checkin/all`）保持逐账号串行。
+5. **导入盘点摘要跨进程落盘** — 新增 `dsh-plugin/lib/import/scan-cache.mjs`（模块由 14→15 个，已同步 `import-modules.test.mjs` EXPECTED_MODULES/分层表）：摘要 `{title,cwd,count}` + mtime/size 落盘到 `~/.workbuddy-bridge/import-scan-cache.json`（原子临时文件替换、500ms 防抖、载入时丢弃不存在文件）；`scan.mjs` 首次盘点前载入、写入变更后落盘；文件变化仍按 mtime+size 重解析，未变直接命中。单测进程（`NODE_TEST_CONTEXT`）默认不读写用户缓存，可用 `WORKBUDDY_IMPORT_SCAN_CACHE=<path>|0` 覆盖。
+
+### 6.3 实测结果（同机）
+
+| 指标 | 改动前 | 改动后 | 对比 |
+|---|---:|---:|---:|
+| `/api/account/safe-switch` | 1060 / 998 / 1010 ms | 2 / 3 ms（缓存命中；过期后异步 ~550ms 且不阻塞） | **≈350–500×** |
+| `/api/system/autostart` | 353 / 361 / 357 ms | 2–4 ms（缓存命中；过期后异步 ~350–450ms） | **≈100×** |
+| `/api/accounts`（缓存过期冷取） | 3055 ms（#2 28ms） | 30 ms（预热/旧值即刻返回） | **≈100×** |
+| `/api/import`（新进程首调） | 8128 ms（孤立冷扫 8905ms） | 204 ms（新进程；预热后 65–190ms；孤立 99ms） | **≈40–90×** |
+| `/api/checkin/accounts`（首次/缓存） | 809 / 626 / 643 ms | 170–413 ms / 缓存 0.7–1.2 ms | **≈2–4× / 数百×** |
+| 页面首批接口 TTFB | 1030–1583 ms（事件循环被 PowerShell 阻塞） | 2–20 ms（safe-switch/autostart/upstream…） | **≈100–500×** |
+| 页面 `load` 事件 | 1.32–1.64 s | 0.08–0.29 s | **≈5–15×** |
+| 可见骨架屏清空 | 2.08–2.60 s（热控制台）；闲置退出后冷进程 ≥8–10 s | 0.36–0.90 s（最终版 2 次：0.36 / 0.90 s；冷控制台+磁盘摘要） | 热 **≈4–5×** / 冷启动 **≈10–20×** |
+| 事件循环阻塞（页面并发 ping） | 单次 1035 ms + 284 ms | 不再出现（首批接口 2–20ms 即回） | — |
+
+仍未消除：`/api/checkin` 约 120–250ms（上游计费端点往返）、`/api/models`/`/api/diagnose` 各 30–60ms、`index.html` 583KB 解析（FCP ~100–250ms）。整页 300× 不成立（有解析/网络/上游往返下限）；但确实把页面级从「每次 2.5s / 偶发 8s+」压到「常规 0.5s 内、冷启动 ~0.8s」，瓶颈接口（自启/桌面检测/账号余额/导入盘点）分别实现 40–500×。证据：`.tmp-perf-20261219/console-load-after.json`（3 次 CDP 瀑布+骨架时间线）、`~/.workbuddy-bridge/import-scan-cache.json`（82KB, 491 项）、`~/.workbuddy-bridge/workbuddy-exe-hits.json`（CN/AI 两个 exe 路径）。

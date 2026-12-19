@@ -32,10 +32,17 @@
     - `/v1/usage` 解析结果与聚合结果缓存（随账本镜像变化/外部改写/清空失效）：连续轮询中位 **8.86 → 1.16 ms（7.6×）**。
     - 左右互搏清理：`normalizePayload` 三次整份 `.map` 再丢弃 → 单趟遍历 + 写时复制；`repairToolHistory` 全合法时不再克隆 `tool_calls`/消息；`applyBridgedToolNames(_ToOpenAIPayload)` 无改名零分配；`messageText` 单趟循环；普通 120 条历史请求前置开销 **2–3 → 0–2 ms**。
     - `adapter.mjs` 目录查找 `WeakMap` 索引 O(1)；控制台静态文件（首页 ~570KB）按 mtime/size/构建指纹缓存，重复刷新免读盘解码；`readDshStatus` 按输入文件/目录/bundle 路径指纹缓存（1.7 → 0.7ms）；`fileBuildHash` 按文件指纹缓存哈希（~0.5 → 0.006ms）。
+  - **第四轮：控制台首屏加载（按需拉起 + 闲置退出场景）**：
+    - 桌面版本检测异步化（`inspectDesktopEditionsAsync`，单次异步进程查询替代 2 次 `spawnSync`；exe 候选命中时不再触发系统信号兜底）；`safe-switch` 接口 **~1000 → 2–3 ms（≈350–500×，缓存）**，且不再把事件循环卡死 1s。
+    - 开机自启异步读取（`readAutostartAsync`）+ 30s TTL 缓存/启动预热/POST 回写：`/api/system/autostart` **~353 → 2–4 ms（≈100×）**，不再同步阻塞 350ms。
+    - 桥 `/v1/quota/all` 改为 stale-while-revalidate + 在途刷新去重（旧缓存立即返回）；控制台启动/桥重启后预热配额、凭据与全账号余额：`/api/accounts` 冷取 **3055 → 30 ms（≈100×）**。
+    - 签到账号只读查询按小并发（≤4）并行、保持顺序（领取仍串行）；控制台 15s 缓存（签到成功后失效）：`/api/checkin/accounts` **~850 → 170–413 ms 首次 / ~1 ms 缓存**。
+    - 导入盘点摘要跨进程落盘（新增 `scan-cache.mjs`；原子写 + mtime/size 校验；导入模块 14→15 个）：新控制台进程首调 `/api/import` **8905 → 99–204 ms（≈40–90×）**，不再让「对话导入」区块卡骨架 8 秒；原有热扫描路径不变。
+    - 真实页面首屏（无头 Chromium + CDP）：首批接口 TTFB **1030–1583 → 2–20 ms**，`load` **1.3–1.6 → 0.08–0.39 s**，可见骨架屏清空 **2.1–2.6 s → 0.36–0.90 s**（闲置退出后冷进程由 ≥8–10s 降到 ~0.9s）。整页 300× 不成立（解析/上游往返下限），瓶颈接口 40–500×；详见 `docs/perf-audit-2026-12-19.md` §6。
 
 ### Tests
 
-- 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
+- 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`dsh-plugin/tests/import-scan-cache.test.mjs`（摘要落盘/读回/已删文件过滤）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
 - 本轮门禁：vendor:check / check:pack / check:types / lint 通过，test:lib 346、test:bridge 450、verify:standalone、verify:github 通过；test:plugin 在**当前工作区**因本机环境变量（`WORKBUDDY_APP_VERSION`）与工作区 `.env`+运行中桥出现 2 个既有环境相关失败，干净工作树/清掉该变量后对应通过（详见性能记录 §3）。
 
 ## [1.26.1] - 2026-12-19

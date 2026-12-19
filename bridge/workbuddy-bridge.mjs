@@ -14817,8 +14817,47 @@ async function handleCheckinAccounts(req, res, claim) {
   let current = null;
   try { current = await resolveAuth(); } catch { /* 当前账号不可用不影响其它账号 */ }
   const accounts = await checkinAccountList();
-  const rows = [];
   const totals = { accounts: accounts.length, claimed: 0, already: 0, failed: 0, skipped: 0, credit: 0 };
+  /*
+   * 只读查询（GET）并发取各账号状态：各账号是不同登录身份/网关，只读状态
+   * 互不依赖，串行会把 2 个账号的 ~350ms 叠成 ~700ms（控制台每次进页面都要
+   * 等它，首屏骨架全压在最后这一条上）。先建行，再并发补 status，输出顺序
+   * 与串行版一致；POST 领取（claim）仍保持逐个串行 —— 那是有副作用的领取，
+   * 没有必要为了快一点去冒险撞上游限流。
+   */
+  if (!claim) {
+    const rows = accounts.map((account) => {
+      const row = accountCheckinRow(account, current?.userId);
+      if (row.expired) {
+        row.error = '登录已过期，请在客户端重新登录';
+        totals.failed += 1;
+      }
+      return row;
+    });
+    const tasks = accounts.map(async (account, i) => {
+      const row = rows[i];
+      if (row.expired) return;
+      try {
+        row.status = await fetchCheckinStatus(account);
+        // 只读接口也要标出「没有签到活动」：否则国际版账号会被当成漏签。
+        if (row.status && row.status.active === false) {
+          row.noActivity = true;
+          totals.skipped += 1;
+        }
+      } catch { /* 状态是附加信息，取不到就留空，不影响其它账号 */ }
+    });
+    // 小并发上限：账号多时避免一次性打出几十个上游请求
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, async () => {
+      while (cursor < tasks.length) {
+        const i = cursor++;
+        await tasks[i];
+      }
+    }));
+    return json(res, 200, { ok: true, claim, totals, accounts: rows });
+  }
+  const rows = [];
   for (const account of accounts) {
     const row = accountCheckinRow(account, current?.userId);
     if (row.expired) {
@@ -16329,6 +16368,71 @@ const server = createServer((req, res) => {
  */
 let quotaAllCache = { at: 0, body: { at: null, accounts: [] } };
 const QUOTA_ALL_TTL_MS = numEnv('WORKBUDDY_QUOTA_ALL_TTL_MS', 60_000, { min: 0 });
+/** 在途的全账号配额刷新（并发去重：页面多个请求同时命中过期缓存时只打一轮上游）。 */
+let quotaAllInflight = null;
+
+/** 用一次 /v1/quota/all 的余额结果清理旧的「吊销/耗尽」结论（只清反证，不写新结论）。 */
+function applyQuotaAllHealthEvidence(rows) {
+  try {
+    for (const row of (rows || [])) {
+      if (!row || row.error) continue;
+      const hk = accountHealthKey(row.region === 'global' ? 'global' : 'cn', row.uid);
+      const cur = healthStore.accounts[hk];
+      if (cur && (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0))) {
+        delete healthStore.accounts[hk];
+        saveAccountHealthSoon();
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+/** 真正打上游取全部账号余额（逐账号串行；单账号失败只落自己那行）。 */
+async function fetchQuotaAllBody() {
+  const accounts = await checkinAccountList();
+  const rows = [];
+  for (const account of accounts) {
+    const uid = String(account.userId || '');
+    try {
+      const quota = await fetchQuota(account);
+      rows.push({
+        uid,
+        nickname: account.nickname || '',
+        source: account.source || '',
+        region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn',
+        total: typeof quota.total === 'number' ? quota.total : null,
+        packages: Array.isArray(quota.packages) ? quota.packages.length : 0,
+      });
+    } catch (e) {
+      /* 单账号失败：只标它自己，不影响其它账号 */
+      rows.push({ uid, nickname: account.nickname || '', source: account.source || '', region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn', error: shortError(e?.message || e, 160) });
+    }
+  }
+  // 正余额 / 成功读取余额 = 凭据仍被上游认可的反证：清掉旧的结论性标记（吊销/耗尽）。
+  for (const row of rows) {
+    if (!row || row.error) continue;
+    const r = String(row.region || '') === 'global' ? 'global' : 'cn';
+    const hk = accountHealthKey(r, row.uid);
+    const cur = healthStore.accounts[hk];
+    if (!cur) continue;
+    if (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0)) {
+      delete healthStore.accounts[hk];
+      saveAccountHealthSoon();
+      log('account health cleared: quota/all evidence', r, String(row.uid).slice(0, 8), 'was', cur.outcome);
+    }
+  }
+  return { at: new Date().toISOString(), accounts: rows };
+}
+
+/** 刷新缓存（在途去重）。失败抛出，由调用方决定回 502 还是静默（后台刷新）。 */
+function refreshQuotaAll() {
+  if (quotaAllInflight) return quotaAllInflight;
+  quotaAllInflight = (async () => {
+    const body = await fetchQuotaAllBody();
+    quotaAllCache = { at: Date.now(), body };
+    return body;
+  })().finally(() => { quotaAllInflight = null; });
+  return quotaAllInflight;
+}
 
 async function handleRequest(req, res) {
   /*
@@ -17297,54 +17401,21 @@ if (url.pathname === '/v1/quota/all') {
   const wantRefresh = url.searchParams.get('refresh') === '1';
   if (!wantRefresh && quotaAllCache.at && Date.now() - quotaAllCache.at < QUOTA_ALL_TTL_MS) {
     // 缓存命中：同样把「成功读到余额」当反证清旧结论（只清，不写新结论）。
-    try {
-      for (const row of (quotaAllCache.body?.accounts || [])) {
-        if (!row || row.error) continue;
-        const hk = accountHealthKey(row.region === 'global' ? 'global' : 'cn', row.uid);
-        const cur = healthStore.accounts[hk];
-        if (cur && (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0))) {
-          delete healthStore.accounts[hk];
-          saveAccountHealthSoon();
-        }
-      }
-    } catch { /* ignore */ }
+    applyQuotaAllHealthEvidence(quotaAllCache.body?.accounts);
     return json(res, 200, { ok: true, cached: true, ...quotaAllCache.body });
   }
+  /*
+   * 有过期缓存：先回旧值 + 后台刷新（与 /v1/quota 同口径的 stale-while-revalidate）。
+   * 控制台每次打开页面都会走 /api/accounts → 这里；同步等上游（多账号串行 2~3 秒）
+   * 会把整张账号表按在骨架屏上。旧值里仍可作健康反证，照常清理。
+   */
+  if (!wantRefresh && quotaAllCache.at) {
+    applyQuotaAllHealthEvidence(quotaAllCache.body?.accounts);
+    refreshQuotaAll().catch(() => { /* 后台刷新失败保留旧缓存，下次再试 */ });
+    return json(res, 200, { ok: true, cached: true, stale: true, ...quotaAllCache.body });
+  }
   try {
-    const accounts = await checkinAccountList();
-    const rows = [];
-    for (const account of accounts) {
-      const uid = String(account.userId || '');
-      try {
-        const quota = await fetchQuota(account);
-        rows.push({
-          uid,
-          nickname: account.nickname || '',
-          source: account.source || '',
-          region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn',
-          total: typeof quota.total === 'number' ? quota.total : null,
-          packages: Array.isArray(quota.packages) ? quota.packages.length : 0,
-        });
-      } catch (e) {
-        /* 单账号失败：只标它自己，不影响其它账号 */
-        rows.push({ uid, nickname: account.nickname || '', source: account.source || '', region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn', error: shortError(e?.message || e, 160) });
-      }
-    }
-    // 正余额 / 成功读取余额 = 凭据仍被上游认可的反证：清掉旧的结论性标记（吊销/耗尽）。
-    for (const row of rows) {
-      if (!row || row.error) continue;
-      const r = String(row.region || '') === 'global' ? 'global' : 'cn';
-      const hk = accountHealthKey(r, row.uid);
-      const cur = healthStore.accounts[hk];
-      if (!cur) continue;
-      if (cur.outcome === 'credential-rejected' || (cur.outcome === 'out-of-credit' && typeof row.total === 'number' && row.total > 0)) {
-        delete healthStore.accounts[hk];
-        saveAccountHealthSoon();
-        log('account health cleared: quota/all evidence', r, String(row.uid).slice(0, 8), 'was', cur.outcome);
-      }
-    }
-    const body = { at: new Date().toISOString(), accounts: rows };
-    quotaAllCache = { at: Date.now(), body };
+    const body = await refreshQuotaAll();
     return json(res, 200, { ok: true, cached: false, ...body });
   } catch (e) {
     return json(res, 502, { ok: false, error: shortError(e?.message || e, 200) });

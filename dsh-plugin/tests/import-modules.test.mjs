@@ -93,6 +93,7 @@ const EXPECTED_MODULES = [
   'paths.mjs',
   'readers.mjs',
   'request.mjs',
+  'scan-cache.mjs',
   'scan.mjs',
   'sources.mjs',
   'worker-client.mjs',
@@ -113,7 +114,7 @@ test('门面导出与拆分前完全一致：47 个符号（含 2 个异步 API�
   assert.ok(Array.isArray(mod.CLIENT_SOURCES));
 });
 
-test('模块布局：14 个职责模块存在，门面轻薄且不写实现', () => {
+test('模块布局：15 个职责模块存在，门面轻薄且不写实现', () => {
   const actual = readdirSync(IMPORT_DIR).filter((f) => f.endsWith('.mjs')).sort();
   assert.deepEqual(actual, EXPECTED_MODULES.slice().sort(), 'lib/import 下只应有约定的 14 个模块');
 
@@ -182,7 +183,7 @@ test('职责边界：底层叶子模块不反向依赖高层模块，入口层�
   }
   /* 单向分层：底层不得依赖上层 */
   const layers = {
-    'paths.mjs': 0, 'limits.mjs': 0, 'zstd.mjs': 0, 'sources.mjs': 0, 'worker-client.mjs': 0,
+    'paths.mjs': 0, 'limits.mjs': 0, 'zstd.mjs': 0, 'sources.mjs': 0, 'worker-client.mjs': 0, 'scan-cache.mjs': 0,
     'readers.mjs': 1, 'events.mjs': 1, 'workspace.mjs': 1, 'backup.mjs': 1,
     'parse-worker.mjs': 2, 'scan.mjs': 2, 'merge.mjs': 2,
     'import-run.mjs': 3,

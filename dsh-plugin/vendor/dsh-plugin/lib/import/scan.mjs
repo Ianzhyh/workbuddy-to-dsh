@@ -14,6 +14,7 @@ import {
 import { parseByKind, parseRawByKind } from './readers.mjs';
 import { CLIENT_SOURCES } from './sources.mjs';
 import { parseSummaryInWorker } from './worker-client.mjs';
+import { loadScanCacheFromDisk, schedulePersistScanCache } from './scan-cache.mjs';
 
 /* ────────────────────────── 索引 / 盘点 ────────────────────────── */
 
@@ -83,23 +84,21 @@ export function readSessionIndex(dbPath = WB_DB) {
 
 /* ────────────────────────── 扫描缓存 ────────────────────────── */
 
-/*
- * 盘点要遍历 4 个客户端的全部 jsonl（本机 480 个文件 / 约 1 GB），每次重新解析
- * 需要 8~16 秒。插件每打开一次「导入」页、每点一次导入都会先跑全量盘点，
- * 叠加前端 20 秒超时后会误报「导入失败」（服务端其实还在跑）。
- *
- * 这里只缓存摘要（title / cwd / 条数），按 mtime + size 失效；真正导入某个
- * 会话时仍然重新读取并解析目标文件（不信任缓存）。
- */
+/* 缓存摘要（title / cwd / 条数），按 mtime + size 失效；真正导入时仍重读目标文件。
+ * 冷扫描 4 个客户端 480 文件约 1GB 要 8~16 秒；摘要还会跨进程落盘（见 scan-cache.mjs），
+ * 控制台按需拉起 + 闲置退出后不必每次重扫。 */
 const IMPORT_SCAN_CACHE = new Map();
-/** 扫描缓存容量上限（按 LRU 淘汰，避免长期运行无限增长）。 */
-const SCAN_CACHE_LIMIT = 4000;
+const SCAN_CACHE_LIMIT = 4000; // LRU 上限，避免长期运行无限增长
 
+let scanCacheLoaded = false;
+function ensureImportScanCacheLoaded() {
+  if (!scanCacheLoaded) { scanCacheLoaded = true; loadScanCacheFromDisk(IMPORT_SCAN_CACHE, SCAN_CACHE_LIMIT); }
+}
+function schedulePersistImportScanCache() { schedulePersistScanCache(IMPORT_SCAN_CACHE); }
 /** 清空扫描缓存（测试用；生产进程里按文件 mtime/size 自动失效）。 */
 export function clearImportScanCache() {
   IMPORT_SCAN_CACHE.clear();
 }
-
 /** 清理源文件已不存在的缓存项（返回清理个数）。 */
 export function pruneImportScanCache() {
   let removed = 0;
@@ -109,6 +108,7 @@ export function pruneImportScanCache() {
       removed += 1;
     }
   }
+  if (removed) schedulePersistImportScanCache();
   return removed;
 }
 
@@ -143,6 +143,7 @@ function storeScanSummary(file, st, summary) {
     if (oldest === undefined) break;
     IMPORT_SCAN_CACHE.delete(oldest);
   }
+  schedulePersistImportScanCache();
   return summary;
 }
 
@@ -462,6 +463,7 @@ function buildScanRow({ client, index, file, project, sessionId }, summary, size
  * @returns {Array<object>}
  */
 export function listWorkBuddySessions(opts = {}) {
+  ensureImportScanCacheLoaded();
   if (IMPORT_SCAN_CACHE.size > SCAN_CACHE_LIMIT / 2) pruneImportScanCache();
   const plan = planScan(opts || {});
   const out = [];
@@ -489,6 +491,7 @@ export function listWorkBuddySessions(opts = {}) {
  */
 export async function listWorkBuddySessionsAsync(scanOpts = {}, { signal, onProgress, useWorker = true } = {}) {
   if (signal?.aborted) throw abortReason(signal);
+  ensureImportScanCacheLoaded();
   if (IMPORT_SCAN_CACHE.size > SCAN_CACHE_LIMIT / 2) pruneImportScanCache();
   const plan = await planScanAsync(scanOpts || {});
   const state = { signal, useWorker: useWorker !== false, workerFailed: false, fallbackReason: '' };
