@@ -110,7 +110,7 @@
 | # | 事项 | 证据 / 结果 | 状态 |
 |---|---|---|---|
 | 1 | 更新完整性：SHA256 sidecar 校验 + 半包拒绝 + 断点续传 | 先红后绿：篡改包/截断包/校验值不匹配/旧包无校验值/取校验值失败/匹配通过/parse/真实 curl 断点续传 + 半包拒绝共 20/20 通过；`release-update.test.mjs` 4/4；`test:plugin` 463 pass / 0 fail / 9 skipped；lint/type 通过。协议：Release 资产旁发布 `<asset>.sha256`（兼容裸哈希、`sha256sum` 双列、`sha256:<hex>`）；200 必须验、不匹配拒绝；404 视为旧包允许但 job.detail.checksumVerified=false + checksumNote 并在 UI 提示；其它状态/网络/格式错误拒绝；下载 Content-Length 不符拒绝；curl 临时中断自动 `-C -` 续传（本次只在单次更新内重试，不跨进程缓存半包）。 | ✅ 完成 |
-| 2 | 更新健康回滚端到端 | 待做 | 待做 |
+| 2 | 更新健康回滚端到端 | 先红后绿：新测试 `dsh-plugin/tests/restart-console.test.mjs` 用真实 git 仓库 + 真实 `tools/restart-console.mjs` 子进程测两种失败（新版本 503 且占端口 / 拉起即崩溃）。复现真实 bug：503 场景新进程未停导致旧版本 EADDRINUSE，且等待 22s×2 超时。修 `restart-console.mjs`：失败后先停新进程再 `git reset --hard`，git reset 失败如实报 failed 不谎称回滚，错误文案改为「未能通过健康检查，已自动回滚到 x，旧版本已恢复运行」。修后 2/2 通过（各 ~3.1s）：HEAD 回到旧 sha、`/api/version` 200 version=1.0.0-old 且 pid 与历史一致、history status=rolled-back 含新旧 sha 与原因。 | ✅ 完成 |
 | 3 | 死代码扫描工具与证据清单 | 待做 | 待做 |
 | 4 | rankPoolCandidates 属性测试 | 待做 | 待做 |
 | 5 | /api/system/autostart 冷接口 | 待做 | 待做 |
@@ -123,3 +123,4 @@
 - 红测证据：实现前 `SHA256 校验`/`downloadWithCurl` 用例失败（篡改包/不匹配包此前 `done` 且装上；截断包报错不含校验信息；无校验提示 `undefined`；校验值抛错仍 `done`）。
 - 绿测证据：`node --test dsh-plugin/tests/plugin-update.test.mjs` 20/20；`node --test dsh-plugin/tests/release-update.test.mjs` 4/4；断点续传实测本地 HTTP 服务首次只发 1024B 后断连，第二次 GET `Range: bytes=1024-` 返回 206，最终 8192B 逐字节一致。
 - 发布侧说明：仓库没有自动发布 workflow，Release 由人工 `gh release create` 上传；发版时须同时上传 `<asset>.sha256` sidecar。客户端在缺失时按旧包处理并明确提示，不阻断更新。
+- 第 2 项验收补充：红灯证据——503 场景子进程 ETIMEDOUT（默认 22s 健康等待 + 回滚也失败），旧文案只有 8 位 sha 且写「启动失败」；绿测 2/2，历史文件/日志/真实 HTTP 服务/git HEAD 四项全部核对；`--health-timeout-ms`/`--rollback-timeout-ms` 为内部可调参数（默认仍 22000/18000，不影响产品行为）。

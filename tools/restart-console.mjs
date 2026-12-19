@@ -33,6 +33,9 @@ const action = argValue('--action', 'update');
 const fromSha = argValue('--from', '');
 const toSha = argValue('--to', '');
 const rollbackSha = argValue('--rollback-sha', '');
+const healthTimeoutMs = Math.max(200, Number(argValue('--health-timeout-ms', '22000')) || 22000);
+const rollbackTimeoutMs = Math.max(200, Number(argValue('--rollback-timeout-ms', '18000')) || 18000);
+const shortSha = (s) => String(s || '').slice(0, 7);
 
 function alive(pid) {
   try {
@@ -103,6 +106,26 @@ async function waitHealthy(oldPid, timeoutMs = 22000) {
   return 0;
 }
 
+/**
+ * 停掉未通过健康检查的新进程。必须做：如果新版本已经监听端口但 /api/version
+ * 不健康（例如 503），不杀掉它的话回滚后的旧版本会 EADDRINUSE 起不来，
+ * 变成「回滚也失败」。杀完再等端口释放。
+ */
+async function stopPid(pid) {
+  if (!(pid > 0) || pid === process.pid) return;
+  try { process.kill(pid, 'SIGTERM'); } catch { /* 可能已退出 */ }
+  for (let i = 0; i < 40 && alive(pid); i += 1) await sleep(50);
+  if (alive(pid)) {
+    if (process.platform === 'win32') {
+      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }); } catch { /* ignore */ }
+    } else {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    }
+    for (let i = 0; i < 20 && alive(pid); i += 1) await sleep(50);
+  }
+  await sleep(150);
+}
+
 if (Number.isInteger(parentPid) && parentPid > 0) {
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline && alive(parentPid)) await sleep(120);
@@ -112,38 +135,52 @@ if (Number.isInteger(parentPid) && parentPid > 0) {
 
 log(`restart start action=${action} from=${fromSha.slice(0, 8)} to=${toSha.slice(0, 8)} port=${port}`);
 const newPid = startServer();
-const healthyPid = await waitHealthy(parentPid, 22000);
+const healthyPid = await waitHealthy(parentPid, healthTimeoutMs);
 if (healthyPid) {
   log(`restart ok pid=${healthyPid}`);
   updateHistory('ok', { pid: healthyPid });
   process.exit(0);
 }
 
-// 新版本起不来：自动回退（只在提供了 rollbackSha 且确实是 git 工作区时）
-log(`new console unhealthy after ${action}; rollbackSha=${rollbackSha.slice(0, 8) || '(none)'}`);
+// 新版本未通过健康检查：先停掉它（否则它占着端口，旧版本回滚后也起不来），
+// 再自动回退（只在提供了 rollbackSha 且确实是 git 工作区时）。
+log(`new console unhealthy after ${action}; newPid=${newPid} rollbackSha=${shortSha(rollbackSha) || '(none)'}`);
+await stopPid(newPid);
 if (rollbackSha) {
+  let reset = null;
+  let resetThrew = '';
   try {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-    const reset = spawnSync('git', ['-C', ROOT, 'reset', '--hard', rollbackSha], {
+    reset = spawnSync('git', ['-C', ROOT, 'reset', '--hard', rollbackSha], {
       cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env,
     });
     log(`rollback git reset status=${reset.status} stderr=${String(reset.stderr || '').trim().slice(0, 200)}`);
   } catch (err) {
-    log(`rollback git reset threw: ${err?.message || err}`);
+    resetThrew = String(err?.message || err);
+    log(`rollback git reset threw: ${resetThrew}`);
+  }
+  if (!reset || reset.status !== 0) {
+    const why = resetThrew || `exit ${reset ? reset.status : 'unknown'}`;
+    updateHistory('failed', {
+      error: `新版本（${shortSha(toSha)}）未能通过健康检查，且自动回滚到 ${shortSha(rollbackSha)} 失败（git reset ${why}）；请手动恢复`,
+    });
+    process.exit(1);
   }
   const rolledBackPid = startServer();
-  const okPid = await waitHealthy(healthyPid || newPid || parentPid, 18000);
+  const okPid = await waitHealthy(healthyPid || newPid || parentPid, rollbackTimeoutMs);
   if (okPid) {
     log(`rollback server ok pid=${okPid}`);
     updateHistory('rolled-back', {
-      error: `新版本（${toSha.slice(0, 8)}）启动失败，已自动回退到 ${rollbackSha.slice(0, 8)}`,
+      error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${shortSha(rollbackSha)}，旧版本已恢复运行`,
       pid: okPid,
     });
     process.exit(0);
   }
   log('rollback server also failed');
-  updateHistory('failed', { error: `新版本启动失败，回退到 ${rollbackSha.slice(0, 8)} 也未能启动；请查看 dashboard/server.err.log` });
+  updateHistory('failed', {
+    error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${shortSha(rollbackSha)} 但旧版本也未能启动；请查看 dashboard/server.err.log`,
+  });
   process.exit(1);
 }
-updateHistory('failed', { error: '新版本控制台启动超时，且没有可回退的版本；请查看 dashboard/server.err.log' });
+updateHistory('failed', { error: '新版本控制台未能通过健康检查，且没有可回退的版本；请查看 dashboard/server.err.log' });
 process.exit(1);
