@@ -61,6 +61,7 @@ import { WorkBuddyAdapter, CODE } from './adapter.mjs';
 import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
+import { createPluginUpdater } from './plugin-update.mjs';
 import { runNativeImportRequest } from './native-import.mjs';
 import {
   configureWorkBuddyWebSearch,
@@ -2939,10 +2940,21 @@ export function apply(ctx, rawConfig = {}) {
 
   // ── 6. HTTP 数据面（入口页用） ─────────────────────────────────────────
   if (config.routes) {
+    /*
+     * 插件自更新：状态/历史/备份都放运行期数据目录（`WORKBUDDY_DATA_DIR`），
+     * 不进安装目录 —— pnpm 换包或重装不会把回滚备份一起带走。
+     */
+    const pluginUpdate = createPluginUpdater({
+      pluginDir: PLUGIN_DIR,
+      currentVersion: PLUGIN_VERSION,
+      stateDir: join(runtimeDataDir(), 'plugin-updates'),
+      log: (msg, error) => log(`${msg}${error ? ': ' + (error?.message || error) : ''}`),
+    });
     useService('webServer', (webServer) => {
       const routes = createRouteTable({
         snapshot,
         pluginVersion: PLUGIN_VERSION,
+        pluginUpdate,
         supervisor,
         consoleSupervisor,
         client,

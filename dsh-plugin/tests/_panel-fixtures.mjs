@@ -887,6 +887,33 @@ export function buildRoutes(data) {
       checkedAt: new Date(now).toISOString(),
       error: '',
     },
+    // 插件自更新状态（更新页的版本形态 / 进度 / 历史）；测试里已完成过一次安装包更新
+    '/workbuddy/update/status': {
+      ok: true,
+      mode: 'package',
+      packageKind: 'plugin',
+      currentVersion: '1.26.0',
+      diskVersion: '1.26.0',
+      restartRequired: false,
+      installRoot: 'C:/Users/demo/.dsh/profiles/desktop/node_modules/dsh-plugin-workbuddy',
+      busy: false,
+      job: null,
+      history: [
+        {
+          id: 'upd-fixture-1',
+          kind: 'update',
+          mode: 'package',
+          packageKind: 'plugin',
+          status: 'done',
+          fromVersion: '1.25.0',
+          toVersion: '1.26.0',
+          rollbackable: false,
+          at: new Date(now).toISOString(),
+          finishedAt: new Date(now).toISOString(),
+        },
+      ],
+      capabilities: { oneClick: true, reason: '' },
+    },
     // 对话测试：一个两帧的流（含 usage），用来验证渲染 + 逐轮元数据 + 事件流解析
     '/workbuddy/console-api/chat': {
       sse: [

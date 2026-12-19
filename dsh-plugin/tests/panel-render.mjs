@@ -152,6 +152,10 @@ try {
   const reg = (result.harness.registrations || []).find((r) => r.name === 'settings.section') || {};
   if (!reg.name) problems.push(`注册项里找不到 name='settings.section'`);
   if (reg.id !== 'workbuddy') problems.push(`注册的 id 不对：${reg.id}`);
+  // 设置侧栏导航图标：按分区 id 注册到 settings.section.icon（dsh 0.3+），
+  // 否则宿主只在侧栏给 WorkBuddy 画一个默认齿轮。
+  const iconReg = (result.harness.registrations || []).find((r) => r.name === 'settings.section.icon') || {};
+  if (iconReg.id !== 'workbuddy') problems.push(`settings.section.icon 必须按 id='workbuddy' 注册（实际 ${JSON.stringify(iconReg)}）`);
   if (result.harness.applyError) problems.push(`apply 抛错：${result.harness.applyError}`);
   if (result.errors.length) problems.push(`页面有错误：${result.errors.join(' | ')}`);
 

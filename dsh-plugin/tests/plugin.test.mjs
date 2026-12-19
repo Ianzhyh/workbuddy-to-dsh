@@ -525,14 +525,14 @@ test('apply() 装配：注册 llm 路由、10 个工具、命令、HTTP 路由',
     }
     assert.equal(calls.commands.length, 1);
     assert.equal(calls.commands[0].name, 'workbuddy');
-    assert.equal(calls.routes.length, 33, 'HTTP 数据面应有 33 条路由（32 条 exact + 1 条 console-api 前缀）');
+    assert.equal(calls.routes.length, 36, 'HTTP 数据面应有 36 条路由（35 条 exact + 1 条 console-api 前缀）');
     assert.deepEqual(calls.routes.map((r) => r.path).sort(), [
       '/workbuddy/auto-switch', '/workbuddy/bridge', '/workbuddy/checkin', '/workbuddy/checkin/accounts', '/workbuddy/checkin/all',
       '/workbuddy/console', '/workbuddy/console-api', '/workbuddy/default-model', '/workbuddy/identity',
       '/workbuddy/import', '/workbuddy/limits', '/workbuddy/log',
       '/workbuddy/login', '/workbuddy/login/active', '/workbuddy/login/cancel', '/workbuddy/login/logout',
       '/workbuddy/login/poll', '/workbuddy/login/source', '/workbuddy/login/start',
-      '/workbuddy/migrate', '/workbuddy/model-visibility', '/workbuddy/models', '/workbuddy/quota', '/workbuddy/quota-all', '/workbuddy/requests', '/workbuddy/status', '/workbuddy/tps', '/workbuddy/update/release', '/workbuddy/usage',
+      '/workbuddy/migrate', '/workbuddy/model-visibility', '/workbuddy/models', '/workbuddy/quota', '/workbuddy/quota-all', '/workbuddy/requests', '/workbuddy/status', '/workbuddy/tps', '/workbuddy/update/apply', '/workbuddy/update/release', '/workbuddy/update/rollback', '/workbuddy/update/status', '/workbuddy/usage',
       '/workbuddy/web-search/disable', '/workbuddy/web-search/enable', '/workbuddy/web-search/revert', '/workbuddy/web-search/verify',
     ]);
     const prefix = calls.routes.find((r) => r.path === '/workbuddy/console-api');
@@ -1499,13 +1499,23 @@ test('插件端更新页：按 Release 检查更新，面板有「更新」标�
 
   const routesSrc = readFileSync(join(PLUGIN_ROOT, 'lib', 'routes.mjs'), 'utf8');
   assert.match(routesSrc, /path: '\/workbuddy\/update\/release'/, '缺少插件 Release 更新检查路由');
+  assert.match(routesSrc, /path: '\/workbuddy\/update\/status'/, '缺少插件自更新状态路由');
+  assert.match(routesSrc, /path: '\/workbuddy\/update\/apply'/, '缺少一键更新路由');
+  assert.match(routesSrc, /path: '\/workbuddy\/update\/rollback'/, '缺少回滚路由');
   const client = readFileSync(join(PLUGIN_ROOT, 'lib', 'client.js'), 'utf8');
   assert.match(client, /\{ id: 'update', label: '更新' \}/, '面板 TABS 缺少「更新」标签');
   assert.match(client, /function UpdatePanel\(props\)/, '缺少 UpdatePanel 组件');
   assert.match(client, /useJson\('\/workbuddy\/update\/release'/, '更新页必须按 Release 检查');
+  assert.match(client, /useJson\('\/workbuddy\/update\/status'/, '更新页必须读取自更新任务状态');
+  assert.match(client, /\/workbuddy\/update\/apply/, '更新页必须能发起一键更新');
+  assert.match(client, /\/workbuddy\/update\/rollback/, '更新页必须能发起回滚');
   assert.match(client, /github:Ianzhyh\/workbuddy-to-dsh/, '更新页必须给出升级命令');
   assert.match(client, /tab === 'update' \? h\(UpdatePanel/, '更新标签未挂到面板渲染');
   assert.match(client, /newRelease \? h\(Card/, '概览页缺少新 Release 提示条');
+  // 设置侧栏图标：优先注册 dsh 0.3+ 的 settings.section.icon 槽位，旧宿主走 DOM 兜底
+  assert.match(client, /function SettingsSectionIcon/, '缺少设置侧栏品牌图标组件');
+  assert.match(client, /slots\.inject\('settings\.section\.icon'/, '设置侧栏图标必须注册到 settings.section.icon 槽位');
+  assert.match(client, /function installLegacySettingsNavIcon/, '旧版 dsh 缺少设置侧栏图标的 DOM 兜底');
 });
 
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {

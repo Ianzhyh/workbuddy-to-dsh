@@ -211,6 +211,7 @@ body.dark .wb-root,
 .wb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .wb-head-brand{display:flex;align-items:center;gap:10px;min-width:0}
 .wb-brand-icon{width:24px;height:24px;border-radius:7px;flex:none;display:block}
+.wb-settings-section-icon{display:block;flex:none;object-fit:contain}
 .wb-rail-brand-icon{display:block;object-fit:contain;flex:none}
 .wb-lang{appearance:none;flex:none;border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb));border-radius:8px;padding:4px 9px;font:inherit;font-size:12px;font-weight:600;line-height:16px;min-width:34px;cursor:pointer;transition:background-color var(--wb-anim-fast),border-color var(--wb-anim-fast),color var(--wb-anim-fast),box-shadow var(--wb-anim-fast),opacity var(--wb-anim-fast),transform var(--wb-anim-fast)}
 .wb-lang:hover{background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14))}
@@ -916,6 +917,26 @@ body.dark .wb-root,
 .wb-progress-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
 .wb-progress{height:6px;border-radius:999px;background:var(--dsw-alias-border-l2,light-dark(#0000001a,#ffffff1f));overflow:hidden;margin:6px 0}
 .wb-progress>span{display:block;height:100%;border-radius:999px;background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));transition:width .3s ease}
+/* 插件更新中心（更新页）：版本对照、任务进度、更新记录与回滚 */
+.wb-update-hero{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:2px 0 4px}
+.wb-update-ver{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wb-update-ver-label{font-size:11px;color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8))}
+.wb-update-ver-num{font-size:20px;font-weight:650;letter-spacing:-.01em;line-height:1.15;color:var(--dsw-alias-label-primary,inherit)}
+.wb-update-arrow{color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));font-size:14px;margin-top:12px}
+.wb-update-hero-pill{margin-left:auto;align-self:flex-start}
+.wb-update-meta{margin:2px 0 0;font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));overflow-wrap:anywhere}
+.wb-update-mode{font-weight:600}
+.wb-update-job{margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14))}
+.wb-update-history{display:flex;flex-direction:column;gap:2px}
+.wb-update-hrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;min-height:36px;padding:5px 0;min-width:0}
+.wb-update-hrow+.wb-update-hrow{border-top:.5px solid var(--dsw-alias-border-l1,light-dark(#0000000a,#ffffff0f))}
+.wb-update-hmain{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.wb-update-hver{font-size:12px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));overflow-wrap:anywhere}
+.wb-update-hside{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.wb-update-htime{font-size:11px;color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));white-space:nowrap}
+.wb-update-notes{white-space:pre-wrap;max-height:220px;overflow:auto;font-size:12px;line-height:18px}
+.wb-update-manual>summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));padding:4px 0;user-select:none}
+.wb-update-manual[open]>summary{margin-bottom:6px}
 .wb-list{margin:6px 0 0;padding-left:16px;font-size:12px;line-height:1.7;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
 .wb-list li{margin:2px 0;overflow-wrap:anywhere}
 .wb-bad{color:light-dark(#a40e26,#ffb3ad)}
@@ -11904,20 +11925,57 @@ const probeOne = async (id) => {
       const en = useLang() === 'en';
       const L = (zh, enText) => (en ? enText : zh);
       const pluginVersion = (props && props.status && props.status.runtime && props.status.runtime.version) || '';
-      const { data: fetched, error: loadError, loading } = useJson('/workbuddy/update/release', { interval: 300000, timeoutMs: 30000 });
+      const { data: fetched, error: loadError, loading, reload: reloadRelease } = useJson('/workbuddy/update/release', { interval: 300000, timeoutMs: 30000 });
+      const { data: stateData, error: stateError, reload: reloadState } = useJson('/workbuddy/update/status', { interval: 6000, timeoutMs: 15000 });
       const [override, setOverride] = useState(null);
       const [checking, setChecking] = useState(false);
       const [note, setNote] = useState(null);
       const [copied, setCopied] = useState('');
+      const [watch, setWatch] = useState(false);
       const [notify, setNotify] = useState(() => {
         try { return localStorage.getItem('wb.releaseNotify') !== '0'; } catch { return true; }
       });
+      const slowInfo = stateData && stateData.ok !== false ? stateData : null;
+      const slowRunning = Boolean(slowInfo && slowInfo.job && slowInfo.job.status === 'running');
+      const fastEnabled = watch || slowRunning;
+      const { data: fastData, reload: reloadFast } = useJson('/workbuddy/update/status', { interval: 700, timeoutMs: 15000, enabled: fastEnabled });
+      const fastInfo = fastEnabled && fastData && fastData.ok !== false ? fastData : null;
+      const statusInfo = fastInfo || slowInfo;
+      const job = statusInfo && statusInfo.job ? statusInfo.job : null;
+      const jobRunning = Boolean(job && job.status === 'running');
+      const fastJobStatus = fastData && fastData.job ? fastData.job.status : '';
+      useEffect(() => {
+        if (!watch || !fastJobStatus || fastJobStatus === 'running') return;
+        setWatch(false);
+        reloadState();
+        reloadRelease();
+      }, [watch, fastJobStatus, reloadState, reloadRelease]);
+
       const data = override || fetched;
       const latest = data && data.latest ? data.latest : null;
       const hasUpdate = !!(data && data.ok && data.hasUpdate && latest);
-      const currentVersion = (data && data.currentVersion) || pluginVersion;
+      const currentVersion = (statusInfo && statusInfo.currentVersion) || (data && data.currentVersion) || pluginVersion;
+      const isSource = Boolean(statusInfo && statusInfo.mode === 'source');
+      const packageKind = statusInfo && statusInfo.packageKind;
+      const diskVersion = (statusInfo && statusInfo.diskVersion) || '';
+      const restartPending = Boolean(statusInfo && statusInfo.restartRequired);
+      const modeLabel = isSource
+        ? L('源码检出', 'Source checkout')
+        : packageKind === 'bundle' ? L('GitHub 根包安装', 'GitHub bundle install') : L('插件包安装', 'Plugin package install');
       const upgradeCommand = 'dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh';
       const tgzCommand = latest && latest.assetName ? 'dsh plugin --profile desktop add ./' + latest.assetName : '';
+
+      const fmtTime = (iso) => {
+        const d = new Date(String(iso || ''));
+        if (Number.isNaN(d.getTime())) return '';
+        return d.toLocaleString(en ? 'en-US' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      };
+      const fmtBytes = (n) => {
+        const v = Number(n) || 0;
+        if (v < 1024) return v + ' B';
+        if (v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+        return (v / 1048576).toFixed(2) + ' MB';
+      };
 
       const handleCheck = async () => {
         setChecking(true);
@@ -11939,6 +11997,7 @@ const probeOne = async (id) => {
           } else {
             setNote({ bad: true, text: L('检查更新失败：', 'Check failed: ') + ('HTTP ' + r.status) });
           }
+          reloadState();
         } finally {
           setChecking(false);
         }
@@ -11958,44 +12017,152 @@ const probeOne = async (id) => {
         });
       };
 
-      const fmtTime = (iso) => {
-        const d = new Date(String(iso || ''));
-        if (Number.isNaN(d.getTime())) return '';
-        return d.toLocaleString(en ? 'en-US' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      const handleApply = async () => {
+        if (jobRunning) return;
+        setNote(null);
+        const r = await postJson('/workbuddy/update/apply', {});
+        if (r.status === 200 && r.data && r.data.ok) {
+          setWatch(true);
+          reloadFast();
+          reloadState();
+        } else {
+          setNote({ bad: true, text: L('无法开始更新：', 'Cannot start update: ') + String((r.data && r.data.error) || ('HTTP ' + r.status)) });
+        }
+      };
+
+      const handleRollback = async (id) => {
+        if (jobRunning) return;
+        setNote(null);
+        const r = await postJson('/workbuddy/update/rollback', id ? { id } : {});
+        if (r.status === 200 && r.data && r.data.ok) {
+          setWatch(true);
+          reloadFast();
+          reloadState();
+        } else {
+          setNote({ bad: true, text: L('无法开始回滚：', 'Cannot start rollback: ') + String((r.data && r.data.error) || ('HTTP ' + r.status)) });
+        }
+      };
+
+      const STAGE_TEXT = {
+        preparing: L('准备中…', 'Preparing…'),
+        checking: L('检查版本…', 'Checking versions…'),
+        downloading: L('下载更新包…', 'Downloading package…'),
+        verifying: L('校验更新包…', 'Verifying package…'),
+        'backing-up': L('备份当前版本…', 'Backing up current version…'),
+        applying: L('写入新文件…', 'Applying files…'),
+        fetching: L('拉取上游 main…', 'Fetching upstream main…'),
+        merging: L('合并更新…', 'Merging update…'),
+        done: L('已完成', 'Done'),
+        failed: L('失败', 'Failed'),
+      };
+      let jobDetail = '';
+      if (job && job.detail) {
+        const d = job.detail;
+        if (job.stage === 'downloading') {
+          const parts = [];
+          if (d.bytes) parts.push(fmtBytes(d.bytes) + (d.totalBytes ? ' / ' + fmtBytes(d.totalBytes) : ''));
+          if (d.speedBps) parts.push(fmtBytes(d.speedBps) + '/s');
+          jobDetail = parts.join(' · ');
+        } else if ((job.stage === 'applying' || job.stage === 'backing-up' || job.kind === 'rollback') && d.filesTotal) {
+          jobDetail = L('文件 ' + (d.filesDone || 0) + ' / ' + d.filesTotal, 'Files ' + (d.filesDone || 0) + ' / ' + d.filesTotal);
+        }
+      }
+      const jobPercent = Math.max(0, Math.min(100, Number(job && job.progress) || 0));
+      const jobStage = job ? ((job.kind === 'rollback' ? L('回滚', 'Rollback') : L('更新', 'Update')) + ' · ' + (STAGE_TEXT[job.stage] || STAGE_TEXT.preparing)) : '';
+      const jobFailed = Boolean(job && job.status === 'failed');
+      const jobDone = Boolean(job && job.status === 'done');
+      const jobLabel = (entry) => {
+        if (entry.kind === 'rollback') return entry.status === 'done' ? L('已回滚', 'Rolled back') : L('回滚失败', 'Rollback failed');
+        if (entry.status !== 'done') return L('更新失败', 'Update failed');
+        return entry.upToDate ? L('已是最新', 'Up to date') : L('更新成功', 'Updated');
+      };
+      const entryVersion = (entry) => {
+        if (entry.mode === 'source' && entry.fromSha) {
+          const from = String(entry.fromSha).slice(0, 7);
+          const to = String(entry.toSha || entry.fromSha).slice(0, 7);
+          return from === to ? from : from + ' → ' + to;
+        }
+        const from = entry.fromVersion ? 'v' + entry.fromVersion : '?';
+        const to = entry.toVersion ? 'v' + entry.toVersion : '?';
+        return entry.upToDate || from === to ? from : from + ' → ' + to;
       };
 
       return h(Fragment, null,
-        h(Card, { title: L('插件版本与 Release 更新', 'Plugin version & release updates') },
-          h('p', { className: 'wb-note' },
-            L('插件端按 GitHub Releases 检查新版本（tag vX.Y.Z + 发布的 tgz 包），不是看 main 上的开发提交。当前插件版本 v' + (pluginVersion || '—') + '。',
-              'The plugin checks GitHub Releases for new versions (tag vX.Y.Z + published tgz), not development commits on main. Current plugin version: v' + (pluginVersion || '—') + '.')),
-          h('label', { className: 'wb-check', style: { marginTop: '6px' } },
+        h(Card, { title: L('插件版本与更新', 'Plugin version & updates') },
+          h('div', { className: 'wb-update-hero' },
+            h('div', { className: 'wb-update-ver' },
+              h('span', { className: 'wb-update-ver-label' }, L('当前版本', 'Current version')),
+              h('span', { className: 'wb-update-ver-num mono' }, currentVersion ? 'v' + currentVersion : '—')),
+            h('span', { className: 'wb-update-arrow', 'aria-hidden': 'true' }, '→'),
+            h('div', { className: 'wb-update-ver' },
+              h('span', { className: 'wb-update-ver-label' }, L('最新 Release', 'Latest release')),
+              h('span', { className: 'wb-update-ver-num mono' }, latest && latest.tag ? String(latest.tag) : '—')),
+            h('span', { className: 'wb-update-hero-pill' },
+              jobRunning ? h(Pill, { tone: 'warn', text: L('正在更新', 'Updating') })
+                : hasUpdate ? h(Pill, { tone: 'warn', text: L('有新版本', 'Update available') })
+                  : (data && data.ok) ? h(Pill, { tone: 'ok', text: L('已是最新', 'Up to date') })
+                    : (data && !data.ok) ? h(Pill, { tone: 'bad', text: L('检查失败', 'Check failed') })
+                      : null)),
+          h('p', { className: 'wb-update-meta' },
+            h('span', { className: 'wb-update-mode' }, modeLabel),
+            latest && latest.publishedAt ? h('span', null, ' · ', L('发布于 ', 'Published '), fmtTime(latest.publishedAt)) : null,
+            data && data.checkedAt ? h('span', null, ' · ', L('上次检查 ', 'Last checked '), fmtTime(data.checkedAt)) : null),
+          loading && !data ? h('div', { style: { marginTop: '8px' } }, h(Loading, { text: L('正在检查最新 Release…', 'Checking the latest release…') })) : null,
+          loadError && !data ? h(Alert, { bad: true }, String(loadError)) : null,
+          stateError && !statusInfo ? h(Alert, { bad: true }, String(stateError)) : null,
+          restartPending ? h(Alert, null, L('已写入 v' + diskVersion + '，重启 dsh 后生效。', 'v' + diskVersion + ' is installed; restart dsh to activate it.')) : null,
+          jobRunning ? h('div', { className: 'wb-update-job', role: 'status', 'aria-live': 'polite' },
+            h('div', { className: 'wb-progress-row' },
+              h('span', null, jobStage),
+              h('span', { className: 'mono' }, jobPercent + '%')),
+            h('div', { className: 'wb-progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': jobPercent },
+              h('span', { style: { width: jobPercent + '%' } })),
+            jobDetail ? h('p', { className: 'wb-note', style: { margin: '6px 0 0' } }, jobDetail) : null) : null,
+          jobFailed ? h(Alert, { bad: true },
+            (job.kind === 'rollback' ? L('回滚失败：', 'Rollback failed: ') : L('更新失败：', 'Update failed: ')) + String(job.error || ''),
+            job.detail && job.detail.rolledBack ? L('（已自动回滚到更新前的版本）', ' (rolled back to the previous version)') : '',
+            job.detail && job.detail.rollbackError ? L('；自动回滚也失败了：', '; automatic rollback also failed: ') + String(job.detail.rollbackError) : '') : null,
+          (jobDone && job.detail && !job.detail.upToDate) ? h(Alert, null,
+            job.kind === 'rollback'
+              ? L('已回滚到 v' + (job.detail.toVersion || '') + '，重启 dsh 后生效。', 'Rolled back to v' + (job.detail.toVersion || '') + '; restart dsh to activate it.')
+              : (isSource
+                ? L('源码已更新到 ' + String(job.detail.toSha || '').slice(0, 8) + '，重启 dsh 后生效。', 'Source updated to ' + String(job.detail.toSha || '').slice(0, 8) + '; restart dsh to activate it.')
+                : L('已更新到 v' + (job.detail.toVersion || '') + '，重启 dsh 后生效。', 'Updated to v' + (job.detail.toVersion || '') + '; restart dsh to activate it.'))) : null,
+          note ? h(Alert, { bad: !!note.bad }, note.text) : null,
+          h('div', { className: 'wb-actions', style: { marginTop: '12px' } },
+            isSource
+              ? h(Btn, { primary: true, disabled: jobRunning || checking, onClick: () => void handleApply() }, jobRunning ? L('更新中…', 'Updating…') : L('更新源码到最新 main', 'Update source to latest main'))
+              : (hasUpdate ? h(Btn, { primary: true, disabled: jobRunning || checking, onClick: () => void handleApply() }, jobRunning ? L('更新中…', 'Updating…') : L('一键更新到 ' + String(latest.tag || ''), 'Update to ' + String(latest.tag || ''))) : null),
+            h(Btn, { disabled: checking || jobRunning, onClick: () => void handleCheck() }, checking ? L('检查中…', 'Checking…') : L('立即检查', 'Check now')),
+            latest && latest.url ? h('a', { className: 'wb-btn is-sm', href: latest.url, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('查看 Release', 'View release')) : null,
+            (!isSource && hasUpdate && latest && latest.assetUrl) ? h('a', { className: 'wb-btn is-sm', href: latest.assetUrl, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('下载 tgz', 'Download tgz')) : null),
+          h('label', { className: 'wb-check', style: { marginTop: '10px' } },
             h('input', { type: 'checkbox', checked: notify, onChange: (e) => toggleNotify(e.target.checked) }),
             L('有新 Release 时在概览页顶部提示', 'Show a notice on Overview when a new release is available')),
-          loading && !data ? h(Loading, { text: L('正在检查最新 Release…', 'Checking the latest release…') }) : null,
-          loadError && !data ? h(Alert, { bad: true }, String(loadError)) : null,
-          data ? h('div', { style: { marginTop: '8px' } },
-            h(Row, { label: L('当前版本', 'Current version') }, h('span', { className: 'mono' }, currentVersion ? 'v' + currentVersion : '—')),
-            latest ? h(Fragment, null,
-              h(Row, { label: L('最新 Release', 'Latest release') },
-                h('span', { className: 'wb-value' },
-                  h('span', { className: 'mono' }, latest.tag || ''),
-                  ' ',
-                  h(Pill, { tone: hasUpdate ? 'warn' : 'ok', text: hasUpdate ? L('有新版本', 'Update available') : L('已是最新', 'Up to date') }))),
-              latest.publishedAt ? h(Row, { label: L('发布时间', 'Published') }, fmtTime(latest.publishedAt)) : null,
-              latest.notes ? h('div', { className: 'wb-inset', style: { marginTop: '6px', whiteSpace: 'pre-wrap', maxHeight: '180px', overflow: 'auto', fontSize: '12px' } },
-                h(Raw, { text: String(latest.notes) })) : null) : null,
-            data.error ? h(Alert, { bad: !data.ok || !!data.stale }, L('检查更新失败：', 'Check failed: ') + String(data.error)) : null,
-            data.checkedAt ? h('p', { className: 'wb-note' }, L('上次检查：', 'Last checked: ') + fmtTime(data.checkedAt)) : null) : null,
-          h('div', { className: 'wb-actions', style: { marginTop: '10px' } },
-            h(Btn, { sm: true, disabled: checking, onClick: () => void handleCheck() }, checking ? L('检查中…', 'Checking…') : L('立即检查', 'Check now')),
-            latest && latest.url ? h('a', { className: 'wb-btn is-sm', href: latest.url, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('查看 Release', 'View release')) : null,
-            latest && latest.assetUrl ? h('a', { className: 'wb-btn is-sm', href: latest.assetUrl, target: '_blank', rel: 'noreferrer noopener', style: { textDecoration: 'none' } }, L('下载 tgz', 'Download tgz')) : null)),
-        note ? h(Alert, { bad: !!note.bad }, note.text) : null,
-        h(Card, { title: L('如何升级', 'How to upgrade') },
           h('p', { className: 'wb-note' },
-            L('升级由 dsh 的插件机制完成：在终端执行下面的命令重新安装（即升级到最新 Release），完成后重启 dsh。',
-              'Upgrades are handled by dsh plugin management: run the command below to reinstall (upgrading to the latest release), then restart dsh.')),
+            isSource
+              ? L('当前是源码检出目录：一键更新会对仓库 main 执行 git fetch + 快进合并（不会覆盖本地未提交改动；分叉时拒绝），与控制台的「一键更新」同一套逻辑。完成后需重启 dsh 加载新插件代码。',
+                'This is a source checkout: one-click update runs git fetch + fast-forward on main (refuses dirty trees or diverged branches), the same logic as the console updater. Restart dsh afterwards to load the new plugin code.')
+              : L('一键更新会从 GitHub Release 下载并校验更新包，先备份当前版本再写入（保留 .env / .state.json / 日志与用量账本）；中途失败自动回滚。写完后重启 dsh 即可加载新版本。',
+                'One-click update downloads and verifies the GitHub Release package, backs up the current version, then writes the new files (keeping .env / .state.json / logs / usage ledger); failures roll back automatically. Restart dsh afterwards to load the new version.'))),
+        latest ? h(Card, { title: L('更新说明 ' + String(latest.tag || ''), 'Release notes ' + String(latest.tag || '')) },
+          latest.notes
+            ? h('div', { className: 'wb-inset wb-update-notes' }, h(Raw, { text: String(latest.notes) }))
+            : h('p', { className: 'wb-note', style: { marginTop: 0 } }, L('该 Release 没有填写说明。', 'This release has no notes.'))) : null,
+        h(Card, { title: L('更新记录与回滚', 'Update history & rollback') },
+          (statusInfo && Array.isArray(statusInfo.history) && statusInfo.history.length)
+            ? h('div', { className: 'wb-update-history' },
+              statusInfo.history.slice(0, 6).map((entry) => h('div', { key: entry.id, className: 'wb-update-hrow' },
+                h('div', { className: 'wb-update-hmain' },
+                  h(Pill, { tone: entry.status === 'done' ? 'ok' : 'bad', text: jobLabel(entry) }),
+                  h('span', { className: 'wb-update-hver mono' }, entryVersion(entry))),
+                h('div', { className: 'wb-update-hside' },
+                  h('span', { className: 'wb-update-htime' }, fmtTime(entry.finishedAt || entry.at)),
+                  entry.rollbackable ? h(Btn, { sm: true, disabled: jobRunning, onClick: () => void handleRollback(entry.id) }, L('回滚', 'Roll back')) : null))))
+            : h('p', { className: 'wb-note', style: { marginTop: 0 } }, L('还没有更新记录。', 'No updates yet.'))),
+        h('details', { className: 'wb-update-manual' },
+          h('summary', null, L('手动升级（备用）', 'Manual upgrade (fallback)')),
+          h('p', { className: 'wb-note', style: { marginTop: 0 } }, L('一键更新不可用时，可在终端重新安装插件，完成后重启 dsh：', 'If one-click update is unavailable, reinstall from a terminal and restart dsh:')),
           h('div', { className: 'wb-code-row' },
             h('code', { className: 'mono' }, h(Raw, { text: upgradeCommand })),
             h(Btn, { sm: true, onClick: () => copyCommand(upgradeCommand, 'gh') }, copied === 'gh' ? L('已复制', 'Copied') : L('复制命令', 'Copy command'))),
@@ -12004,10 +12171,7 @@ const probeOne = async (id) => {
               L('或下载 Release 附带的 tgz 后本地安装：', 'Or download the tgz attached to the release and install locally:')),
             h('div', { className: 'wb-code-row' },
               h('code', { className: 'mono' }, h(Raw, { text: tgzCommand })),
-              h(Btn, { sm: true, onClick: () => copyCommand(tgzCommand, 'tgz') }, copied === 'tgz' ? L('已复制', 'Copied') : L('复制命令', 'Copy command')))) : null,
-          h('p', { className: 'wb-note', style: { marginTop: '8px' } },
-            L('提示：控制台与托盘的「一键更新」针对源码检出目录（git fetch main）；插件本体升级请走上面的 Release 方式，升级后重启 dsh 才能加载新的插件宿主代码。',
-              'Note: "Update now" in the console/tray targets a source checkout (git fetch main). Upgrade the plugin itself via the release method above, then restart dsh to load the new plugin host code.'))));
+              h(Btn, { sm: true, onClick: () => copyCommand(tgzCommand, 'tgz') }, copied === 'tgz' ? L('已复制', 'Copied') : L('复制命令', 'Copy command')))) : null));
     }
 
     function WorkBuddyPanel() {
@@ -12500,6 +12664,24 @@ const probeOne = async (id) => {
       const extra = (props && props.className) || '';
       return h0('img', {
         className: ('wb-rail-brand-icon ' + extra).trim(),
+        src: WORKBUDDY_ICON_URL,
+        width: size,
+        height: size,
+        alt: '',
+        'aria-hidden': 'true',
+        style: { borderRadius: Math.round(size * 0.28) },
+      });
+    }
+
+    /**
+     * 设置侧栏分区图标：dsh 0.3+ 的 `settings.section.icon` 槽位按分区 id 匹配，
+     * 注册后导航里的默认齿轮就会换成品牌图标。旧版 dsh（0.2.x）没有这个槽位，
+     * 走 `installLegacySettingsNavIcon` 的 DOM 兜底。
+     */
+    function SettingsSectionIcon(props) {
+      const size = (props && props.size) || 16;
+      return h0('img', {
+        className: 'wb-settings-section-icon',
         src: WORKBUDDY_ICON_URL,
         width: size,
         height: size,
@@ -14308,6 +14490,50 @@ const probeOne = async (id) => {
         : null);
     }
     /**
+     * 旧版 dsh（0.2.x）的设置侧栏不认识 `settings.section.icon` 槽位，会给每个
+     * 分区画默认齿轮。这里观察 DOM，把标签为 WorkBuddy 的设置导航按钮里的齿轮
+     * 换成品牌图标；新版用原生槽位渲染时按钮里本来就是我们的 img，不会重复替换。
+     */
+    function installLegacySettingsNavIcon() {
+      if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') return () => {};
+      let scheduled = false;
+      const decorate = () => {
+        scheduled = false;
+        let buttons;
+        try { buttons = document.querySelectorAll('button'); } catch (e) { return; }
+        for (const btn of buttons) {
+          if (!btn || !btn.querySelector) continue;
+          if (btn.getAttribute('data-wb-brand-nav') === '1') continue;
+          if ((btn.textContent || '').trim() !== 'WorkBuddy') continue;
+          let svg;
+          try { svg = btn.querySelector(':scope > svg'); } catch (e) { svg = null; }
+          if (!svg) continue;
+          if (!btn.closest || !btn.closest('[role="dialog"]')) continue;
+          const img = document.createElement('img');
+          img.className = 'wb-settings-section-icon';
+          img.src = WORKBUDDY_ICON_URL;
+          img.width = 16;
+          img.height = 16;
+          img.alt = '';
+          img.setAttribute('aria-hidden', 'true');
+          img.style.borderRadius = '4px';
+          svg.replaceWith(img);
+          btn.setAttribute('data-wb-brand-nav', '1');
+        }
+      };
+      const schedule = () => {
+        if (scheduled) return;
+        scheduled = true;
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 30);
+        raf(decorate);
+      };
+      const observer = new MutationObserver(schedule);
+      try { observer.observe(document.body, { childList: true, subtree: true }); } catch (e) { return () => {}; }
+      decorate();
+      return () => { try { observer.disconnect(); } catch (e) { /* ignore */ } };
+    }
+
+    /**
      * 客户端插件入口：把一个设置页注册进 `settings.section`。
      *
      * 三条都跟核心插件（`dsh-client-ui-settings-models` 等）逐字对齐，别凭感觉改：
@@ -14465,6 +14691,30 @@ const probeOne = async (id) => {
           } catch (error) {
             try { console.warn('dsh-plugin-workbuddy: slot unavailable', name, error); } catch (e) { /* ignore */ }
           }
+        }
+
+        /*
+         * 设置侧栏分区图标：dsh 0.3+ 的 `settings.section.icon` 槽位（按 id 匹配）。
+         * 旧版宿主没有这个槽位，`inject` 不会触发；再用 DOM 兜底把默认齿轮换掉。
+         */
+        try {
+          const disposeIcon = slots.inject('settings.section.icon', () => {
+            try {
+              return slots.register({ name: 'settings.section.icon', id: 'workbuddy', order: 60 }, SettingsSectionIcon);
+            } catch (error) {
+              try { console.warn('dsh-plugin-workbuddy: settings icon registration failed', error); } catch (e) { /* ignore */ }
+              return () => {};
+            }
+          });
+          if (typeof disposeIcon === 'function') disposers.push(disposeIcon);
+        } catch (error) {
+          try { console.warn('dsh-plugin-workbuddy: settings icon slot unavailable', error); } catch (e) { /* ignore */ }
+        }
+        try {
+          const disposeLegacyIcon = installLegacySettingsNavIcon();
+          if (typeof disposeLegacyIcon === 'function') disposers.push(disposeLegacyIcon);
+        } catch (error) {
+          try { console.warn('dsh-plugin-workbuddy: legacy settings icon fallback failed', error); } catch (e) { /* ignore */ }
         }
         return () => {
           for (const dispose of disposers) {

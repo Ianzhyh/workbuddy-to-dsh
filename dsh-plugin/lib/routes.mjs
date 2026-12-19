@@ -135,6 +135,8 @@ export function createRouteTable(deps) {
   releaseUpdate = checkReleaseUpdate,
   /** 当前插件版本（package.json version；由 index.js 传入）。 */
   pluginVersion = '',
+  /** 插件自更新引擎（createPluginUpdater；测试可注入）。 */
+  pluginUpdate = null,
   readDefaultModel = () => null,
     saveDefaultModel = async () => { throw new Error('default model editing is unavailable'); },
     /** 用量上限快照：哪个账号的哪个模型触顶了（见 /workbuddy/limits）。 */
@@ -234,6 +236,57 @@ export function createRouteTable(deps) {
             hasUpdate: false,
             error: String(error?.message || error),
           });
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/workbuddy/update/status',
+      async handler(req, res) {
+        if (readOnly(req, res)) return;
+        if (!guard(req)) return sendJson(res, 403, { ok: false, error: 'missing x-workbuddy-panel header' });
+        if (!pluginUpdate || typeof pluginUpdate.status !== 'function') {
+          return sendJson(res, 200, { ok: false, error: '更新服务不可用' });
+        }
+        try {
+          sendJson(res, 200, pluginUpdate.status());
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/workbuddy/update/apply',
+      async handler(req, res) {
+        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: `${req.method} not allowed` });
+        if (!guard(req)) return sendJson(res, 403, { ok: false, error: 'missing x-workbuddy-panel header' });
+        if (!pluginUpdate || typeof pluginUpdate.startUpdate !== 'function') {
+          return sendJson(res, 503, { ok: false, error: '更新服务不可用' });
+        }
+        try {
+          const result = pluginUpdate.startUpdate();
+          sendJson(res, result.ok ? 200 : 409, result);
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: '/workbuddy/update/rollback',
+      async handler(req, res) {
+        if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: `${req.method} not allowed` });
+        if (!guard(req)) return sendJson(res, 403, { ok: false, error: 'missing x-workbuddy-panel header' });
+        if (!pluginUpdate || typeof pluginUpdate.startRollback !== 'function') {
+          return sendJson(res, 503, { ok: false, error: '更新服务不可用' });
+        }
+        try {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const result = pluginUpdate.startRollback(typeof body?.id === 'string' ? body.id : '');
+          sendJson(res, result.ok ? 200 : 409, result);
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: String(error?.message || error) });
         }
       },
     },
