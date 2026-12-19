@@ -35,6 +35,29 @@ $NodeExe     = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 if (-not $NodeExe) { $NodeExe = Join-Path $env:ProgramFiles 'nodejs\node.exe' }
 $Actions     = Join-Path $Root 'tools\tray-actions.mjs'
 $Launcher    = Join-Path $Root 'tools\launch-detached.mjs'
+
+# 托盘长期驻留会继承拉起时的环境快照：会话注入的 NODE_OPTIONS 可能指向客户端
+# 升级后已删除的版本化 shim，spawn 的 node 启动即失败且 stderr 被吞。调用 node
+# 前临时清掉 NODE_OPTIONS（代理变量保留：上游 curl 需要），调用后恢复；stderr
+# 写进 trace，不再用 2>$null 吞错。
+function Invoke-NodeClean {
+  param([string[]]$NodeArgs)
+  $savedNodeOptions = [Environment]::GetEnvironmentVariable('NODE_OPTIONS', 'Process')
+  Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+  Push-Location $Root
+  try {
+    $out = (& $NodeExe @NodeArgs 2>&1 | Out-String).Trim()
+    if ($out) { Write-TrayTrace ('node-helper: ' + $out.Substring(0, [Math]::Min(400, $out.Length))) }
+    return $out
+  } catch {
+    Write-TrayTrace ('node-helper threw: ' + $_.Exception.Message)
+    return ''
+  } finally {
+    Pop-Location
+    if ($null -eq $savedNodeOptions) { Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue }
+    else { $env:NODE_OPTIONS = $savedNodeOptions }
+  }
+}
 # 控制台 / 桥端口跟随 .env（DASHBOARD_PORT / WORKBUDDY_PORT），默认 8792 / 8790
 $DashboardPort = 8792
 $BridgePort    = 8790
@@ -212,8 +235,7 @@ function Get-PortOwner([int]$port) {
 
 function Start-Server {
   if (-not (Test-Server)) {
-    Push-Location $Root
-    try { & $NodeExe $Launcher | Out-Null } catch { } finally { Pop-Location }
+    [void](Invoke-NodeClean -NodeArgs @($Launcher))
   }
 }
 function Stop-Server {
@@ -243,20 +265,17 @@ function Show-Console {
         'WorkBuddy Bridge', 'OK', 'Warning')
       return
     }
-    Push-Location $Root
-    try { & $NodeExe $Actions open | Out-Null } catch { } finally { Pop-Location }
+    [void](Invoke-NodeClean -NodeArgs @($Actions, 'open'))
   }
 }
 function Show-Log {
-  Push-Location $Root
-  try { & $NodeExe $Actions log | Out-Null } catch { } finally { Pop-Location }
+  [void](Invoke-NodeClean -NodeArgs @($Actions, 'log'))
 }
 
 # ---------------- detect upstream updates (on demand, from tray) ----------------
 function Open-CommitUrl([string]$url) {
   if (-not $url) { return }
-  Push-Location $Root
-  try { & $NodeExe $Actions open-url $url | Out-Null } catch { } finally { Pop-Location }
+  [void](Invoke-NodeClean -NodeArgs @($Actions, 'open-url', $url))
 }
 function Check-Updates {
   $wasUp = Test-Server
@@ -268,12 +287,7 @@ function Check-Updates {
       'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
     return
   }
-  Push-Location $Root
-  try {
-    $raw = (& $NodeExe $Actions check-update 2>$null | Out-String).Trim()
-  } catch {
-    $raw = ''
-  } finally { Pop-Location }
+  $raw = Invoke-NodeClean -NodeArgs @($Actions, 'check-update')
   Write-TrayTrace ('check-update raw: ' + $raw)
 
   $info = $null
@@ -302,8 +316,7 @@ function Check-Updates {
     $ans = [System.Windows.Forms.MessageBox]::Show(
       $body, 'WorkBuddy Bridge · 发现新提交', 'YesNoCancel', 'Question')
     if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
-      Push-Location $Root
-      try { $updRaw = (& $NodeExe $Actions update 2>$null | Out-String).Trim() } catch { $updRaw = '' } finally { Pop-Location }
+      $updRaw = Invoke-NodeClean -NodeArgs @($Actions, 'update')
       Write-TrayTrace ('update raw: ' + $updRaw)
       $upd = $null
       if ($updRaw) { try { $upd = $updRaw | ConvertFrom-Json } catch { $upd = $null } }

@@ -46,7 +46,7 @@ const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
   windowsHide: true,
   stdio: ['ignore', outFd, errFd],
   // 重启是后台行为：不要再弹一个浏览器标签（页面自己会轮询到新进程后刷新）
-  env: { ...process.env, DASHBOARD_OPEN_BROWSER: '0' },
+  env: (() => { const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' }; delete e.NODE_OPTIONS; return e; })(),
 });
 child.on('error', () => { process.exitCode = 1; });
 child.unref();

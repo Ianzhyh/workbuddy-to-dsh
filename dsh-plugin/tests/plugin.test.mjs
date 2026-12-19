@@ -1414,6 +1414,7 @@ test('Windows 一键入口：启动.cmd 合并托盘模式（纯 ASCII、CRLF、
   assert.deepEqual([...ps1.subarray(0, 3)], [0xEF, 0xBB, 0xBF], 'tray-manager.ps1 必须保留 UTF-8 BOM（否则中文菜单乱码/解析失败）');
   const ps1Text = ps1.toString('utf8');
   assert.match(ps1Text, /Update-AutoStartItem/, '托盘开机自启必须是显式状态开关');
+  assert.match(ps1Text, /Invoke-NodeClean/, '托盘调 node 必须清理 NODE_OPTIONS 并记录 stderr（PR #40）');
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   for (const f of ['tools/tray-start.mjs', 'tools/restart-console.mjs', 'lib/autostart.mjs', 'lib/self-update.mjs', '启动.cmd']) {
     assert.ok(pkg.files.includes(f), `package.json files 白名单缺 ${f}`);
@@ -1421,6 +1422,51 @@ test('Windows 一键入口：启动.cmd 合并托盘模式（纯 ASCII、CRLF、
   assert.ok(!pkg.files.includes('dashboard/public/upstream-modal.js'), 'package.json files 不应再含已删除的 upstream-modal.js');
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
   assert.ok(readme.includes('启动.cmd') && readme.includes('设置'), 'README 必须说明合并后的 启动.cmd 与设置页');
+});
+
+test('tray-actions check-update：输出纯 ASCII JSON（避免 PS 5.1 按 GBK 解码破坏中文）', async () => {
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const srv = createServer((req, res) => {
+    if (req.url === '/api/upstream-commits/check') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        hasUpdate: true,
+        checkedAt: '2026-12-19T00:00:00Z',
+        commit: { sha: 'abc123', date: '2026-12-19T00:00:00Z', message: '修复中文乱码', url: 'https://example.invalid/x' },
+        disclaimer: '仅反映仓库变化，不代表本地功能落后。',
+      }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  try {
+    const root = join(PLUGIN_ROOT, '..');
+    const r = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(root, 'tools', 'tray-actions.mjs'), 'check-update'], {
+        cwd: root,
+        env: { ...process.env, DASHBOARD_PORT: String(port) },
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => { stdout += c; });
+      child.stderr.on('data', (c) => { stderr += c; });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok([...Buffer.from(r.stdout, 'utf8')].every((b) => b < 128), '输出必须是纯 ASCII（含 unicode 转义）');
+    const parsed = JSON.parse(r.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.commit.message, '修复中文乱码', '转义后仍能还原中文');
+    assert.match(parsed.disclaimer, /仅反映仓库变化/);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
 });
 
 test('快照与控制台路由：状态里带 console，写操作同样要面板头', async () => {

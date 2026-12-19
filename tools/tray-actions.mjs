@@ -39,6 +39,17 @@ const DASHBOARD_PORT = resolveDashboardPort();
 const URL = `http://127.0.0.1:${DASHBOARD_PORT}/`;
 const action = process.argv[2];
 
+/**
+ * 输出给托盘脚本解析的 JSON 必须**纯 ASCII**：Windows PowerShell 5.1 用系统
+ * ANSI 代码页（中文系统是 GBK）解码子进程 stdout，Node 直接输出的 UTF-8 中文
+ * 会变成乱码甚至破坏 JSON 引号。把非 ASCII 转成 \uXXXX 后，任何代码页下都是
+ * 合法 JSON，ConvertFrom-Json 会还原成正确中文。
+ */
+const asciiJson = (obj) => JSON.stringify(obj).replace(
+  /[\u007f-\uffff]/g,
+  (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
+);
+
 function chromeCandidates() {
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
@@ -88,10 +99,10 @@ if (action === 'open') {
       const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/check`, {
         method: 'POST',
         headers: { 'x-workbuddy-panel': '1' },
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(45000),
       });
       const body = await res.json().catch(() => ({}));
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: res.ok && body.ok !== false,
         hasUpdate: !!body.hasUpdate,
         commit: body.commit || null,
@@ -100,7 +111,7 @@ if (action === 'open') {
         disclaimer: body.disclaimer || '',
       }) + '\n');
     } catch (err) {
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: false, hasUpdate: false, commit: null,
         checkedAt: null, error: String(err.message || err), disclaimer: '',
       }) + '\n');
@@ -117,7 +128,7 @@ if (action === 'open') {
         signal: AbortSignal.timeout(180000),
       });
       const body = await res.json().catch(() => ({}));
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: res.ok && body.ok !== false,
         updated: !!body.updated,
         upToDate: !!body.upToDate,
@@ -125,7 +136,7 @@ if (action === 'open') {
         error: body.error || null,
       }) + '\n');
     } catch (err) {
-      process.stdout.write(JSON.stringify({
+      process.stdout.write(asciiJson({
         ok: false, updated: false, upToDate: false, to: null, error: String(err.message || err),
       }) + '\n');
     }

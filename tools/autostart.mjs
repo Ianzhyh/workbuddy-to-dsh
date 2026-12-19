@@ -17,12 +17,15 @@ import { fileURLToPath } from 'node:url';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const log = openSync(join(ROOT, 'dashboard', 'autostart.log'), 'a');
 
+const cleanEnv = { ...process.env };
+delete cleanEnv.NODE_OPTIONS; // 登录自启不应继承会话级 shim 路径
 for (const script of ['launch-detached.mjs', 'launch-tray.mjs']) {
   const child = spawn(process.execPath, [join(ROOT, 'tools', script)], {
     cwd: ROOT,
     detached: true,
     windowsHide: true,
     stdio: ['ignore', log, log],
+    env: cleanEnv,
   });
   child.on('error', () => { /* one failing launch must not block the other */ });
   child.unref();

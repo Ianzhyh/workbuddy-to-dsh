@@ -42,11 +42,14 @@ async function serverUp() {
 }
 
 function launch(script) {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_OPTIONS; // 不把会话注入的版本化 shim 带进常驻进程
   const child = spawn(process.execPath, [join(ROOT, 'tools', script)], {
     cwd: ROOT,
     detached: true,
     windowsHide: true,
     stdio: 'ignore',
+    env: cleanEnv,
   });
   child.on('error', () => { /* 启动失败由后续端口检查 / 日志暴露 */ });
   child.unref();
@@ -72,11 +75,14 @@ if (!alreadyRunning) {
 launch('launch-tray.mjs');
 
 // 打开控制台（与托盘「打开控制台」走同一个脚本）
+const openEnv = { ...process.env };
+delete openEnv.NODE_OPTIONS;
 spawnSync(process.execPath, [join(ROOT, 'tools', 'tray-actions.mjs'), 'open'], {
   cwd: ROOT,
   windowsHide: true,
   stdio: 'ignore',
   timeout: 8000,
+  env: openEnv,
 });
 
 console.log('');
