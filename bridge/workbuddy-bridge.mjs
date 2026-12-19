@@ -1590,6 +1590,13 @@ function wbVersionedInstallExes(base) {
  */
 function wbScanVersionedLayouts(seed, budget, depth = 2) {
   const found = [];
+  /*
+   * seed 自己就可能是安装根（如 `D:\WorkBuddy` 目录名命中关键词，直接被
+   * wbVersionedScanSeeds 选作 seed）。原实现只检查 seed 的子目录，于是
+   * `D:\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe` 会被跳过 —— 只剩名字通道
+   * 找到外层 launcher，取密钥时拿到 `activation-log launch …`（issue #36 同款症状）。
+   */
+  for (const h of wbVersionedInstallExes(seed)) found.push(h);
   const walk = (dir, level) => {
     if (level > depth || budget.dirs <= 0) return;
     let entries;

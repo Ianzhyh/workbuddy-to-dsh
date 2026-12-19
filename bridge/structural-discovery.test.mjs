@@ -135,3 +135,22 @@ test('每个盘用独立预算（共用会让后面的盘永远轮不到）', ()
     'bridge 结构通道必须每盘新建预算',
   );
 });
+
+test('结构扫描必须把 seed 自身也当作安装根（D:\\WorkBuddy 直接命中关键词的场景）', () => {
+  /*
+   * seed 既可能是 `App\WB` 这类父目录，也可能直接就是安装根（目录名含
+   * workbuddy，被 DIR_KEYWORD_RE 选入）。原实现只检查 seed 的子目录，
+   * `D:\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe` 永远扫不到 ——
+   * 只剩名字通道返回外层 launcher，取密钥得到 `activation-log launch …`。
+   */
+  const libSrc = readFileSync(join(ROOT, 'lib', 'find-workbuddy.mjs'), 'utf8');
+  const bridgeSrc = readFileSync(join(ROOT, 'bridge', 'workbuddy-bridge.mjs'), 'utf8');
+  const libFn = /function scanVersionedLayouts[\s\S]*?\n\}/u.exec(libSrc);
+  const bridgeFn = /function wbScanVersionedLayouts[\s\S]*?\n\}/u.exec(bridgeSrc);
+  assert.ok(libFn, '找不到 scanVersionedLayouts');
+  assert.ok(bridgeFn, '找不到 wbScanVersionedLayouts');
+  assert.match(libFn[0], /versionedInstallExes\(root\)/u,
+    'lib 的 scanVersionedLayouts 必须先检查 root 自身');
+  assert.match(bridgeFn[0], /wbVersionedInstallExes\(seed\)/u,
+    'bridge 的 wbScanVersionedLayouts 必须先检查 seed 自身');
+});

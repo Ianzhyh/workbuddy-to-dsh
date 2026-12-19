@@ -24,8 +24,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-/** 客户端 exe 的可能名字：国际版 / 国内版（WorkBuddyAI.exe）/ 旧名 CodeBuddy。 */
-const EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)\.exe$/i;
+/**
+ * 客户端 exe 的可能名字：国际版 / 国内版（WorkBuddyAI.exe）/ 旧名 CodeBuddy。
+ *
+ * `-app` 这一段是 WorkBuddy 5.12.3+ 的 Electron 主程序名（`WorkBuddy-app.exe`，
+ * 放在 `versions\<版本>\` 下）；外层同名 exe 只是 launcher。不认 `-app` 的话，
+ * 运行中进程的镜像路径这个最准的信号会被直接过滤掉（与 bridge 侧
+ * `WB_EXE_NAME_RE` 同步）。
+ */
+const EXE_NAME_RE = /^(?:workbuddy(?:\s*ai)?|codebuddy(?:\s*ai)?)(?:-app)?\.exe$/i;
 
 /** 目录名含这些词 → 该目录就是客户端安装目录（如 WorkbuddyInternational）。 */
 const DIR_KEYWORD_RE = /workbuddy|codebuddy/i;
@@ -134,6 +141,13 @@ function versionedInstallExes(base) {
  */
 function scanVersionedLayouts(root, { budget, depth = 3 }) {
   const found = [];
+  /*
+   * root 自己就可能是安装根（如 `D:\WorkBuddy` 目录名命中关键词，直接被
+   * versionedScanSeeds 选作 seed）。原实现只检查 root 的子目录，于是
+   * `D:\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe` 会被跳过 —— 只剩名字通道
+   * 找到外层 launcher，取密钥时拿到 `activation-log launch …`（issue #36 同款症状）。
+   */
+  for (const h of versionedInstallExes(root)) found.push(h);
   const walk = (dir, level) => {
     if (level > depth || budget.dirs <= 0) return;
     let entries;
@@ -591,10 +605,30 @@ export function extractExePathsFromSignals(signal) {
       if (!m) continue;
       const exe = m[1];
       if (EXE_NAME_RE.test(basename(exe))) {
-        push(exe);
+        /*
+         * 名字像客户端，但 5.12.3+ 下它可能是 launcher：先从它所在目录探
+         * versions\（有就优先用），没有才用它本身（与 bridge 侧
+         * wbExtractExePaths 同步）。
+         */
+        const versioned = [];
+        pushVersionedAppCandidates(dirname(exe), versioned);
+        if (versioned.length) {
+          for (const v of versioned) push(v);
+          push(exe); // launcher 留作退路
+        } else {
+          push(exe);
+        }
         continue;
       }
       // 卸载器/图标与客户端同目录：从目录里找本体
+      /*
+       * 卸载器 / 图标与客户端同目录，但 5.12.3+ 下同目录里的外层 exe 只是
+       * launcher，真正的 Electron 主程序在 `versions\<semver>\` 下。只走
+       * exeInDir 会漏掉 -app.exe，最后只拿到 launcher → `activation-log launch …`。
+       */
+      const versioned = [];
+      pushVersionedAppCandidates(dirname(exe), versioned);
+      for (const v of versioned) push(v);
       const hit = exeInDir(dirname(exe));
       if (hit) push(hit);
     }
