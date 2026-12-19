@@ -19,6 +19,44 @@
 
 ## [Unreleased]
 
+## [1.26.1] - 2026-12-19
+
+### Added
+
+- **更新体验（控制台 / 托盘 / 插件面板）全面强化**：
+  - **控制台 / 托盘（源码检出，跟踪 `main`）**：
+    - 更新前**预览**：`POST /api/upstream-commits/preview` 拉取并列出将带来的提交（sha / 日期 / 标题）、改动规模与能否快进；弹窗与设置页直接展示（最多 5 条 + 其余计数），脏工作区 / 分叉时明确拒绝。
+    - **异步更新任务**：`POST /api/upstream-commits/update` 立即返回 `started`，后台依次执行 preflight → fetching → merging → restarting-bridge → restarting-console 并写进度；`GET /api/upstream-commits/update/status` 返回当前 job、历史与能力；弹窗 / 设置页显示阶段文案 + 进度条，托盘更新不再阻塞 UI。
+    - **更新记录与回滚**：成功后写 `dashboard/.update-history.json`（gitignore）；新控制台经 `/api/version` 健康探测（pid 必须变化），启动失败自动 `git reset --hard` 回退并重新拉起旧版本（`rolled-back` / `failed`）；设置页展示最近记录并可手动「回滚到上一版本」（`POST /api/upstream-commits/rollback`，工作区脏 / 提交不存在时拒绝）。
+    - Windows git TLS 兼容：schannel 吊销检查失败（`CRYPT_E_NO_REVOCATION_CHECK` 等）时对固定 GitHub 远端重试一次跳过校验的 fetch。
+    - **控制台设置页签**（新 nav「设置」）：上游更新提醒开关、立即检查、查看提交、一键更新、当前上游提交状态、Windows「开机自动启动」开关（与托盘菜单写同一条 HKCU Run 值）；更新弹窗迁移为 React 组件（`UpstreamUpdateModal`，复用设计令牌与中英双语，受提醒开关控制）；托盘菜单优化（开机自启显式「已开启 ✓ / 未开启」、打开控制台加粗、启动气泡与结果提示更清楚）。
+  - **插件面板「更新」页（按 GitHub Releases）**：
+    - 按 Release 版本判断是否有新版本：解析 `releases.atom`（`curl --ssl-no-revoke`，不占 GitHub API 匿名限流），展示最新 Release tag / 发布时间 / 说明与资产链接，10 分钟内存缓存、`force` 强制刷新、失败回退上次结果并标 `stale`；概览页顶部新增新版本提示卡（受「新 Release 提醒」开关控制）；提醒偏好服务端持久化（`/api/upstream-commits/prefs`）。
+    - **面板内一键更新**（新增 `dsh-plugin/lib/plugin-update.mjs`）：识别三种安装形态 —— Release 插件包（`dsh-plugin-workbuddy-*.tgz`）、`github:` 根包（`workbuddy-to-dsh`，取对应 tag 的源码归档并按新 `package.json` 的 `files` 白名单过滤）、源码检出（`link:` / git 仓库，走 `lib/self-update.mjs` 的 `git fetch main` 快进）。
+    - 任务流水线：检查版本 → 下载（curl，带已下载字节 / 总大小 / 速度）→ 校验（包名、版本、`lib/index.js` 等必备文件、拒绝路径穿越）→ 备份被覆盖的旧文件并写 manifest → 逐文件原子替换（临时文件 + rename，Windows 占用重试；不原地写 pnpm 硬链接）→ 完成。运行期数据（`.env` / `.state.json` / 日志 / 用量账本）不会被删除；中途失败按 manifest 自动回滚；保留最近 3 份备份，可在更新记录里手动回滚到上一版本。
+    - 状态与历史落盘在运行期数据目录 `<WORKBUDDY_DATA_DIR>/plugin-updates/`（默认 `~/.workbuddy-bridge/plugin-updates`，pnpm 重装不丢）；`status` 暴露运行中版本 vs 磁盘版本与 `restartRequired`（提示"重启 dsh 生效"）。
+    - 路由：`GET /workbuddy/update/status`（要求 `x-workbuddy-panel` 头）、`POST /workbuddy/update/apply`、`POST /workbuddy/update/rollback`（单飞，进行中返回 409 busy）。
+    - 更新页 UI：当前版本 → 最新 Release 对照 + 状态胶囊、模式徽章（插件包 / GitHub 根包 / 源码检出）、主按钮「一键更新到 vX.Y.Z」或「更新源码到最新 main」、阶段进度条与下载速率、失败 / 自动回滚 / 需重启提示、更新记录与「回滚」按钮；旧的手动升级命令折叠为「手动升级（备用）」。
+- **品牌图标**：复用托盘字形 + 深色圆角底（`#1d1d1f`）生成 favicon、控制台侧栏与插件面板图标；并**高清化**：按官方 1024 图标字形重建同款单色母版，`favicon.png` 64→512、`favicon.ico` 与 `tools/workbuddy-tray.ico` 扩到 16–256 九档、插件内联图标 64→256（并同步 `dashboard/public` 与 `vendor`）。
+- **设置侧栏品牌图标**：注册 dsh 0.3+ 的 `settings.section.icon` 槽位（`id: 'workbuddy'`），把设置导航里的默认齿轮换成品牌图标；旧版 dsh（0.2.x 无该槽位）用 `MutationObserver` 做 DOM 兜底，新版原生渲染时不会重复替换。
+- **Windows 托盘 / 启动**：`启动.cmd` 合并为托盘模式一体化入口（静默起控制台 + 托盘并打开控制台）；新增 `tools/tray-start.mjs`（等 `/api/version` 就绪再拉起托盘、单实例互斥、输出人话提示）；托盘启动气泡提示；删除 `启动托盘.cmd`。
+- **Windows 一键更新（PR #40）**：吸收一键更新进度窗口与可靠性修复（`tray-actions` 输出纯 ASCII JSON 防 GBK 乱码、调用 node 前清理 `NODE_OPTIONS` 等）；主线一键更新仍采用 git 快进 + React 弹窗 / 设置页。
+
+### Changed
+
+- `启动.cmd` 改为托盘模式一体化入口；`package.json` files 白名单 / README 同步。
+- 插件面板 `apply()` 增补 `settings.section.icon` 槽位注册；`apply()` 装配测试的 HTTP 路由清单 33→36。
+
+### Fixed
+
+- **CI / 测试**：`reconcileAccountPin` 取钥不可用时只在加密信封场景跳过校正（明文登录文件照常做账号钉住校正，修三平台 CI 红）；`autostart` 用例改平台无关断言；新增 `lib/vendor-sync.test.mjs`，`npm run test:lib` 即校验 `vendor/` 同步。
+- **控制台**：重新挂上上游更新提醒弹窗（`web/index.html` 模板补回脚本标签，`web/vite.config.ts` 构建时插回外链脚本，并把 bundle / 弹窗注入点改为替换最后一个 `</body>`）。
+- **托盘**：中文 JSON 输出转义、过期 `NODE_OPTIONS` 清理、启动等待端口就绪。
+
+### Tests
+
+- 新增 `lib/autostart.test.mjs`、`lib/self-update.test.mjs`（preview / rollback 临时 git 仓库用例）、`dsh-plugin/tests/release-update.test.mjs`、`dsh-plugin/tests/plugin-update.test.mjs`（11 例：布局识别、tar.gz 解析 / 长路径 / 白名单 / 非法路径、plugin 与 bundle 一键更新及失败自动回滚、手动回滚、源码更新 / 回滚、单飞、路由鉴权与参数转发、unchanged / added 文件语义）；`plugin.test.mjs` 更新路由清单与更新页 / 图标槽位静态断言；`panel-render.mjs` 校验 `settings.section.icon` 注册；`panel-i18n.mjs` 覆盖 11 个标签页。
+
 ## [1.26.0] - 2026-12-18
 
 ### Changed

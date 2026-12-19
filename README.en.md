@@ -141,8 +141,14 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
    a manual "Roll back to previous version" action, and automatic rollback if the new
    console fails to start. (Console/tray updates track commits on `main` for source
    checkouts; the plugin panel's **Update** tab checks GitHub **Releases** instead —
-   current plugin version vs the latest release tag, with release notes, tgz download and
-   a copyable upgrade command; restart dsh after upgrading.)
+   current plugin version vs the latest release tag, and updates in place with one
+   click: it downloads and verifies the release package (or the tag source archive for
+   `github:` bundle installs), backs up the files it replaces, atomically writes the new
+   ones while keeping `.env` / `.state.json` / logs / the usage ledger, and shows
+   download speed plus a staged progress bar; failures roll back automatically, and the
+   update history keeps a manual "Roll back" action. Source checkouts fast-forward `main`
+   via git. Restart dsh afterwards to load the new plugin host code; the old manual
+   upgrade commands stay under "Manual upgrade (fallback)".)
 3. Open the **Client setup** tab for one-click client configuration or Base URL & token:
    - OpenAI-compatible: `http://127.0.0.1:8790/v1`
    - Anthropic: `http://127.0.0.1:8790` (no `/v1`)

@@ -201,7 +201,7 @@ dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 
 # 方式二：release 附件（tgz 安装包，无构建、无需 allowBuilds 授权）
 #   从 GitHub Releases 下载 dsh-plugin-workbuddy-<版本>.tgz 后：
-dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.26.0.tgz
+dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.26.1.tgz
 
 # 方式三：从源码（插件在 dsh-plugin/ 子目录，接第 1 步的 git clone）
 dsh plugin --profile desktop add workbuddy-to-dsh/dsh-plugin
@@ -308,7 +308,7 @@ node tools/backup.mjs          # --restore <目录> --yes 恢复
   - 「设置」页可开关「发现新提交时弹窗提醒」；弹窗和设置页都支持 **一键更新**（后台 `git fetch` + 快进合并，自动重启控制台与桥并刷新页面，不跳转 GitHub）；本地有未提交改动或分支分叉时会拒绝并说明原因
   - 更新前会先**预览**本次将带来的提交列表与改动规模；更新过程有阶段与进度条（检查工作区 → 拉取 → 合并 → 重启桥 → 重启控制台）；完成后写入「更新记录」
   - 新版本控制台启动失败会自动**回退**到更新前的版本并拉起旧版；「设置」页的更新记录里也可以手动「回滚到上一版本」（工作区有未提交改动时拒绝）
-  - **两条更新口径**：控制台弹窗 / 托盘 / 设置页看的是仓库 `main` 最新提交，一键更新针对源码检出目录（`git fetch` + 快进）；**插件面板的「更新」页按 GitHub Releases 检查插件新版本**（当前插件版本 vs 最新 Release `vX.Y.Z`），展示 Release 说明与 tgz 下载链接、可复制升级命令（`dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh`），升级后需重启 dsh 加载新的插件宿主代码
+  - **两条更新口径**：控制台弹窗 / 托盘 / 设置页看的是仓库 `main` 最新提交，一键更新针对源码检出目录（`git fetch` + 快进）；**插件面板的「更新」页按 GitHub Releases 检查插件新版本**（当前插件版本 vs 最新 Release `vX.Y.Z`），并支持**面板内一键更新**：自动下载并校验更新包（Release tgz；`github:` 根包安装取对应 tag 的源码归档）→ 备份将被替换的文件 → 原子写入（保留 `.env` / `.state.json` / 日志与用量账本），带下载速度与阶段进度条；中途失败自动回滚，更新记录里可手动「回滚」到上一版本；源码检出（`link:` / git 仓库）则走 `git fetch main` 快进；写完后重启 dsh 加载新的插件宿主代码（旧的手动升级命令折叠在「手动升级（备用）」里）
 
 > 日志：`dashboard/server.log`、`dashboard/server.err.log`、`dashboard/tray.log`、`dashboard/tray.trace.log`。
 
