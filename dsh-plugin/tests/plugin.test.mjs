@@ -1384,6 +1384,15 @@ test('控制台真产物：React 更新弹窗 + 设置板块，不再依赖外�
   const built = readFileSync(join(root, 'dashboard', 'public', 'index.html'), 'utf8');
   assert.ok(!built.includes('/upstream-modal.js'), '构建产物不应再加载已删除的 upstream-modal.js');
   assert.equal((built.match(/<\/body>/gi) || []).length, 1, '构建产物里 </body> 出现了多次（内联脚本可能被塞进注释/字符串）');
+  // 品牌图标：复用托盘图标字形生成 favicon（网页标签页 + 侧栏 + 插件设置页/右栏）
+  assert.match(built, /<link[^>]*rel="icon"[^>]*href="\/favicon\.ico"/, '构建产物缺少 favicon 引用');
+  assert.ok(existsSync(join(root, 'dashboard', 'public', 'favicon.ico')), '缺少 dashboard/public/favicon.ico');
+  assert.ok(existsSync(join(root, 'dashboard', 'public', 'favicon.png')), '缺少 dashboard/public/favicon.png');
+  const shell = readFileSync(join(root, 'web', 'src', 'components', 'layout', 'ConsoleShell.tsx'), 'utf8');
+  assert.match(shell, /src="\/favicon\.png"/, '控制台侧栏品牌区应显示图标');
+  const pluginClient = readFileSync(join(PLUGIN_ROOT, 'lib', 'client.js'), 'utf8');
+  assert.match(pluginClient, /WORKBUDDY_ICON_URL = 'data:image\/png;base64,/, '插件面板缺少内联品牌图标');
+  assert.match(pluginClient, /className: 'wb-brand-icon'/, '插件设置页标题应显示品牌图标');
   const modal = readFileSync(join(root, 'web', 'src', 'components', 'UpstreamUpdateModal.tsx'), 'utf8');
   assert.match(modal, /\/api\/upstream-commits/, '弹窗必须读取上游更新状态');
   assert.match(modal, /applyUpstreamUpdate/, '弹窗必须提供一键后台更新');

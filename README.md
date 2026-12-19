@@ -837,7 +837,7 @@ docs/                      架构、配置、排错、安全、接入链路审�
 
 | 贡献者 | 并入内容 |
 |---|---|
-| [@BOIEN227](https://github.com/BOIEN227) | PR #38：Windows 可选系统托盘、静默后台启动、开机自启与上游更新提醒（`tools/tray-*`、`dashboard/upstream-watch.mjs` 等）—— 主分支合并时补齐了打包白名单、测试与跨平台兼容性；PR #40：托盘中文 JSON 的编码转义与 `NODE_OPTIONS` 清理等修复（一键更新主线采用 git 快进方案 + React 弹窗/设置页） |
+| [@BOIEN227](https://github.com/BOIEN227) | PR #38：Windows 可选系统托盘、静默后台启动、开机自启与上游更新提醒（`tools/tray-*`、`dashboard/upstream-watch.mjs` 等）—— 主分支合并时补齐了打包白名单、测试与跨平台兼容性；托盘图标设计同时用于网页 favicon、控制台侧栏与插件面板图标；PR #40：托盘中文 JSON 的编码转义与 `NODE_OPTIONS` 清理等修复（一键更新主线采用 git 快进方案 + React 弹窗/设置页） |
 | [@CherishLJ](https://github.com/CherishLJ) | PR #22：企业/教育账号积分不再显示 0（改读企业配额接口，+406/−17）；并参与 PR #23 的企业配额链路加固 |
 | [@fanyinghao](https://github.com/fanyinghao) | PR #31：超过 64 字符的 MCP 工具名（三条协议入口的可逆别名，+416/−56）—— 让 Claude Code 经 LiteLLM 调 LoopForge 时不再因工具名超长被拒 |
 | [@lenychang520](https://github.com/lenychang520) | PR #2：`imageRequestPricing` / `imageRequestTarget` 补齐，修掉 compact 崩溃（+175/−2） |

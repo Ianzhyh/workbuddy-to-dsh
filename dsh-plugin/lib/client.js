@@ -36,6 +36,11 @@
       if (!React) throw new Error('dsh-plugin-workbuddy: react is not available in the client module table', { cause: error });
     }
     const h0 = React.createElement;
+    /*
+     * 品牌图标：复用托盘图标（tools/workbuddy-tray.ico）的字形 + 深色圆角底。
+     * 内联 data URL，插件面板不依赖宿主静态目录；设置页标题与右侧栏入口共用。
+     */
+    const WORKBUDDY_ICON_URL = 'data:image/png;base64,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';
     const { useState, useEffect, useCallback, useRef, useMemo, Fragment } = React;
     /** 界面上的来源名：不要把 `plugin` / `auto` 这种内部值直接甩给用户。 */
     const CREDENTIAL_SOURCE_LABELS = { auto: '自动', desktop: '桌面端', plugin: '插件登录', 'api-key': 'API Key' };
@@ -204,6 +209,9 @@ body.dark .wb-root,
   color-scheme: dark;
 }
 .wb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.wb-head-brand{display:flex;align-items:center;gap:10px;min-width:0}
+.wb-brand-icon{width:24px;height:24px;border-radius:7px;flex:none;display:block}
+.wb-rail-brand-icon{display:block;object-fit:contain;flex:none}
 .wb-lang{appearance:none;flex:none;border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb));border-radius:8px;padding:4px 9px;font:inherit;font-size:12px;font-weight:600;line-height:16px;min-width:34px;cursor:pointer;transition:background-color var(--wb-anim-fast),border-color var(--wb-anim-fast),color var(--wb-anim-fast),box-shadow var(--wb-anim-fast),opacity var(--wb-anim-fast),transform var(--wb-anim-fast)}
 .wb-lang:hover{background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14))}
 .wb-lang:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#6366f1);outline-offset:1px}
@@ -12071,15 +12079,17 @@ const probeOne = async (id) => {
 
       return h('div', { className: 'wb-root', ref: rootRef },
         h('div', { className: 'wb-head' },
-          h('div', null,
-            h('h3', { className: 'wb-title' }, 'WorkBuddy'),
-            /*
-             * **两段分开传**，不要先拼成一个字符串：它们各自在词条表里有条目，
-             * 拼起来之后整串查不到词条，结果是半英半中（控制台的提示条踩过同一个坑）。
-             */
-            h('p', { className: 'wb-sub' },
-              '插件负责引擎（原生模型路由、桥与控制台的启停），这里提供控制台的全部数据与操作；',
-              '两边共用同一个桥与同一份 .state.json，改哪边另一边的结果都一样。')),
+          h('div', { className: 'wb-head-brand' },
+            h('img', { className: 'wb-brand-icon', src: WORKBUDDY_ICON_URL, alt: '', 'aria-hidden': 'true' }),
+            h('div', null,
+              h('h3', { className: 'wb-title' }, 'WorkBuddy'),
+              /*
+               * **两段分开传**，不要先拼成一个字符串：它们各自在词条表里有条目，
+               * 拼起来之后整串查不到词条，结果是半英半中（控制台的提示条踩过同一个坑）。
+               */
+              h('p', { className: 'wb-sub' },
+                '插件负责引擎（原生模型路由、桥与控制台的启停），这里提供控制台的全部数据与操作；',
+                '两边共用同一个桥与同一份 .state.json，改哪边另一边的结果都一样。'))),
           h('div', { className: 'wb-actions' },
             status?.bridge?.state === 'running' ? h(Pill, { tone: 'ok', text: '桥运行中' })
               : status?.bridge?.state === 'unauthenticated' ? h(Pill, { tone: 'warn', text: '未登录' })
@@ -12345,19 +12355,16 @@ const probeOne = async (id) => {
      */
     function WorkBuddyRailGlyph(props) {
       const size = (props && props.size) || 22;
-      return h0('svg', {
-        className: props && props.className,
+      const extra = (props && props.className) || '';
+      return h0('img', {
+        className: ('wb-rail-brand-icon ' + extra).trim(),
+        src: WORKBUDDY_ICON_URL,
         width: size,
         height: size,
-        viewBox: '0 0 24 24',
-        fill: 'none',
-        stroke: 'currentColor',
-        strokeWidth: 1.7,
+        alt: '',
         'aria-hidden': 'true',
-      },
-      h0('circle', { cx: 12, cy: 12, r: 8.2, opacity: 0.42 }),
-      h0('path', { d: 'M12 3.8v2.6M12 17.6v2.6M3.8 12h2.6M17.6 12h2.6', strokeLinecap: 'round', opacity: 0.75 }),
-      h0('circle', { cx: 12, cy: 12, r: 3.4, fill: 'currentColor', stroke: 'none' }));
+        style: { borderRadius: Math.round(size * 0.28) },
+      });
     }
 
     /**

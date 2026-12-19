@@ -232,15 +232,23 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
     <div className="flex h-full flex-col">
       {/* Sidebar Title */}
       <div className="flex items-center justify-between px-4 pt-5 pb-4">
-        <div className="min-w-0">
-          <div className="text-[15.5px] font-semibold tracking-[-0.025em] leading-tight truncate" style={{ color: 'var(--text)' }}>
-            WorkBuddy
-          </div>
-          <div
-            className="mono mt-1 text-[10px] font-medium uppercase tracking-[0.07em] truncate"
-            style={{ color: 'var(--faint)' }}
-          >
-            {overview?.console?.version ? `LOCAL BRIDGE · v${overview.console.version}` : 'LOCAL BRIDGE'}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <img
+            src="/favicon.png"
+            alt=""
+            aria-hidden="true"
+            className="h-7 w-7 shrink-0 rounded-[7px]"
+          />
+          <div className="min-w-0">
+            <div className="text-[15.5px] font-semibold tracking-[-0.025em] leading-tight truncate" style={{ color: 'var(--text)' }}>
+              WorkBuddy
+            </div>
+            <div
+              className="mono mt-1 text-[10px] font-medium uppercase tracking-[0.07em] truncate"
+              style={{ color: 'var(--faint)' }}
+            >
+              {overview?.console?.version ? `LOCAL BRIDGE · v${overview.console.version}` : 'LOCAL BRIDGE'}
+            </div>
           </div>
         </div>
         {mobile && (

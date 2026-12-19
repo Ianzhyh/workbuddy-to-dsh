@@ -36,6 +36,8 @@
     "dashboard/README.md",
     "dashboard/public/index.html",
     "dashboard/public/style.css",
+    "dashboard/public/favicon.ico",
+    "dashboard/public/favicon.png",
     "tools/tray-manager.ps1",
     "tools/workbuddy-tray.ico",
     "tools/tray-actions.mjs",

@@ -211,7 +211,7 @@ export async function runSelfUpdate(root, { run = spawn, exists = existsSync, ti
 
 /**
  * 回滚到指定提交（仅本地已存在、且工作区干净的 fast rollback；保留未跟踪文件）。
- * @returns {Promise<{ok:boolean, updated?:boolean, from?:string, to?:string, sha?:string, error?:string}>}
+ * @returns {Promise<{ok:boolean, updated?:boolean, upToDate?:boolean, from?:string, to?:string, sha?:string, error?:string}>}
  */
 export async function runSelfRollback(root, sha, { run = spawn, exists = existsSync, timeoutMs = 60000, onStage = null } = {}) {
   const report = (stage, progress, detail = {}) => {
