@@ -438,7 +438,9 @@ export async function rollbackManifest(manifest, backupDir, { onProgress = () =>
       }
       await atomicWrite(dest, data);
     } else if (f.action === 'added') {
-      try { await unlink(dest); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+      // 父路径可能是文件（安装包里多出新目录而旧目录同名文件）：POSIX 返回 ENOTDIR，
+      // Windows 返回 ENOENT —— 两者都表示"本来就不存在，无需删除"。
+      try { await unlink(dest); } catch (error) { if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error; }
     }
     done += 1;
     try { onProgress(done, total); } catch { /* ignore */ }
