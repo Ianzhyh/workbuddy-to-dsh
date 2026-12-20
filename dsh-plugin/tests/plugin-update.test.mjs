@@ -1029,6 +1029,77 @@ test('跨进程下载锁：死进程遗留锁可回收，活锁未释放时超�
   assert.equal(existsSync(lockFile), false, '释放后锁文件必须被删除');
 });
 
+test('跨进程下载锁：pid 存活但心跳过期（pid 被复用）可回收且更新不写坏缓存；持有中心跳持续刷新', async (t) => {
+  // ── ① 锁原语：活 pid + 心跳过期 61s + 旧启动标识 → 必须立即回收
+  const root = tempDir(t, 'lock-pid-reuse');
+  const dir = join(root, 'cache-dir');
+  const lockFile = `${dir}.lock`;
+  mkdirSync(root, { recursive: true });
+  writeFileSync(lockFile, JSON.stringify({
+    pid: process.pid,
+    startedAt: Date.now() - 24 * 3600_000,
+    heartbeatAt: Date.now() - 61_000,
+    at: Date.now() - 61_000,
+    token: 'reused-pid-old-owner',
+  }), 'utf8');
+  const t0 = Date.now();
+  const taken = await acquireDownloadLock(dir, { timeoutMs: 500, pollMs: 10, heartbeatMs: 30 });
+  assert.ok(Date.now() - t0 < 250, `心跳过期锁应立刻回收（实际等 ${Date.now() - t0}ms）`);
+  const first = JSON.parse(readFileSync(lockFile, 'utf8'));
+  assert.equal(first.pid, process.pid, '锁文件必须写入持有者 pid');
+  assert.ok(Number.isFinite(first.startedAt), '锁文件必须写入进程启动标识 startedAt');
+  assert.ok(Number.isFinite(first.heartbeatAt), '锁文件必须写入心跳时间 heartbeatAt');
+  assert.notEqual(first.token, 'reused-pid-old-owner', '回收后必须由新持有者写新 token');
+  await new Promise((r) => setTimeout(r, 90));
+  const second = JSON.parse(readFileSync(lockFile, 'utf8'));
+  assert.ok(second.heartbeatAt > first.heartbeatAt, '持有期间必须持续刷新心跳');
+  // 正常持有期间，第二个等待者仍被串行挡住直到超时
+  await assert.rejects(
+    acquireDownloadLock(dir, { timeoutMs: 80, pollMs: 10 }),
+    /另一个更新进程正在下载同一版本|等待超时/,
+  );
+  taken.release();
+  assert.equal(existsSync(lockFile), false, '释放后锁文件必须删除');
+
+  // ── ② 真实更新器：目标缓存目录上有“活 pid + 过期心跳”的锁时能回收并完成更新，不写坏产物
+  const stateDir = join(root, 'state');
+  const pluginDir = join(root, 'plugin');
+  writePkg(pluginDir, { name: 'dsh-plugin-workbuddy', version: '1.0.0' }, {
+    'lib/index.js': '// index 1.0.0\n',
+    'lib/client.js': '// client 1.0.0\n',
+    'cordis.patch.yml': 'plugins: []\n',
+  });
+  const url = 'https://example.invalid/dsh-plugin-workbuddy-2.0.0.tgz';
+  const tgz = makeTgz(PLUGIN_FILES('2.0.0'));
+  const asset = 'dsh-plugin-workbuddy-2.0.0.tgz';
+  const cacheDir = downloadCacheDir(join(stateDir, 'tmp'), { url, version: '2.0.0', assetName: asset });
+  mkdirSync(join(stateDir, 'tmp', 'downloads'), { recursive: true });
+  writeFileSync(`${cacheDir}.lock`, JSON.stringify({
+    pid: process.pid,
+    startedAt: Date.now() - 24 * 3600_000,
+    heartbeatAt: Date.now() - 61_000,
+    at: Date.now() - 61_000,
+    token: 'reused-before-update',
+  }), 'utf8');
+  const updater = createPluginUpdater({
+    pluginDir, currentVersion: '1.0.0', stateDir, cleanupIntervalMs: 0,
+    releaseUpdate: async () => ({
+      ok: true, currentVersion: '1.0.0', hasUpdate: true,
+      latest: { tag: 'v2.0.0', version: '2.0.0', assetName: asset, assetUrl: url, checksumUrl: `${url}.sha256`, notes: '', url: '' },
+    }),
+    fetchChecksum: async () => ({ found: true, sha256: sha256Hex(tgz) }),
+    download: async (_u, dest) => { writeFileSync(dest, tgz); return { bytes: tgz.length, total: tgz.length }; },
+    log: () => {},
+  });
+  t.after(() => updater.stopCleanup?.());
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'done', `回收过期心跳锁后更新应完成：${job.error}`);
+  assert.equal(JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version, '2.0.0');
+  assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// index 2.0.0\n');
+  assert.equal(existsSync(`${cacheDir}.lock`), false, '更新成功后不应残留锁文件');
+});
+
 test('断点续传缓存清理：周期性自动触发，不依赖开始更新；不删其它进程正在锁定的目录', async (t) => {
   const root = tempDir(t, 'resume-periodic');
   const stateDir = join(root, 'state');

@@ -279,3 +279,14 @@
   - 新增 `plugin-update.test.mjs` 用例「周期清理定时器可由 stopCleanup 停掉：插件卸载后不再触发清理」：25ms 周期先成功清理过期目录，`stopCleanup()` 后再造过期目录等待 150ms（≥6 个周期）仍在，证明定时器已清掉、不再触发清理。
   - `limit-anchors.test.mjs` 增加 `fmtQuotaAge` 中英相对时间断言。
 - 验证：`npm run test:plugin` **488 通过 / 0 失败 / 1 跳过**（总 489）；`npm run panel:i18n` 全部通过；eslint 通过。 | ✅ 完成 |
+
+### 5. 跨进程下载锁 pid 复用防护（启动标识 + 心跳）
+
+- **锁文件字段（`dsh-plugin/lib/plugin-update.mjs`）**：由 `{pid, at, token}` 升级为 `{pid, startedAt, heartbeatAt, at, token}`：`pid` 持有者进程号；`startedAt = Math.round(Date.now() - process.uptime()*1000)` 本进程启动标识（模块加载时固定）；`heartbeatAt` 心跳时间；保留 `at` 兼容旧锁文件解析；`token` 每次获取随机。
+- **持有者判定（不只看 pid 是否存在）**：`lockRecord()` 在以下任一情况判失效并回收：① `heartbeatAt`（旧锁回退 `at`）超过 **60 秒**未更新；② pid 不存在；③ pid 与当前进程相同但 `startedAt` 与当前进程启动标识不同（同 pid 新旧进程/启动标识不匹配）。清理逻辑 `isDownloadCacheLocked()` 共用同一判定，心跳过期的锁不再保护缓存目录。
+- **心跳刷新**：持锁期间每 **15 秒**刷新一次心跳（`heartbeatMs` 可测试覆盖；定时器 `unref` 不拖住进程）；刷新前先校验锁内 token 仍是自己的，若锁已被回收换主则停止心跳、绝不覆盖别人的锁；`release()` 先停心跳再按 token 校验删除。
+- **测试（`dsh-plugin/tests/plugin-update.test.mjs`）**：新增「跨进程下载锁：pid 存活但心跳过期（pid 被复用）可回收且更新不写坏缓存；持有中心跳持续刷新」：
+  1. 预置 `pid=process.pid`（活进程）、`startedAt` 为旧启动标识、`heartbeatAt=now-61s` 的锁；`acquireDownloadLock` 在 `<250ms` 内回收成功；校验新锁含 `pid/startedAt/heartbeatAt/token`；等待 90ms（heartbeatMs=30）后 `heartbeatAt` 增大；正常持有期间第二个等待者在 80ms 超时被拒（仍串行）；
+  2. 在真实更新器目标缓存目录预置同款“活 pid + 过期心跳”旧锁，运行 `createPluginUpdater` 完成 1.0.0→2.0.0 更新：`status=done`、安装内容一致、无 `.lock` 残留（证明能回收且不写坏缓存）；
+  3. 既有「跨进程续传文件锁」仍通过：`maxActiveGets=1、totalGets=2` 不退化；「死进程遗留锁可回收」也通过。
+- 验证：`npm run test:plugin` **489 通过 / 0 失败 / 1 跳过**（总 490）；eslint 通过；零新增依赖。 | ✅ 完成 |

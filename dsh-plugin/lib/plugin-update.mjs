@@ -45,7 +45,11 @@ const BACKUP_KEEP = 3;
 export const DOWNLOAD_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DOWNLOAD_CACHE_MAX_ENTRIES = 5;
 const DOWNLOAD_CACHE_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const DOWNLOAD_LOCK_STALE_MS = 15 * 60 * 1000;
+/** 锁心跳超过 60 秒未更新即视为失效（包括 pid 被无关进程复用的情况）。 */
+const DOWNLOAD_LOCK_STALE_MS = 60 * 1000;
+const DOWNLOAD_LOCK_HEARTBEAT_MS = 15 * 1000;
+/** 本进程启动标识（墙钟毫秒，模块加载时固定）：用于区分同一 pid 的新旧进程。 */
+const PROCESS_START_MARK = Math.round(Date.now() - process.uptime() * 1000);
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 function pidAlive(pid) {
@@ -59,6 +63,23 @@ function pidAlive(pid) {
   }
 }
 
+/**
+ * 判断锁文件是否已失效：
+ *   ① 心跳（heartbeatAt，兼容旧字段 at）超过 60 秒未更新 → 失效；
+ *   ② pid 不存在 → 失效；
+ *   ③ 同一 pid 但启动标识不同 → 这是 pid 被新进程复用的旧锁，失效。
+ */
+function lockRecord(raw, nowMs) {
+  const hb = Number(raw?.heartbeatAt ?? raw?.at);
+  const pid = Number(raw?.pid);
+  return {
+    stale: !Number.isFinite(hb) || nowMs - hb > DOWNLOAD_LOCK_STALE_MS
+      || !pidAlive(pid)
+      || (pid === process.pid && raw?.startedAt != null && Number(raw.startedAt) !== PROCESS_START_MARK),
+    heartbeatAt: Number.isFinite(hb) ? hb : 0,
+  };
+}
+
 /** 某个下载缓存目录当前是否被有效跨进程锁保护（供清理逻辑跳过）。 */
 function isDownloadCacheLocked(dir, now = Date.now()) {
   const lockFile = `${resolve(String(dir || ''))}.lock`;
@@ -67,25 +88,33 @@ function isDownloadCacheLocked(dir, now = Date.now()) {
   if (!st.isFile()) return false;
   try {
     const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
-    const at = Number(raw?.at);
-    const when = Number.isFinite(at) ? at : st.mtimeMs;
-    if (pidAlive(raw?.pid) && now - when <= DOWNLOAD_LOCK_STALE_MS && now >= when - 60_000) return true;
+    const rec = lockRecord(raw, now);
+    return !rec.stale && now >= rec.heartbeatAt - 60_000;
   } catch {
-    // 刚创建、内容还没写完的锁文件：给一个很短的新鲜窗口
-    if (now - st.mtimeMs <= 2_000) return true;
+    // 刚创建/心跳更新瞬间读到半截：mtime 在失效率窗口内仍按持锁处理
+    return now - st.mtimeMs <= DOWNLOAD_LOCK_STALE_MS;
   }
-  return false;
 }
+
+const lockPayload = (token, nowMs) => JSON.stringify({
+  pid: process.pid,
+  startedAt: PROCESS_START_MARK,
+  heartbeatAt: nowMs,
+  at: nowMs,
+  token,
+});
 
 /**
  * 同一缓存目录（URL + 版本 + 资产名）的跨进程下载锁。
- * 用 `wx` 原子创建锁文件；等待方轮询直到前一个进程释放；进程崩溃留下的死 pid
- * 锁会立即回收，超时则失败而不是并发写同一个 archive.bin。
- * @returns {Promise<{lockFile: string, release: () => void}>}
+ * 锁文件写入 pid、进程启动标识、心跳时间与随机 token；持有期间定时刷新心跳；
+ * 等待方轮询直到释放；心跳超过 60 秒（含 pid 被无关进程复用）或 pid 已不存在
+ * 即回收，超时则失败而不是并发写同一个 archive.bin。
+ * @returns {Promise<{lockFile: string, release: () => void, touch: () => void}>}
  */
 export async function acquireDownloadLock(cacheDir, {
   timeoutMs = 10 * 60 * 1000,
   pollMs = 75,
+  heartbeatMs = DOWNLOAD_LOCK_HEARTBEAT_MS,
   now = () => Date.now(),
 } = {}) {
   const lockFile = `${resolve(String(cacheDir || ''))}.lock`;
@@ -96,13 +125,32 @@ export async function acquireDownloadLock(cacheDir, {
     try {
       const fd = openSync(lockFile, 'wx');
       try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now(), token }), 'utf8');
+        writeFileSync(fd, lockPayload(token, now()), 'utf8');
       } finally {
         closeSync(fd);
       }
+      let timer = null;
+      let released = false;
+      const touch = () => {
+        if (released) return;
+        try {
+          const cur = JSON.parse(readFileSync(lockFile, 'utf8'));
+          // 锁已被回收并换了主人：停止心跳，绝不覆盖别人的锁
+          if (cur?.token !== token) { if (timer) { clearInterval(timer); timer = null; } return; }
+          writeFileSync(lockFile, lockPayload(token, now()), 'utf8');
+        } catch { /* 锁文件暂时读不到：下一轮再试，release 时按 token 清理 */ }
+      };
+      const every = Number(heartbeatMs);
+      if (Number.isFinite(every) && every > 0) {
+        timer = setInterval(touch, Math.max(10, every));
+        timer.unref?.();
+      }
       return {
         lockFile,
+        touch,
         release() {
+          released = true;
+          if (timer) { clearInterval(timer); timer = null; }
           try {
             const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
             if (raw?.token === token) unlinkSync(lockFile);
@@ -114,13 +162,11 @@ export async function acquireDownloadLock(cacheDir, {
       let stale = false;
       try {
         const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
-        const at = Number(raw?.at);
-        const age = now() - (Number.isFinite(at) ? at : 0);
-        if (!pidAlive(raw?.pid) || !Number.isFinite(age) || age > DOWNLOAD_LOCK_STALE_MS) stale = true;
+        stale = lockRecord(raw, now()).stale;
       } catch {
         try {
           const st = statSync(lockFile);
-          if (now() - st.mtimeMs > 2_000) stale = true;
+          if (now() - st.mtimeMs > DOWNLOAD_LOCK_STALE_MS) stale = true;
         } catch { continue; }
       }
       if (stale) {
