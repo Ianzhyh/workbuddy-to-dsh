@@ -1,19 +1,19 @@
 # 死代码候选清单（自动扫描，供人工确认）
 
-生成时间：2026-12-20T02:22:06.430Z
-扫描范围：514 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 377 个。
+生成时间：2026-12-20T02:24:38.083Z
+扫描范围：494 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 357 个。
 
 > 限制：文本/标识符级扫描。动态字符串拼接、反射调用、外部运行时按约定消费（非包入口）可能误报。
 > 程序不会自动删除任何东西；请按分节确认后再分批删。
 
 ## 汇总
 
-- deadFiles: 17
+- deadFiles: 0
 - unusedExports: 9
 - internalOnlyExports: 57
-- testOrDocOnlyExports: 115
+- testOrDocOnlyExports: 117
 - duplicateExportNames: 64
-- duplicateFunctionGroups: 26
+- duplicateFunctionGroups: 20
 - duplicateFileGroups: 0
 - allowlistedFiles: 1
 - allowlistedExports: 0
@@ -21,23 +21,7 @@
 
 ## 1. 无引用文件候选
 
-- `tools/cua-bridge.mjs`（539 行 / 17569 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/audit-ux.mjs`（229 行 / 11937 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/codex-mcp-tools-probe/probe.mjs`（427 行 / 24481 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-arrow-shot.mjs`（53 行 / 2211 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-codex-standalone-websearch.mjs`（98 行 / 4228 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-extra-test.mjs`（53 行 / 2086 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-overflow.mjs`（71 行 / 3143 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-sub-clamp.mjs`（96 行 / 4417 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/probe-token-perm.mjs`（39 行 / 1668 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/shot-bridge-down.mjs`（79 行 / 4361 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-auto-checkin.mjs`（150 行 / 6759 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-bridge-catalog.mjs`（202 行 / 8202 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-bridge-usage.mjs`（304 行 / 14172 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-no-redundant-checkin.mjs`（141 行 / 5530 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-probe-lastrun.mjs`（184 行 / 7470 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r11-checkin-console.mjs`（257 行 / 10927 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-sync.mjs`（44 行 / 1717 B）— 无相对 import、无路径提及、非入口/脚本/测试
+（无）
 
 ## 2. 完全无引用导出
 
@@ -100,12 +84,12 @@
 - `lib/dsh.mjs:716` `mergeSettings` — 同文件引用 1 次（same: L840），无外部引用
 - `lib/find-dsh.mjs:153` `scanForDshRuntime` — 同文件引用 1 次（same: L284），无外部引用
 - `lib/find-dsh.mjs:283` `dshRuntimeCandidates` — 同文件引用 1 次（same: L295），无外部引用
+- `lib/find-workbuddy.mjs:358` `scanForWorkBuddyExe` — 同文件引用 2 次（same: L427, L483），无外部引用
 - `tools/dev/api-shape.mjs:36` `CAPTURED_ROUTES` — 同文件引用 2 次（same: L138, L317），无外部引用
 - `tools/dev/api-shape.mjs:105` `captureRoute` — 同文件引用 1 次（same: L140），无外部引用
 - `tools/dev/api-shape.mjs:135` `captureAll` — 同文件引用 2 次（same: L305, L315），无外部引用
 - `tools/dev/api-shape.mjs:228` `validateBody` — 同文件引用 2 次（same: L285, L293），无外部引用
 - `tools/dev/bridge-ports.mjs:122` `isPortFree` — 同文件引用 1 次（same: L110），无外部引用
-- `tools/dev/codex-mcp-tools-probe/mcp-core.mjs:12` `TOOLS` — 同文件引用 1 次（same: L46），无外部引用
 - `tools/dev/contrast-scan.mjs:46` `CONTROL_SELECTOR` — 同文件引用 1 次（same: L60），无外部引用
 - `tools/dev/fixtures.mjs:203` `overviewFixture` — 同文件引用 1 次（same: L831），无外部引用
 - `tools/dev/ui-harness.mjs:290` `fetchStubSource` — 同文件引用 1 次（same: L696），无外部引用
@@ -206,6 +190,8 @@
 - [仅测试引用] `lib/find-dsh.mjs:256` `probeDshFromSystemSignals` — same: L296; test: lib/find-dsh.test.mjs:88
 - [仅测试引用] `lib/find-workbuddy.mjs:396` `macAppExeCandidates` — same: L281, L470; test: lib/find-workbuddy.test.mjs:20, lib/find-workbuddy.test.mjs:225
 - [仅测试引用] `lib/find-workbuddy.mjs:409` `macAppDirs` — same: L281; test: lib/find-workbuddy.test.mjs:19, lib/find-workbuddy.test.mjs:224
+- [仅测试引用] `lib/find-workbuddy.mjs:432` `staticWorkBuddyExeCandidates` — same: L483, L743; test: bridge/structural-discovery.test.mjs:64, bridge/workbuddy-layout.test.mjs:54, bridge/workbuddy-layout.test.mjs:78, bridge/workbuddy-layout.test.mjs:100, bridge/workbuddy-layout.test.mjs:123
+- [仅测试引用] `lib/find-workbuddy.mjs:607` `extractExePathsFromSignals` — same: L542; test: lib/find-workbuddy.test.mjs:16, lib/find-workbuddy.test.mjs:44, lib/find-workbuddy.test.mjs:66, lib/find-workbuddy.test.mjs:77, lib/find-workbuddy.test.mjs:78
 - [仅测试引用] `lib/limits.mjs:31` `LIMIT_HISTORY_MAX_AGE_MS` — same: L199; test: lib/limits.test.mjs:35, lib/limits.test.mjs:146
 - [仅测试引用] `lib/limits.mjs:37` `withinResetRange` — same: L71, L77; test: lib/limits.test.mjs:34, lib/limits.test.mjs:236
 - [仅测试引用] `lib/limits.mjs:83` `limitHistoryKey` — same: L183, L222, L293; test: lib/limits.test.mjs:30, lib/limits.test.mjs:116, lib/limits.test.mjs:135, lib/limits.test.mjs:141, lib/limits.test.mjs:144
@@ -303,15 +289,10 @@
 - (~11 行，hash ac7d960f98d0df12)：`bridge/workbuddy-bridge.mjs:1437` `wbListDirs`、`lib/find-dsh.mjs:82` `listDirs`、`lib/find-workbuddy.mjs:232` `listDirs`
 - (~10 行，hash 5795f0df899ab71f)：`dashboard/upstream-watch.mjs:60` `decodeXml`、`dsh-plugin/lib/release-update.mjs:22` `decodeXml`
 - (~10 行，hash c70eb50748731074)：`dsh-plugin/scripts/verify-standalone.mjs:56` `copyTree`、`tools/backup.mjs:42` `copyTree`
-- (~9 行，hash 00e46783fb9b2d13)：`tools/dev/probe-codex-ctxlen-mapping.mjs:17` `readBridgeToken`、`tools/dev/probe-codex-standalone-websearch.mjs:45` `readBridgeToken`
 - (~9 行，hash 48c73d6af96a9bbe)：`tools/dev/probe-codex-image-crash-repro.mjs:19` `readBridgeToken`、`tools/dev/probe-codex-responses-image.mjs:25` `readBridgeToken`、`tools/dev/probe-codex-tool-image-cost.mjs:25` `readBridgeToken`
 - (~9 行，hash 4c8906e345833d4a)：`web/src/context/ConsoleContext.tsx:144` `withViewTransition`、`web/src/lib/i18n.tsx:102` `withViewTransition`
 - (~7 行，hash 462b0b750c571405)：`bridge/workbuddy-bridge.mjs:3689` `archiveFileHash`、`dsh-plugin/lib/bridge.mjs:28` `bridgeBuildHash`
 - (~7 行，hash 0c1b6e9c587bcb8e)：`dsh-plugin/lib/import/scan.mjs:171` `abortReason`、`dsh-plugin/lib/import/worker-client.mjs:27` `abortError`
-- (~6 行，hash 3c45ddd7d56754ba)：`tools/dev/test-probe-lastrun.mjs:28` `restore`、`tools/dev/test-r11-checkin-console.mjs:28` `restore`
-- (~5 行，hash de137d4f6818c340)：`tools/dev/probe-bridge-edges.mjs:86` `cleanup`、`tools/dev/test-auto-checkin.mjs:99` `cleanup`
-- (~5 行，hash 269ffa4c24458c5b)：`tools/dev/test-auto-checkin.mjs:35` `send`、`tools/dev/test-no-redundant-checkin.mjs:40` `send`
-- (~5 行，hash 925d365355ec009c)：`tools/dev/test-bridge-catalog.mjs:77` `cleanup`、`tools/dev/test-bridge-checkin.mjs:66` `cleanup`、`tools/dev/test-bridge-usage.mjs:55` `cleanup`
 - (~4 行，hash 8ee387ee9586599d)：`bridge/workbuddy-bridge.mjs:1936` `wbPowershellPath`、`lib/desktop-safe-switch.mjs:62` `powershellExe`、`lib/find-dsh.mjs:197` `powershellPath`、`lib/find-workbuddy.mjs:554` `powershellPath`
 - (~4 行，hash 4ed7b60e8d8b3f4b)：`dsh-plugin/lib/client.js:4193` `localDayStart`、`web/src/lib/api.ts:288` `localDayStart`
 - (~4 行，hash 0f161a5a5de56f1d)：`dsh-plugin/scripts/verify-github-install.mjs:35` `check`、`dsh-plugin/scripts/verify-standalone.mjs:31` `check`
@@ -322,7 +303,6 @@
 - (~2 行，hash 1ca94b70957ce8f5)：`tools/dev/contrast-scan.mjs:53` `lum`、`tools/dev/test-solid-contrast.mjs:50` `lum`、`tools/dev/test-status-not-color-only.mjs:58` `lum`
 - (~2 行，hash 834e0c6ed47979b9)：`tools/dev/contrast-scan.mjs:55` `ratio`、`tools/dev/test-solid-contrast.mjs:52` `ratio`、`tools/dev/test-status-not-color-only.mjs:60` `ratio`
 - (~1 行，hash d6615c7e6fa8e6ef)：`tools/dev/audit-clients-panel.mjs:35` `f`、`tools/dev/test-clients-panel.mjs:47` `f`
-- (~1 行，hash b3cf478e636eb9b5)：`tools/dev/test-bridge-checkin.mjs:43` `send`、`tools/dev/test-r11-checkin-console.mjs:52` `send`
 - (~1 行，hash 575b6b48a3500fd8)：`tools/dev/test-r11-checkin-ui.mjs:61` `setFix`、`tools/dev/test-r3-alerts.mjs:74` `setFix`
 
 ## 7. 内容完全相同的文件
