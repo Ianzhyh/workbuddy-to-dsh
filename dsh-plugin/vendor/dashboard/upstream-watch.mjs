@@ -13,7 +13,7 @@
  * - 用系统 curl 取回：Windows 下加 --ssl-no-revoke 绕开 schannel 证书吊销检查
  *   （Node fetch 在部分本机报 UNABLE_TO_VERIFY_LEAF_SIGNATURE）；Linux/macOS 直接用 curl。
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -156,6 +156,23 @@ export function parseLsRemoteMain(stdout) {
   return m ? m[1].toLowerCase() : '';
 }
 
+/**
+ * 本地 HEAD 是否已经包含某个上游提交（用于修正过期基准：
+ * 本地手动拉过/做过提交，但 `.upstream-state.json` 还停在旧 sha 时会误报有新提交）。
+ */
+export function localContainsCommit(root, sha, { run = spawnSync } = {}) {
+  const target = String(sha || '').toLowerCase();
+  if (!root || !/^[0-9a-f]{40}$/.test(target)) return false;
+  try {
+    const r = run('git', ['merge-base', '--is-ancestor', target, 'HEAD'], {
+      cwd: root, windowsHide: true, timeout: 5000, stdio: 'ignore',
+    });
+    return r?.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** 取官方仓库 main 的 commit Atom feed（无 API 限流、无需凭据），返回提交列表。 */
 function fetchFeedViaCurl() {
   return new Promise((resolve, reject) => {
@@ -295,10 +312,20 @@ async function runCheck() {
         console.log(`[upstream-watch] 已记录上游基准提交 ${commit.sha.slice(0, 8)}（首次运行不提示）`);
       } else if (state.lastSeenSha !== commit.sha) {
         const picked = selectNewCommits(commits, state.lastSeenSha);
-        cache.hasUpdate = picked.commits.length > 0;
-        cache.commits = picked.commits;
-        cache.commitsTruncated = picked.truncated;
-        console.log(`[upstream-watch] 发现上游新提交 ${picked.commits.length}${picked.truncated ? '+' : ''} 个（最新 ${commit.sha.slice(0, 8)}）`);
+        if (picked.commits.length > 0 && localContainsCommit(ROOT, commit.sha)) {
+          // 本地 HEAD 已经包含上游最新提交（手动拉过/本地领先但基准过期）：
+          // 直接把基准推进到最新，避免托盘/弹窗反复误报“有新提交”。
+          writeState({ lastSeenSha: commit.sha, lastSeenAt: cache.checkedAt });
+          cache.hasUpdate = false;
+          cache.commits = [];
+          cache.commitsTruncated = false;
+          console.log(`[upstream-watch] 本地已包含上游最新提交 ${commit.sha.slice(0, 8)}，自动推进检测基准`);
+        } else {
+          cache.hasUpdate = picked.commits.length > 0;
+          cache.commits = picked.commits;
+          cache.commitsTruncated = picked.truncated;
+          console.log(`[upstream-watch] 发现上游新提交 ${picked.commits.length}${picked.truncated ? '+' : ''} 个（最新 ${commit.sha.slice(0, 8)}）`);
+        }
       } else {
         cache.hasUpdate = false;
         cache.commits = [];

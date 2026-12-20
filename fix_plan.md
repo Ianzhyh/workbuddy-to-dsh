@@ -494,3 +494,9 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - 直接执行新 `diagnose()`：`profile bundles` 为 `ok`，detail=`9 个，缺失 0 个（3 个随安装提供） · DSH 0.3.0-rc.4`，summary 为 `fail:0, warn:1, ok:11`（红条消失）。
   - 托盘提交列表上限由 5 条同步为 10 条（与网页弹窗一致；8 条会全部展示，超过 10 条才在脚注说明剩余数量）。
   - 需要用户在托盘右键「退出托盘」后重新双击 `启动.cmd`，并在托盘「服务状态 → 重启服务」或重启控制台，新逻辑才会生效；本轮不改动用户运行中的进程。 | ✅ 说明完成 |
+
+### 14. 主动收尾：过期检测基准自动推进（避免托盘再次误报“发现 8 个新提交”）
+
+- **主动发现的问题**：即使网页弹窗已能识别“本地已包含上游最新提交”并 ack，托盘「检测更新」直接走 `/api/upstream-commits/check`，只比较 Atom feed 与旧 `.upstream-state.json` 基准；本机 `HEAD` 已包含 `origin/main`（领先 49、落后 0），旧基准 `6b990e54` 会让新托盘仍然弹出“发现 8 个新提交”的假提醒。
+- **修复**：`dashboard/upstream-watch.mjs` 新增 `localContainsCommit(root, sha)`（`git merge-base --is-ancestor <sha> HEAD`，5s 超时、非 git/无对象返回 false）；`runCheck()` 在发现基准 sha 变化但 `localContainsCommit(ROOT, 最新 sha)` 为真时，直接把 `.upstream-state.json` 基准推进到最新并清空 `hasUpdate/commits`，日志打印“本地已包含上游最新提交 …，自动推进检测基准”。真正落后或分叉时照旧报告新提交/列表。
+- **先红后绿**：`lib/upstream-watch.test.mjs` 新增 `localContainsCommit` 用例（覆盖 true/不存在/非法 sha/git 抛错）；改前导入失败红，改后 `lib/upstream-watch.test.mjs` 7/7 通过；eslint 通过；vendor 已同步。 | ✅ 完成 |
