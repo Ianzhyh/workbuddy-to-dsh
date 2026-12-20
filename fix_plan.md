@@ -557,3 +557,11 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - 迁移中产品缺陷修复后重点回归逐项通过：`test-r2-catalog`、`test-r6-detail`、`test-transitions`、`test-ui-kit`、`test-text-spacing`、`test-r8-details`、`test-connect-panel`、`test-clients-panel`。
 - 本轮第二次自查补强（#42）：真实 SDK 隔离桥复测发现未设版本 env 时 UA 回退 5.9.3；已通过 SDK 同源 `cli/product.json` + `cli/package.json` 反推 `desktopIdentity` 修复并加单测/集成测；`test:bridge` 471/471 通过；设备令牌子进程环境变量白名单收紧。
 - **v1.27.0 发版门禁（2026-12-20）**：`npm run release:check` 全绿（含 vendor:check / check:pack / check:types / lint / test:lib 395 / test:bridge 471 / test:plugin 490 tests 489 pass 1 skip / verify:standalone / verify:github / release:drill）；`npm run panel:check` 通过并重出 docs 插件面板截图；`lib/env-doctor.test.mjs` 3/3 通过、`node tools/doctor.mjs --env` 显示 .env 干净；`npm run test:ui` 45/45 通过。
+
+## 19. v1.27.0 发布与线上验证记录（2026-12-20 追加）
+
+- 版本：`1.27.0`（5 处版本号 + CHANGELOG `[1.27.0] - 2026-12-20` + docs 截图经 `panel:check` 重出）；release commit `64ed266`。
+- 打包：`npm run pack:plugin` → `dsh-plugin/dsh-plugin-workbuddy-1.27.0.tgz`（1562770 字节，105 文件），sidecar sha256 `be177b3460a26eb4015a293d7ecbece093fc977edf388f7592d573e22d3d3948`（与 `release:drill` 验过的哈希一致）。
+- 发布：`git push origin main`（57 个本地提交，含此前冻结未推提交）、`git push origin v1.27.0`、`gh release create v1.27.0` 上传 tgz + sha256，Release 非 draft/prerelease：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.27.0
+- 线上验证：`node tools/dev/verify-release.mjs v1.27.0 --refresh` 通过——线上资产可下载、sidecar 与 tgz SHA256 一致、与本地打包逐字节一致、包内 105 文件关键 17 项齐全且 README/client.js/vendor 与仓库一致。
+- 回复：已回复 Discussion #42（https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/42#discussioncomment-20570638），说明定性（非 #515 并发刷新，而是 CN 客户端形态/设备校验）、改动、本地实证（真机 SDK 1274 字符 `v3:` token + 官方 UA）、未用真实 CN 账号发 chat 的诚实边界，并请报告者升级后复测。
