@@ -83,7 +83,7 @@ export const CheckinPanel: React.FC = () => {
         if (tot.failed > 0) parts.push(t(`失败 ${tot.failed} 个`, `${tot.failed} failed`));
         const summary = parts.length ? parts.join(' · ') : t('本机所有账号今天都已处理过', 'All accounts handled');
         setMsg(`${t('全部领取：', 'Claimed for all: ')}${summary}`, tot.failed > 0 ? 'err' : 'good');
-        await Promise.all([loadCheckinAccounts(), loadCheckin(), loadOverview()]);
+        await Promise.all([loadCheckinAccounts(), loadCheckin({ refresh: true }), loadOverview()]);
       } else {
         setMsg(t('全部领取失败：', 'Claim-for-all failed: ') + (r.error || ''), 'err');
       }

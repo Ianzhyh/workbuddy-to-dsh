@@ -129,7 +129,7 @@ export interface ConsoleContextValue {
   loadLimits: (opts?: { refresh?: boolean }) => Promise<boolean>;
   loadUsage: (opts?: { days?: number; gran?: 'day' | 'week' | 'hour'; force?: boolean }) => Promise<void>;
   loadRequests: (limitOverride?: number) => Promise<void>;
-  loadCheckin: () => Promise<void>;
+  loadCheckin: (opts?: { refresh?: boolean }) => Promise<void>;
   loadCheckinAccounts: () => Promise<void>;
   loadDiag: () => Promise<void>;
   loadClients: () => Promise<void>;
@@ -369,8 +369,15 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // ── Loaders ────────────────────────────────────────────────────────────────
   const loadCheckin = useCallback(
-    singleFlight(async () => {
-      const d = await api<CheckinResponse>('/api/checkin');
+    singleFlight(async (opts?: { refresh?: boolean }) => {
+      const refresh = opts?.refresh === true;
+      // 普通 GET 只读服务端缓存，不触上游；只有显式刷新（?refresh=1）才要求最新状态。
+      let d = await api<CheckinResponse>(refresh ? '/api/checkin?refresh=1' : '/api/checkin');
+      // 冷启动/账号切换后服务端没有缓存：此时前端显式补一次刷新，避免面板空白；
+      // 之后普通 GET 都命中缓存，外部普通 GET 仍不会触上游。
+      if (!refresh && d && d.cacheMiss === true) {
+        d = await api<CheckinResponse>('/api/checkin?refresh=1');
+      }
       setCheckin(d);
       setCheckinStamp(fmtClock());
     }),
@@ -389,7 +396,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const acAt = d.bridge?.autoCheckin?.at;
       if (acAt != null) {
         if (seenAutoCheckinAtRef.current !== undefined && seenAutoCheckinAtRef.current !== acAt) {
-          void loadCheckin();
+          void loadCheckin({ refresh: true });
         }
         seenAutoCheckinAtRef.current = acAt;
       }
@@ -591,7 +598,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         loadDiag(),
         loadAccounts(),
         loadPluginLogin(),
-        loadCheckin(),
+        loadCheckin({ refresh: true }),
         loadCheckinAccounts(),
         loadLimits({ refresh: true }),
         loadUsage({ force: true }),
@@ -724,7 +731,7 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         lastIdentityKeyRef.current = key;
         setMsg(t('检测到账号或桥已切换，正在刷新…', 'Account or bridge change detected; refreshing…'));
-        await Promise.all([loadOverview(), loadModels(), loadAccounts(), loadPluginLogin(), loadCheckin()]);
+        await Promise.all([loadOverview(), loadModels(), loadAccounts(), loadPluginLogin(), loadCheckin({ refresh: true })]);
         setMsg(t(`已按新账号刷新（${fmtClock()}）`, `Refreshed for updated account (${fmtClock()})`), 'good');
       } finally {
         identityPollingRef.current = false;

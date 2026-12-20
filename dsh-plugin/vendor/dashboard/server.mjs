@@ -1540,6 +1540,14 @@ const CHECKIN_ACCOUNTS_TTL_MS = 15_000;
 let checkinAccountsCache = { at: 0, value: null };
 function invalidateCheckinAccountsCache() { checkinAccountsCache = { at: 0, value: null }; }
 
+/**
+ * 当前账号签到状态缓存：只由 `GET /api/checkin?refresh=1` 或 `POST /api/checkin`
+ * 写入；普通 `GET /api/checkin` 只读它，绝不触上游（防止 `<img src=/api/checkin>`
+ * 这类浏览行为或重复轮询产生上游副作用）。
+ */
+let checkinCache = { at: 0, value: null, uid: '' };
+function invalidateCheckinCache() { checkinCache = { at: 0, value: null, uid: '' }; }
+
 /** 首屏概览依赖的慢上游（配额/凭据）在启动时后台预热，避免首个页面请求等冷启动。 */
 async function warmOverviewCaches() {
   try { await credentialStatus(); } catch { /* 预热失败不影响后续请求 */ }
@@ -3692,16 +3700,45 @@ const server = createServer(async (req, res) => {
     }
 
     if (route === '/api/checkin') {
+      const isPost = req.method === 'POST';
+      const refresh = req.method === 'GET' && url.searchParams.get('refresh') === '1';
+      // 普通 GET：只读缓存 + 本地 /health / state，绝不触上游。
+      if (!isPost && !refresh) {
+        const health = await bridgeHealth(2000);
+        const local = checkinViewWithBridge(health.body?.autoCheckin);
+        const currentUid = String(health.body?.auth?.userId || '');
+        const accountChanged = Boolean(checkinCache.uid && currentUid && checkinCache.uid !== currentUid);
+        if (!checkinCache.value || accountChanged) {
+          sendJson(res, 200, {
+            ok: false,
+            cached: false,
+            cacheMiss: true,
+            error: accountChanged
+              ? '账号已切换，签到状态缓存已失效；请显式刷新（GET /api/checkin?refresh=1）'
+              : '尚无签到状态缓存；请显式刷新（GET /api/checkin?refresh=1）或 POST 签到',
+            status: null,
+            checkin: local,
+          });
+          return;
+        }
+        sendJson(res, 200, {
+          ...checkinCache.value,
+          cached: true,
+          cacheAt: checkinCache.at,
+          checkin: local,
+        });
+        return;
+      }
       try {
         // 注意别把这里命名成 res —— 那会遮蔽 HTTP 响应对象
         const upstream = await fetch(`${config.bridge.url}/v1/checkin`, {
-          method: req.method === 'POST' ? 'POST' : 'GET',
+          method: isPost ? 'POST' : 'GET',
           headers: { Authorization: `Bearer ${config.bridge.token}` },
           signal: AbortSignal.timeout(30000),
         });
         const body = await upstream.json().catch(() => ({ ok: false, error: `HTTP ${upstream.status}` }));
         // 领取成功后余额会变，缓存必须失效，否则页面还显示旧的积分
-        if (req.method === 'POST') {
+        if (isPost) {
           invalidateQuotaCache();
           invalidateCheckinAccountsCache();
           // 手动签到也记一笔：面板上的「上次尝试」要能区分自动 / 手动
@@ -3721,10 +3758,17 @@ const server = createServer(async (req, res) => {
         // autoCheckin 合并进来 —— 否则面板永远显示不出桥做过的事。
         // 这是本地 /health 调用（不打上游），代价可忽略。
         const health = await bridgeHealth(2000);
-        sendJson(res, upstream.ok ? 200 : upstream.status, {
-          ...body,
-          checkin: checkinViewWithBridge(health.body?.autoCheckin),
-        });
+        const local = checkinViewWithBridge(health.body?.autoCheckin);
+        const cacheable = upstream.ok && body && body.ok !== false;
+        if (cacheable) {
+          checkinCache = { at: Date.now(), value: { ...body }, uid: String(health.body?.auth?.userId || '') };
+        }
+        const payload = { ...body, checkin: local };
+        if (cacheable) {
+          payload.cached = false;
+          payload.cacheAt = checkinCache.at;
+        }
+        sendJson(res, upstream.ok ? 200 : upstream.status, payload);
       } catch (err) {
         sendJson(res, 502, { ok: false, error: String(err.message || err), checkin: readCheckinState() });
       }
@@ -3782,6 +3826,7 @@ const server = createServer(async (req, res) => {
             lastSource: 'manual',
           });
           invalidateCheckinAccountsCache();
+          invalidateCheckinCache();
         }
         if (!claim && upstream.ok && body && body.ok !== false) {
           checkinAccountsCache = { at: Date.now(), value: body };

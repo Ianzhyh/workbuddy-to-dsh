@@ -325,7 +325,7 @@ export const AccountsPanel: React.FC = () => {
       } else {
         setMsg(t('切换失败：', 'Switch failed: ') + (r.error || t('未知错误', 'unknown error')), 'err');
       }
-      await Promise.all([loadPluginLogin(), loadAccounts(), loadOverview(), loadDiag(), loadCheckin(), loadModels()]);
+      await Promise.all([loadPluginLogin(), loadAccounts(), loadOverview(), loadDiag(), loadCheckin({ refresh: true }), loadModels()]);
     } finally {
       setAcctBusy(false);
     }

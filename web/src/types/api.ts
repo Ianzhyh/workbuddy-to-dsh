@@ -532,6 +532,10 @@ export interface CheckinResponse {
   credit?: number;
   message?: string;
   error?: string;
+  /** 普通 GET 命中服务端缓存；POST / ?refresh=1 为 false；无缓存时为 cacheMiss */
+  cached?: boolean;
+  cacheAt?: number;
+  cacheMiss?: boolean;
   status?: {
     active?: boolean;
     todayCheckedIn?: boolean;
