@@ -171,6 +171,45 @@ test('安全：控制台拒绝外来 Origin、拒绝备份文件、带基础安�
     assert.equal(crossSitePage.status, 200, '外部链接打开控制台首页不应被误伤');
     await crossSitePage.text();
 
+    // ③c 旧浏览器形态（Mozilla UA + 外站 Referer，无 Sec-Fetch-Site/Origin/面板头）：
+    //     现代浏览器有 Sec-Fetch-Site 闸门；老浏览器没有，所以浏览器形态请求也必须
+    //     带自定义头，否则跨站简单 GET 仍能触发 /api/*（含会打上游的 /api/checkin）。
+    const legacyBrowserHeaders = {
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/70.0.3538.110 Safari/537.36',
+      referer: 'https://evil.example/attack.html',
+    };
+    for (const path of ['/api/overview', '/api/version', '/api/checkin', '/api/checkin/accounts']) {
+      const legacy = await fetch(`${base}${path}`, { headers: legacyBrowserHeaders });
+      assert.equal(legacy.status, 403, `旧浏览器形态访问 ${path} 必须 403`);
+      await legacy.text();
+    }
+    // 只有外站 Referer（无 Mozilla UA）也应被识别为浏览器形态
+    const refererOnly = await fetch(`${base}/api/overview`, { headers: { referer: 'https://evil.example/' } });
+    assert.equal(refererOnly.status, 403, '带外站 Referer 的 /api/* 请求必须 403');
+    await refererOnly.text();
+    // 控制台正常路径：同样的浏览器形态但带面板头 → 放行
+    for (const path of ['/api/overview', '/api/version']) {
+      const viaConsole = await fetch(`${base}${path}`, {
+        headers: { ...legacyBrowserHeaders, 'x-workbuddy-panel': '1' },
+      });
+      assert.equal(viaConsole.status, 200, `控制台正常路径（带面板头）访问 ${path} 不应被误伤`);
+      await viaConsole.text();
+    }
+    // curl / CLI 无浏览器特征、不带头仍可用
+    for (const ua of ['curl/8.5.0', '']) {
+      const headers = ua ? { 'user-agent': ua } : {};
+      for (const path of ['/api/overview', '/api/version']) {
+        const cli = await fetch(`${base}${path}`, { headers });
+        assert.equal(cli.status, 200, `CLI/curl（UA=${ua || '无'}）访问 ${path} 应保持可用`);
+        await cli.text();
+      }
+    }
+    // 插件正常路径：ConsoleSupervisor.fetchVersion 真实请求不能被误伤
+    const { ConsoleSupervisor } = await import('../lib/console.mjs');
+    const supervisor = new ConsoleSupervisor({ projectRoot: REPO, port });
+    const supVersion = await supervisor.fetchVersion();
+    assert.equal(supVersion?.ok, true, '插件的 /api/version 版本探测不能被误伤');
+
     // ④ 静态备份文件不得可下载
     const bak = await fetch(`${base}/index.html.bak`);
     assert.equal(bak.status, 404, '备份文件必须 404（不要把工作副本当发布物发出去）');

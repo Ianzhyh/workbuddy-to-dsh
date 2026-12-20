@@ -183,6 +183,26 @@ function hostAllowed(req) {
   return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
 }
 
+/**
+ * 这个请求是不是**浏览器形态**（可信浏览器会带 UA/Referer/Sec-Fetch-* / Client Hints）。
+ *
+ * 为什么光靠 `Sec-Fetch-Site` 不够：老浏览器不发 Sec-Fetch-*，而跨站简单 GET
+ * （`<img>`/`<script>`）既没有 Origin 也读不到响应，却能打到本机 `/api/*` 并触发
+ * 上游/本地副作用。对浏览器形态请求一律要求自定义头 `x-workbuddy-panel: 1`：
+ * 跨站要带自定义头必须先过 CORS 预检（本服务不应答预检），所以请求根本发不出来。
+ * curl / Node 脚本 / 插件探活不带这些头，保持现状不受影响。
+ */
+function browserShapedRequest(req) {
+  const h = req.headers;
+  if (/\bMozilla\//i.test(String(h['user-agent'] || ''))) return true;
+  if (h.referer || h.origin) return true;
+  // 注意别把 `sec-fetch-mode` 单独当浏览器特征：Node 的 fetch 默认就发 `sec-fetch-mode: cors`
+  // （实测 user-agent=node），用它判会把插件/脚本自己挡掉。
+  if (h['sec-fetch-site'] || h['sec-fetch-dest'] || h['sec-fetch-user']) return true;
+  if (h['sec-ch-ua']) return true;
+  return false;
+}
+
 // 控制台自身的版本信息（诊断报告要用）。读一次 package.json 就缓存，不每次请求都碰磁盘；
 // 文件缺失或损坏时降级为 '?'，绝不让 /api/overview 因为读不到版本而 500。
 const STARTED_AT = Date.now();
@@ -2062,12 +2082,15 @@ const server = createServer(async (req, res) => {
     const PANEL_ONLY_GET = new Set(['/api/connect', '/api/clients', '/api/diagnose', '/api/accounts', '/api/account/archive', '/api/account/safe-switch', '/api/limits', '/api/tps', '/api/import']);
     const needsPanel = !isRead
       || PANEL_ONLY_GET.has(route)
-      || (route === '/api/models' && url.searchParams.get('refresh') === '1');
+      || (route === '/api/models' && url.searchParams.get('refresh') === '1')
+      // 浏览器形态的 /api/* 一律要面板头：老浏览器没有 Sec-Fetch-Site，不能靠它兜底；
+      // curl / Node 探活不带浏览器特征，保持无头可用（见 browserShapedRequest）。
+      || (route.startsWith('/api/') && browserShapedRequest(req));
     if (needsPanel && !panelHeader) {
       return sendJson(res, 403, {
         ok: false,
         error: 'missing x-workbuddy-panel header',
-        hint: '这个接口会回令牌或触发真实动作，需要带自定义头 x-workbuddy-panel: 1（控制台页面会自动带）。',
+        hint: '这个接口会回令牌或触发真实动作，需要带自定义头 x-workbuddy-panel: 1（控制台页面会自动带；curl/CLI 不受浏览器形态闸门影响）。',
       });
     }
 
