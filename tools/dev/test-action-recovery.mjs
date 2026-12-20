@@ -131,7 +131,8 @@ const pass = (m) => console.log('✓ ' + m);
   const server = await startStaticServer(PORT);
   const { cdp, close } = await openPage(URL_, routes, { width: 1280, height: 900, skipShapeCheck: true });
   try {
-    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 5`, 15000, '页签就绪');
+    // React 控制台侧栏共 7 个页签（all / overview / models / playground / clients / import / settings）
+    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 7`, 15000, '页签就绪');
     await sleep(1200);
     const before = await q(cdp, `document.getElementById('startBtn').disabled`);
     if (before !== false) fail('前置条件不成立：启动按钮一开始就是禁用的');
@@ -169,31 +170,47 @@ const pass = (m) => console.log('✓ ' + m);
   };
 
   const server = await startStaticServer(PORT + 1);
-  const { cdp, close, setDialogAuto } = await openPage(
+  const { cdp, close } = await openPage(
     `http://127.0.0.1:${PORT + 1}/`, routes, { width: 1280, height: 900, cdpPort: 9389 },
   );
   try {
-    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 5`, 15000, '页签就绪');
+    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 7`, 15000, '页签就绪');
     await q(cdp, `document.querySelector('.nav-tab[data-tab="all"]').click(); true`);
-    await sleep(1600);
-    const btn = await q(cdp, `document.querySelector('#accountList [data-switch]') ? 1 : 0`);
+    await waitFor(cdp, `!!document.querySelector('#accountList .wb-account[data-account="b.info"]')`, 8000, '账号列表渲染');
+    // React 版切号按钮没有 data-switch 属性，按行内可见文案「切换」定位（inactive 行）
+    const btn = await q(cdp, `(() => {
+      const row = document.querySelector('#accountList .wb-account[data-account="b.info"]');
+      return row && [...row.querySelectorAll('button')].some((b) => b.textContent.trim() === '切换') ? 1 : 0;
+    })()`);
     if (!btn) {
       fail('前置条件不成立：账号列表里没有「切换」按钮（夹具两个账号被合并了？）');
     } else {
-      setDialogAuto(false);
-      await q(cdp, `(() => { const b = document.querySelector('#accountList [data-switch]'); setTimeout(() => b.click(), 0); return true; })()`);
-      await sleep(700);
+      await q(cdp, `(() => {
+        const row = document.querySelector('#accountList .wb-account[data-account="b.info"]');
+        const b = row && [...row.querySelectorAll('button')].find((x) => x.textContent.trim() === '切换');
+        if (!b) return false;
+        setTimeout(() => b.click(), 0);
+        return true;
+      })()`);
+      // 当前 React Dialog 用 [role="alertdialog"] + <p> 段落（旧 .modal-scrim/.modal-body 已不存在）
+      await waitFor(cdp, `!!document.querySelector('[role="alertdialog"]')`, 4000, '切号确认框出现');
       const text = await q(cdp, `(() => {
-        const s = document.querySelector('.modal-scrim');
-        return s ? [...s.querySelectorAll('.modal-body p')].map((p) => p.textContent).join(' / ') : '';
+        const d = document.querySelector('[role="alertdialog"]');
+        return d ? [...d.querySelectorAll('p')].map((p) => p.textContent).join(' / ') : '';
       })()`);
       if (!text) fail('没等到切号确认框');
       else if (String(text).includes('**')) fail(`确认框里有字面星号：${String(text).slice(0, 60)}`);
       else pass('切号确认框没有字面星号');
-      // 清掉弹窗，免得影响后续用例
-      await q(cdp, `(() => { const s = document.querySelector('.modal-scrim'); const b = s && s.querySelectorAll('.modal-actions button'); if (b && b.length) b[0].click(); return true; })()`);
-      await sleep(400);
-      setDialogAuto(true);
+      // 清掉弹窗（点「取消」），免得影响后续用例
+      await q(cdp, `(() => {
+        const d = document.querySelector('[role="alertdialog"]');
+        const b = d && [...d.querySelectorAll('button')].find((x) => x.textContent.trim() === '取消');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await waitFor(cdp, `!document.querySelector('[role="alertdialog"]')`, 3000, '关闭切号确认框');
+      await sleep(200);
     }
   } finally {
     await close();
@@ -219,41 +236,49 @@ const pass = (m) => console.log('✓ ' + m);
   };
 
   const server = await startStaticServer(PORT + 2);
-  const { cdp, close, lastDialog, setDialogAuto } = await openPage(
+  const { cdp, close, lastDialog } = await openPage(
     `http://127.0.0.1:${PORT + 2}/`, routes, { width: 1280, height: 900, cdpPort: 9388 },
   );
-  /*
-   * **必须关掉自动接管**：自绘弹窗的文案会经同一个 binding 写进 `lastDialog`，
-   * 而自动接管会立刻把它点掉 —— 于是"自绘框"和"原生框 + 已被点掉"在读到的
-   * 证据上长得一模一样（第一版用例就因此误判成「还在用原生 confirm」）。
-   */
-  setDialogAuto(false);
   try {
-    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 5`, 15000, '页签就绪');
+    await waitFor(cdp, `document.querySelectorAll('.nav-tab').length === 7`, 15000, '页签就绪');
     await q(cdp, `document.querySelector('.nav-tab[data-tab="all"]').click(); true`);
-    await sleep(1500);
+    await waitFor(cdp, `document.querySelectorAll('#accountList > div').length >= 1`, 8000, '账号列表渲染');
     await q(cdp, `document.getElementById('langToggle').click(); true`);
-    await sleep(900);
+    await waitFor(cdp, `document.documentElement.lang === 'en'`, 4000, '切到英文');
+    await sleep(400);
     const lang = await q(cdp, `document.documentElement.lang`);
-    const hasBtn = await q(cdp, `document.querySelector('#accountList [data-plugin-logout]') ? 1 : 0`);
+    // React 插件独有行的「退出」按钮没有 data-plugin-logout 属性，按英文文案 Sign out 定位
+    const hasBtn = await q(cdp, `[...document.querySelectorAll('#accountList button')].some((b) => b.textContent.trim() === 'Sign out') ? 1 : 0`);
     if (lang !== 'en') fail('前置条件不成立：语言没切到英文');
     else if (!hasBtn) fail('前置条件不成立：插件账号的「退出」按钮没渲染');
     else {
-      await q(cdp, `(() => { const b = document.querySelector('#accountList [data-plugin-logout]'); setTimeout(() => b.click(), 0); return true; })()`);
-      await sleep(800);
-      // 原生 confirm 会被 harness 接管并记录；自绘框会进 DOM。两者都要能读到文案。
+      await q(cdp, `(() => {
+        const b = [...document.querySelectorAll('#accountList button')].find((x) => x.textContent.trim() === 'Sign out');
+        if (!b) return false;
+        setTimeout(() => b.click(), 0);
+        return true;
+      })()`);
+      await waitFor(cdp, `!!document.querySelector('[role="alertdialog"]')`, 4000, '退出确认框出现');
+      // 原生 confirm 会被 harness 接管并记录；React 自绘框进 DOM（[role="alertdialog"]）
       const native = await lastDialog();
       const modal = await q(cdp, `(() => {
-        const s = document.querySelector('.modal-scrim');
-        return s ? [...s.querySelectorAll('.modal-body p')].map((p) => p.textContent).join(' / ') : '';
+        const d = document.querySelector('[role="alertdialog"]');
+        return d ? [...d.querySelectorAll('p')].map((p) => p.textContent).join(' / ') : '';
       })()`);
       const text = String(modal || native || '');
-      if (!text) fail('点「退出」之后没有任何确认框 —— 危险动作静默执行了');
+      if (!modal && !text) fail('点「退出」之后没有任何确认框 —— 危险动作静默执行了');
       else if (native && !modal) fail('「退出」还在用原生 confirm：它会阻塞主线程，且在英文模式下留中文');
       else if (/[\u4e00-\u9fa5]/.test(text)) fail(`英文模式下确认框仍有中文：${text.slice(0, 60)}`);
       else pass(`「退出插件账号」用自绘框且已英文化：${text.slice(0, 46)}`);
       // 点「取消」：这条用例只验文案，不该真的清掉凭据
-      await q(cdp, `(() => { const s = document.querySelector('.modal-scrim'); const b = s && s.querySelectorAll('.modal-actions button'); if (b && b.length) b[0].click(); return true; })()`);
+      await q(cdp, `(() => {
+        const d = document.querySelector('[role="alertdialog"]');
+        const b = d && [...d.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Cancel');
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      await waitFor(cdp, `!document.querySelector('[role="alertdialog"]')`, 3000, '关闭退出确认框');
       await sleep(300);
       const loggedOut = await q(cdp, `(window.__reqs || []).some((r) => r.path === '/api/login/logout')`);
       if (loggedOut) fail('点「取消」仍然发出了退出请求 —— 确认框没起到拦截作用');

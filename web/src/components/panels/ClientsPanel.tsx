@@ -44,9 +44,11 @@ function loadSavedConnectSel(): SavedSelection {
   }
 }
 
+type OpLine = string | { zh: string; en: string };
+
 export const ClientsPanel: React.FC = () => {
   const { clients, clientsStamp, connect, connectError, models, loadConnect, setMsg } = useConsole();
-  const { en, t } = useI18n();
+  const { en, t, tu } = useI18n();
   const { confirm } = useDialog();
 
   // One-click connect interactive state
@@ -55,7 +57,47 @@ export const ClientsPanel: React.FC = () => {
   const [modelFilterByClient, setModelFilterByClient] = useState<Record<string, string>>({});
   const [busyClientId, setBusyClientId] = useState<string | null>(null);
   const [verifyMap, setVerifyMap] = useState<Record<string, { state: 'loading' | 'done'; result?: ConnectVerifyResult }>>({});
-  const [opResultMap, setOpResultMap] = useState<Record<string, { ok: boolean; lines: string[] }>>({});
+  const [opResultMap, setOpResultMap] = useState<Record<string, { ok: boolean; lines: OpLine[] }>>({});
+
+  /** 失败态的本地化文案（不把 t() 结果存进 connectError，切换语言后仍可重译）。 */
+  const connectErrorMessage = (): string => {
+    if (!connectError) return '';
+    if (connectError.status === 404) {
+      return t(
+        '控制台服务版本过旧（缺少 /api/connect 接口），请重启控制台进程。',
+        'Console server is outdated (missing /api/connect). Restart the console process.',
+      );
+    }
+    if (connectError.netError === 'timeout') {
+      return t('读取接入状态超时（15 秒），请重试。', 'Timed out reading connect status (15s). Retry.');
+    }
+    return en ? tu(connectError.message) : connectError.message;
+  };
+
+  const selectionQuery = (sel: SavedSelection): string => {
+    const qs = new URLSearchParams();
+    for (const [cid, m] of Object.entries(sel.model)) {
+      if (m) qs.set(`model.${cid}`, m);
+    }
+    for (const [cid, list] of Object.entries(sel.models)) {
+      if (list.length) qs.set(`models.${cid}`, list.join(','));
+    }
+    return qs.toString();
+  };
+
+  /** 界面当前生效的选择：用户改过用 savedSel，没改过沿用服务端给的 effectiveModels。 */
+  const effectiveSelection = (c: ConnectClientPlan): { models: string[]; primary: string } => {
+    const picked = savedSel.models[c.id]?.length ? savedSel.models[c.id] : (c.effectiveModels || c.models || []);
+    const primary = savedSel.model[c.id] || c.effectiveModel || picked[0] || '';
+    return { models: picked, primary };
+  };
+
+  // 刷新/重开页面时把 localStorage 里恢复的勾选也发给服务端（预览与写入都按它算）
+  useEffect(() => {
+    const qs = selectionQuery(savedSel);
+    if (qs) void loadConnect(qs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Manual setup studio state
   const [manualOpen, setManualOpen] = useState(false);
@@ -87,16 +129,27 @@ export const ClientsPanel: React.FC = () => {
         return copy;
       });
     }
-    if (refetch) {
-      const qs = new URLSearchParams();
-      for (const [cid, m] of Object.entries(next.model)) {
-        if (m) qs.set(`model.${cid}`, m);
-      }
-      for (const [cid, list] of Object.entries(next.models)) {
-        if (list.length) qs.set(`models.${cid}`, list.join(','));
-      }
-      void loadConnect(qs.toString());
-    }
+    if (refetch) void loadConnect(selectionQuery(next));
+  };
+
+  /** 写入成功后以服务端真正写进去的模型集合为准，回写本地选择并清掉该客户端旧验证结论。 */
+  const adoptServerSelection = (clientId: string, models: string[] | undefined, primary?: string) => {
+    if (!Array.isArray(models) || models.length === 0) return;
+    const curPrimary = savedSel.model[clientId] || '';
+    const nextPrimary = primary && models.includes(primary)
+      ? primary
+      : (models.includes(curPrimary) ? curPrimary : models[0]);
+    const next: SavedSelection = {
+      models: { ...savedSel.models, [clientId]: models },
+      model: { ...savedSel.model, [clientId]: nextPrimary },
+    };
+    setSavedSel(next);
+    lsSet('wb-connect-selection', JSON.stringify(next));
+    setVerifyMap((prev) => {
+      const copy = { ...prev };
+      delete copy[clientId];
+      return copy;
+    });
   };
 
   // Close open client drawer on Esc
@@ -160,31 +213,42 @@ export const ClientsPanel: React.FC = () => {
 
     setBusyClientId(c.id);
     try {
+      const eff = effectiveSelection(c);
       const r = await api<{
         ok?: boolean;
         changed?: boolean;
         backup?: string;
         warning?: string;
         error?: string;
+        models?: string[];
+        model?: string;
         auth?: { ok?: boolean; reason?: string; error?: string };
       }>('/api/connect/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           client: c.id,
-          ...(savedSel.model[c.id] ? { model: savedSel.model[c.id] } : {}),
-          ...(savedSel.models[c.id]?.length ? { models: savedSel.models[c.id] } : {}),
+          ...(eff.primary ? { model: eff.primary } : {}),
+          ...(eff.models.length ? { models: eff.models } : {}),
         }),
       });
-      const lines: string[] = [];
+      const lines: OpLine[] = [];
       if (r.ok) {
-        lines.push(r.changed ? t('配置已写入，重启该客户端后生效。', 'Configuration written. Restart the client to take effect.') : t('配置已是最新，无需改动。', 'Configuration already up to date.'));
-        if (r.backup) lines.push(`${t('原文件已备份到：', 'Backed up to: ')}${r.backup}`);
-        if (r.auth) lines.push(r.auth.ok ? t('端到端鉴权验证：通过', 'Live auth check: passed') : `${t('端到端鉴权验证失败：', 'Live auth check failed: ')}${r.auth.reason || r.auth.error || ''}`);
-        if (r.warning) lines.push(r.warning);
+        lines.push(r.changed
+          ? { zh: '配置已写入，重启该客户端后生效。', en: 'Configuration written. Restart the client to take effect.' }
+          : { zh: '配置已是最新，无需改动。', en: 'Configuration already up to date.' });
+        if (r.backup) lines.push({ zh: `原文件已备份到：${r.backup}`, en: `Backed up to: ${r.backup}` });
+        if (r.auth) {
+          lines.push(r.auth.ok
+            ? { zh: '端到端鉴权验证：通过', en: 'Live auth check: passed' }
+            : { zh: `端到端鉴权验证失败：${r.auth.reason || r.auth.error || ''}`, en: `Live auth check failed: ${r.auth.reason || r.auth.error || ''}` });
+        }
+        if (r.warning) lines.push(en ? tu(r.warning) : r.warning);
         setMsg(t(`已写入 ${c.label} 配置`, `Applied config to ${c.label}`), 'good');
+        // 以服务端真正写进去的模型集合为准（不再念自己那份旧勾选）
+        adoptServerSelection(c.id, r.models, r.model);
       } else {
-        lines.push(r.error || t('写入失败', 'Apply failed'));
+        lines.push((r.error && en ? tu(r.error) : r.error) || t('写入失败', 'Apply failed'));
         setMsg(`${t('写入失败：', 'Apply failed: ')}${r.error || ''}`, 'err');
       }
       setOpResultMap((prev) => ({ ...prev, [c.id]: { ok: Boolean(r.ok), lines } }));
@@ -229,9 +293,9 @@ export const ClientsPanel: React.FC = () => {
             ok: true,
             lines: [
               targetMode === 'native'
-                ? t('已切回客户端原始模型（重启客户端后生效）。', 'Switched back to native models (restart client).')
-                : t('已切回本地桥模型（重启客户端后生效）。', 'Switched to local bridge (restart client).'),
-              ...(r.warning ? [r.warning] : []),
+                ? { zh: '已切回客户端原始模型（重启客户端后生效）。', en: 'Switched back to native models (restart client).' }
+                : { zh: '已切回本地桥模型（重启客户端后生效）。', en: 'Switched to local bridge (restart client).' },
+              ...(r.warning ? [en ? tu(r.warning) : r.warning] : []),
             ],
           },
         }));
@@ -261,7 +325,13 @@ export const ClientsPanel: React.FC = () => {
       if (r.ok) {
         setOpResultMap((prev) => ({
           ...prev,
-          [c.id]: { ok: true, lines: [t('已撤销接入并还原原配置。', 'Integration undone and config restored.'), ...(r.warning ? [r.warning] : [])] },
+          [c.id]: {
+            ok: true,
+            lines: [
+              { zh: '已撤销接入并还原原配置。', en: 'Integration undone and config restored.' },
+              ...(r.warning ? [en ? tu(r.warning) : r.warning] : []),
+            ],
+          },
         }));
         setMsg(t(`已撤销 ${c.label} 接入`, `Undid ${c.label} integration`), 'good');
         await loadConnect();
@@ -278,16 +348,18 @@ export const ClientsPanel: React.FC = () => {
     setBusyClientId(c.id);
     try {
       const path = action === 'apply' ? '/api/connect/apply' : '/api/connect/undo';
-      const r = await api<{ ok?: boolean; error?: string }>(path, {
+      const eff = effectiveSelection(c);
+      const r = await api<{ ok?: boolean; error?: string; models?: string[]; model?: string }>(path, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           client: c.profile.id,
-          ...(action === 'apply' && savedSel.model[c.id] ? { model: savedSel.model[c.id] } : {}),
-          ...(action === 'apply' && savedSel.models[c.id]?.length ? { models: savedSel.models[c.id] } : {}),
+          ...(action === 'apply' && eff.primary ? { model: eff.primary } : {}),
+          ...(action === 'apply' && eff.models.length ? { models: eff.models } : {}),
         }),
       });
       if (r.ok) {
+        if (action === 'apply') adoptServerSelection(c.id, r.models, r.model);
         setMsg(
           action === 'apply'
             ? t(`已写入 profile 文件，运行：${c.profile.launch}`, `Profile written. Launch with: ${c.profile.launch}`)
@@ -465,21 +537,22 @@ export const ClientsPanel: React.FC = () => {
               <span className="wb-tag wb-tag-ok">{t('自动备份 · 可撤销', 'Auto-backup · Reversible')}</span>
             </div>
             {connect?.backupDir && (
-              <span className="text-[11.5px] mono truncate max-w-[340px]" title={connect.backupDir} style={{ color: 'var(--faint)' }}>
+              <span className="text-[11.5px] mono truncate max-w-[340px]" title={connect.backupDir} style={{ color: 'var(--muted)' }}>
                 {t('备份目录：', 'Backups: ')}{connect.backupDir}
               </span>
             )}
           </div>
 
-          {connectError && !connect ? (
+          {connectError && (
             <div className="rounded-xl p-4 flex flex-wrap items-center justify-between gap-3" style={{ background: 'var(--fail-soft)', border: '1px solid var(--fail-border)', color: 'var(--fail)' }}>
-              <div className="text-[12.5px] font-medium">{connectError.message}</div>
+              <div className="text-[12.5px] font-medium">{connectErrorMessage()}</div>
               <button type="button" onClick={() => void loadConnect()} className="wb-btn wb-btn-sm">
                 {t('重试', 'Retry')}
               </button>
             </div>
-          ) : !connect ? (
-            <SkeletonBlock lines={3} />
+          )}
+          {!connect ? (
+            connectError ? null : <SkeletonBlock lines={3} />
           ) : (
             <>
               {!connect.running && (
@@ -498,8 +571,7 @@ export const ClientsPanel: React.FC = () => {
                   const st = getRowStatus(c);
                   const isOpen = openClientId === c.id;
                   const isBusy = busyClientId === c.id;
-                  const curModels = savedSel.models[c.id]?.length ? savedSel.models[c.id] : c.effectiveModels || c.models || [];
-                  const curPrimary = savedSel.model[c.id] || c.effectiveModel || curModels[0] || '';
+                  const { models: curModels, primary: curPrimary } = effectiveSelection(c);
                   const vState = verifyMap[c.id];
                   const opRes = opResultMap[c.id];
                   const connected = Boolean(c.applied || (c.exists && !c.changed));
@@ -641,7 +713,7 @@ export const ClientsPanel: React.FC = () => {
                               }}
                             >
                               {opRes.lines.map((ln, i) => (
-                                <div key={i} className="break-all">{ln}</div>
+                                <div key={i} className="break-all">{typeof ln === 'string' ? ln : t(ln.zh, ln.en)}</div>
                               ))}
                             </div>
                           )}
@@ -669,7 +741,7 @@ export const ClientsPanel: React.FC = () => {
                                   )}
                                 </div>
                               </div>
-                              <div className="text-[11.5px]" style={{ color: 'var(--faint)' }}>
+                              <div className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
                                 {t('不改动主 config.toml；注意桌面版 App 不支持命令行 -p 参数。', 'Leaves main config.toml untouched; note desktop App ignores CLI -p flags.')}
                               </div>
                             </div>
@@ -769,7 +841,7 @@ export const ClientsPanel: React.FC = () => {
                               })}
                             </div>
                             {curModels.length > 0 && (
-                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] mono" style={{ color: 'var(--faint)' }}>
+                              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] mono" style={{ color: 'var(--muted)' }}>
                                 {curModels.map((id) => {
                                   const meta = manualAvailableModels.find((x) => x.id === id);
                                   if (!meta) return null;
@@ -825,7 +897,7 @@ export const ClientsPanel: React.FC = () => {
                             >
                               <pre
                                 data-i18n-skip=""
-                                className="p-3 text-[11.5px] overflow-x-auto max-h-60"
+                                className="p-3 text-[11.5px] whitespace-pre-wrap break-all max-h-60 overflow-y-auto"
                                 style={{ background: '#0a0b0f', color: '#d4d8e2' }}
                               >
                                 {c.preview}
@@ -883,7 +955,7 @@ export const ClientsPanel: React.FC = () => {
                       <code className="block text-[12px] font-semibold break-all" style={{ color: 'var(--text)' }}>
                         {item.value}
                       </code>
-                      <div className="text-[11px]" style={{ color: 'var(--faint)' }}>{item.hint}</div>
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>{item.hint}</div>
                     </div>
                   ))}
                 </div>
@@ -962,7 +1034,7 @@ export const ClientsPanel: React.FC = () => {
                       <span className="text-[12.5px] font-semibold mono">opencode.json</span>
                       <CopyButton text={generateOpencodeJson(clients)} label="opencode.json" />
                     </div>
-                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] overflow-x-auto" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
+                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] whitespace-pre-wrap break-all" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
                       {generateOpencodeJson(clients)}
                     </pre>
                   </div>
@@ -979,7 +1051,7 @@ export const ClientsPanel: React.FC = () => {
                       </span>
                       <CopyButton text={generateClaudeSnippet(clients)} label="Claude Code settings.json" />
                     </div>
-                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] overflow-x-auto" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
+                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] whitespace-pre-wrap break-all" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
                       {generateClaudeSnippet(clients)}
                     </pre>
                   </div>
@@ -994,7 +1066,7 @@ export const ClientsPanel: React.FC = () => {
                       </span>
                       <CopyButton text={generateCodexSnippet(clients)} label="Codex config.toml" />
                     </div>
-                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] overflow-x-auto" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
+                    <pre data-i18n-skip="" className="rounded-xl p-3.5 text-[12px] whitespace-pre-wrap break-all" style={{ background: '#0a0b0f', color: '#d4d8e2' }}>
                       {generateCodexSnippet(clients)}
                     </pre>
                   </div>

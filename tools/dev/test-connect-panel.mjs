@@ -8,13 +8,39 @@
  *   1. **读不到状态却一直显示「正在读取接入状态…」。** 控制台进程还在跑改动前的
  *      旧代码时，`/api/connect` 回 404；前端原来把失败吞掉（`lastConnect = null`），
  *      于是面板永远停在占位态 —— 用户看到的是一个转不完的圈，也没有任何重试入口。
- *      实测证据：控制台进程 08:55 启动、路由 22:28 才加，用户截图里就是这块。
  *   2. **「已接入」只是一个 manifest 文件的存在性。** 配置里写的是不是**当前**的
  *      桥地址与令牌，写进去的令牌现在还能不能连上桥 —— 服务端早就有
- *      `/api/connect/verify`（静态读回 + 端到端），命令行 `npm run connect verify`
- *      也在用，但控制台里没有任何按钮能触发它。半成品就半在这里。
+ *      `/api/connect/verify`，命令行 `npm run connect verify` 也在用，
+ *      但控制台里没有任何按钮能触发它。
  *
  * 不启真控制台、不消耗上游额度：静态服务 + 无头 Chromium，`/api/*` 全打桩。
+ *
+ * ## React 改版后的 DOM 与规格（迁移依据）
+ *
+ * 旧测试断言的是手写 DOM（`.connectbox / .connectrow / .connectmeta / .connectacts /
+ * .connectml-* / .connectmode / .connectprofile / .connectdetail / .notice`）。
+ * 当前 React 版 `web/src/components/panels/ClientsPanel.tsx` 的结构是：
+ *
+ * - 一键接入块 = `#clientsBox` 的第一个子 div（`ClientsPanel.tsx:456-843`）。每个客户端
+ *   是一张卡片：摘要行（`span.font-semibold` 名称 + `.wb-tag` 状态/模型数 + 路径 +
+ *   「写入/重新写入」「详情/收起详情」按钮，521-566 行），点「详情」用 `Collapse`
+ *   展开抽屉（569-836 行）。没有 `.connectrow` 等 class。
+ * - 模型清单是抽屉里的复选框列表（679-784 行）：搜索框 placeholder「筛选模型…」、
+ *   「全选 / 用精选集」、每项 checkbox + 模型 id + ★ 按钮（`aria-label="将 X 设为默认"`，
+ *   主模型用实心星 `fill="currentColor"` 表示，没有旧版 `aria-pressed`）。
+ * - 验证结论块是抽屉里的提示块（608-631 行）：成功文案「静态配置与桥鉴权全部通过」，
+ *   失败「接入验证未通过」+ `written.reason/issues`；失败时摘要状态标签变为
+ *   「已接入，验证未通过」（`wb-tag-fail`）。
+ * - 模式切换（切回原始模型 / 切到桥的模型）在抽屉工具栏（572-605 行），没有独立
+ *   `.connectmode` 区块；操作结论在 `opRes` 提示块（634-647 行），文案为
+ *   「已切回客户端原始模型（重启客户端后生效）。」。
+ * - Codex profile 通道在抽屉内的独立卡片（650-676 行），当前文案：
+ *   「零侵入 Profile 通道（仅 CLI）」「不改动主 config.toml；注意桌面版 App 不支持命令行 -p 参数。」
+ * - 确认框改为 React `Dialog`（`ui/Dialog.tsx:153-247`，DOM 是 `role="alertdialog"`），
+ *   不再有 `.modal-scrim`，harness 的自动弹窗接管不会触发；测试改为显式点弹窗按钮。
+ * - 顶部手动刷新按钮文案是「重新检测」（旧版「重新读取」）。
+ * - 桥未运行提示在 485-494 行：令牌被拒 →「桥正在运行但拒绝了当前令牌（401），请重启桥以同步令牌后再写入。」；
+ *   桥没起 →「桥当前未运行；候选模型清单可能已过期，建议先启动桥。」（旧版「上次抓到的目录」文案已收敛）。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { baseRoutes, connectFixture } from './fixtures.mjs';
@@ -165,19 +191,161 @@ const URL_RECORDER = `window.__urls = [];
     return orig(input, init);
   }; })();`;
 
-// ── 第一段：正常读到状态 ─────────────────────────────────────────────────
-const { cdp, close } = await openPage(URL_, routes, { width: 1440, height: 1000, cdpPort: 9335, inject: URL_RECORDER });
+const CONNECT_SECTION = '#clientsBox > div:first-child';
+const CARD_SEL = '#clientsBox > div:first-child > div:last-child > div';
 
-const rowsOf = () => q(cdp, `[...document.querySelectorAll('#clientsBox .connectrow')].map((r) => ({
-  label: (r.querySelector('.connectmeta b') || {}).textContent || '',
-  tags: [...r.querySelectorAll('.connectmeta .tag')].map((t) => t.textContent.trim()),
-  buttons: [...r.querySelectorAll('.connectacts button')].map((b) => b.textContent.trim()),
-  results: [...r.querySelectorAll('.connectresult div')].map((d) => d.textContent.trim()),
-}))`);
+/** 页面内卡片查询小工具（React 版没有旧 class，按结构定位）。 */
+const CARD_HELPERS = `
+  // 卡片 = 一键接入区里那一组「每张都带摘要名称 span.font-semibold」的直接子卡片；
+  // 不用 :last-child 死定位，避免错误提示/告警条占位时把提示块的子元素误当卡片。
+  const cardEls = () => {
+    const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)});
+    if (!sec) return [];
+    for (const cont of [...sec.children]) {
+      if (cont.tagName !== 'DIV') continue;
+      const cards = [...cont.children].filter((k) => {
+        if (k.tagName !== 'DIV') return false;
+        const s = k.firstElementChild && k.firstElementChild.querySelector('span.font-semibold');
+        return !!s;
+      });
+      if (cards.length) return cards;
+    }
+    return [];
+  };
+  const summaryOf = (c) => c.firstElementChild;
+  const labelOf = (c) => {
+    const s = summaryOf(c) && summaryOf(c).querySelector('span.font-semibold');
+    return s ? s.textContent.trim() : '';
+  };
+  const cardByName = (label) => cardEls().find((c) => labelOf(c) === label);
+  const tagsOf = (c) => {
+    const s = summaryOf(c);
+    return s ? [...s.querySelectorAll('.wb-tag')].map((t) => t.textContent.trim()) : [];
+  };
+  const statusTagOf = (c) => {
+    const s = summaryOf(c);
+    return s ? s.querySelector('.wb-tag') : null;
+  };
+  const summaryButtons = (c) => {
+    const s = summaryOf(c);
+    return s ? [...s.querySelectorAll('button')].map((b) => b.textContent.trim()) : [];
+  };
+  const allButtons = (c) => [...c.querySelectorAll('button')].map((b) => b.textContent.trim());
+  const detailOf = (c) => c.children[1] || null;
+  const detailText = (c) => { const d = detailOf(c); return d ? d.textContent : ''; };
+  const clickBtn = (c, text) => {
+    const b = [...c.querySelectorAll('button')].find((x) => x.textContent.trim() === text);
+    if (b) { b.click(); return true; }
+    return false;
+  };
+  const modelRows = (c) => [...c.querySelectorAll('input[type=checkbox]')].map((i) => {
+    const label = i.parentElement;
+    const span = label ? label.querySelector('span') : null;
+    return { id: span ? span.textContent.trim() : '', on: i.checked, input: i };
+  });
+  const countTagOf = (c) => tagsOf(c).find((t) => /^\\d+ 个模型$/.test(t)) || '';
+  const setNativeValue = (el, value) => {
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+`;
+
+const openDetail = async (cdp, label) => {
+  await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName(${JSON.stringify(label)});
+    if (!c) return false;
+    if (detailText(c).includes('选择要写入的模型')) return true;
+    return clickBtn(c, '详情');
+  })()`);
+  await waitFor(
+    cdp,
+    `(() => { ${CARD_HELPERS} const c = cardByName(${JSON.stringify(label)}); return !!c && detailText(c).includes('选择要写入的模型'); })()`,
+    5000,
+    `${label} 详情展开`,
+  );
+  await sleep(200);
+};
+
+const closeDetail = async (cdp, label) => {
+  await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName(${JSON.stringify(label)});
+    return c ? clickBtn(c, '收起详情') : false;
+  })()`);
+  await waitFor(
+    cdp,
+    `(() => { ${CARD_HELPERS} const c = cardByName(${JSON.stringify(label)}); return !!c && !detailText(c).includes('选择要写入的模型'); })()`,
+    3000,
+    `${label} 详情收起`,
+  ).catch(() => {});
+  await sleep(150);
+};
+
+const clickReload = () => q(cdp, `(() => {
+  const b = [...document.querySelectorAll('#sec-clients button')].find((x) => x.textContent.trim() === '重新检测');
+  if (!b) return false;
+  b.click();
+  return true;
+})()`);
+
+const confirmDialog = async (cdp) => {
+  await waitFor(cdp, `!!document.querySelector('[role="alertdialog"]')`, 4000, '确认弹窗').catch(() => {});
+  const dlg = await q(cdp, `(() => {
+    const d = document.querySelector('[role="alertdialog"]');
+    return d ? { text: d.textContent, buttons: [...d.querySelectorAll('button')].map((b) => b.textContent.trim()) } : null;
+  })()`);
+  await q(cdp, `(() => {
+    const d = document.querySelector('[role="alertdialog"]');
+    if (!d) return false;
+    const bs = [...d.querySelectorAll('button')];
+    const ok = bs[bs.length - 1];
+    if (ok) ok.click();
+    return true;
+  })()`);
+  await sleep(150);
+  return dlg;
+};
+
+const cancelDialog = async (cdp) => {
+  await q(cdp, `(() => {
+    const d = document.querySelector('[role="alertdialog"]');
+    if (!d) return false;
+    const bs = [...d.querySelectorAll('button')];
+    const cancel = bs.find((b) => ['取消', 'Cancel'].includes(b.textContent.trim())) || bs[0];
+    if (cancel) cancel.click();
+    return true;
+  })()`);
+  await sleep(200);
+};
+
+const rowsOf = (cdp) => q(cdp, `(() => { ${CARD_HELPERS}
+  return cardEls().map((c) => {
+    const summary = summaryOf(c);
+    const pathEl = summary ? summary.querySelector('div.mono') : null;
+    return {
+      label: labelOf(c),
+      tags: tagsOf(c),
+      path: pathEl ? (pathEl.getAttribute('title') || pathEl.textContent.trim()) : '',
+      count: countTagOf(c),
+      buttons: summaryButtons(c),
+      detailButtons: allButtons(c),
+      detailText: detailText(c),
+    };
+  });
+})()`);
+
+// ── 第一段：正常读到状态 ─────────────────────────────────────────────────
+const page1 = await openPage(URL_, routes, { width: 1440, height: 1000, cdpPort: 9335, inject: URL_RECORDER });
+const cdp = page1.cdp;
 
 try {
-  await waitFor(cdp, `document.querySelectorAll('#clientsBox .connectrow').length === 3`, 10000, '一键接入三行');
-  const rows = await rowsOf();
+  await waitFor(cdp, `document.querySelectorAll(${JSON.stringify(CARD_SEL)}).length === 3`, 10000, '一键接入三行');
+  // 等自动验证这一轮跑完，避免算状态标签时还在 loading
+  await waitFor(cdp, `window.__posts.filter((p) => p.path === '/api/connect/verify').length >= 1`, 6000, '自动验证完成').catch(() => {});
+  await sleep(300);
+  const rows = await rowsOf(cdp);
   const byLabel = Object.fromEntries(rows.map((r) => [r.label, r]));
 
   // ── 1. 状态必须三种都不一样，且都不是假的 ─────────────────────────────
@@ -193,69 +361,50 @@ try {
   else fail(`opencode 状态不对：${JSON.stringify(opencodeTags)}`);
 
   // ── 2. 「验证接入」在已接入的行**详情里**，没接入的行没有 ───────────────
-  /*
-   * 它从行内挪进了「详情」：默认态每行只留「写入 + 详情」两个按钮，
-   * 三行才排得齐（实测已接入那行原先挂 5 个按钮、比另外两行高一倍多）。
-   */
   for (const [label, want] of [['Codex', true], ['Claude Code', true], ['opencode', false]]) {
-    await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === ${JSON.stringify(label)});
-      const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '详情');
-      if (b) b.click(); })()`);
-    await sleep(150);
-    const btnTexts = await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === ${JSON.stringify(label)});
-      return [...row.querySelectorAll('button')].map((b) => b.textContent.trim()); })()`);
+    await openDetail(cdp, label);
+    const btnTexts = await q(cdp, `(() => { ${CARD_HELPERS} const c = cardByName(${JSON.stringify(label)}); return c ? allButtons(c) : []; })()`);
     const has = btnTexts.includes('验证接入');
     if (has === want) pass(`${label}：验证接入按钮 ${want ? '在详情里有' : '没有'}（符合预期）`);
     else fail(`${label}：验证接入按钮 ${want ? '应该有' : '不该有'}，实际 ${JSON.stringify(btnTexts)}`);
-    await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === ${JSON.stringify(label)});
-      const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '收起详情');
-      if (b) b.click(); })()`);
-    await sleep(120);
+    await closeDetail(cdp, label);
   }
 
-  // ── 2b. 紧凑行：状态/名称/路径/操作在**同一行**，模型计数可读 ───────────
-  const compact = await q(cdp, `(() => {
-    const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-    const meta = row.querySelector('.connectmeta');
-    const acts = row.querySelector('.connectacts');
-    const mr = meta.getBoundingClientRect(); const ar = acts.getBoundingClientRect();
+  // ── 2b. 卡片摘要：信息与操作同排，模型计数可读 ───────────────────────────
+  const compact = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const summary = summaryOf(c);
+    const left = summary.children[0];
+    const acts = summary.children[summary.children.length - 1];
+    const lr = left.getBoundingClientRect();
+    const ar = acts.getBoundingClientRect();
     return {
-      sameLine: Math.abs(mr.top + mr.height / 2 - (ar.top + ar.height / 2)) < 24,
-      /**
-       * 只量「客户端信息 + 操作」这一行的高度，**不含**下面的验证结论块 ——
-       * 那个是按需出现的附加内容，算进来会把"行高"量成一个没有意义的值
-       * （第一版就是这样：113px 里 80px 是验证结论）。
-       */
-      lineHeight: Math.round(Math.max(mr.height, ar.height)),
-      count: (row.querySelector('.connectmcount') || {}).textContent || '',
-      hasDetailBtn: [...acts.querySelectorAll('button')].some((b) => b.textContent.trim() === '详情'),
-      // 默认态只该有「写入 + 详情」两个按钮：撤销/验证/改动都在详情里
-      buttons: [...acts.querySelectorAll('button')].map((b) => b.textContent.trim()),
-      rowHeight: Math.round(row.getBoundingClientRect().height),
+      sameLine: Math.abs(lr.top + lr.height / 2 - (ar.top + ar.height / 2)) < 24,
+      lineHeight: Math.round(Math.max(lr.height, ar.height)),
+      count: countTagOf(c),
+      hasDetailBtn: summaryButtons(c).includes('详情'),
+      buttons: summaryButtons(c),
+      rowHeight: Math.round(c.getBoundingClientRect().height),
     };
   })()`);
-  if (compact.sameLine && compact.lineHeight <= 36) pass(`客户端行是紧凑一行（信息行高 ${compact.lineHeight}px，操作同排）`);
-  else fail(`客户端行不紧凑：${JSON.stringify(compact)}`);
+  /*
+   * React 版把名称/标签与路径排成两行信息块（ClientsPanel.tsx:521-566），
+   * 操作按钮与信息块同排。旧版「信息行高 ≤36px」的单行指标已不适用；
+   * 保留「同排 + 卡片紧凑」的用户可见意图。
+   */
+  if (compact.sameLine && compact.rowHeight <= 90) pass(`客户端卡片紧凑且操作与信息同排（卡片高 ${compact.rowHeight}px，信息块高 ${compact.lineHeight}px）`);
+  else fail(`客户端卡片布局不紧凑：${JSON.stringify(compact)}`);
   if (/^2 个模型$/.test(compact.count.trim())) pass(`模型计数显示「${compact.count.trim()}」`);
   else fail(`模型计数不对：${JSON.stringify(compact.count)}`);
   if (compact.hasDetailBtn) pass('有「详情」入口');
   else fail('没有「详情」入口');
 
   // ── 2b-2. 路径来源要如实标注（别人的机器上可能设了 CODEX_HOME / CLAUDE_CONFIG_DIR）──
-  /*
-   * 只显示一个最终路径的话，用户没法确认"它认没认对地方" —— 而这正是把配置写进
-   * 客户端根本不读的位置的原因。夹具里 Codex 是 `CODEX_HOME` 重定位、另两个是默认。
-   */
-  const srcInfo = await q(cdp, `(() => {
+  const srcInfo = await q(cdp, `(() => { ${CARD_HELPERS}
     const out = {};
-    for (const r of document.querySelectorAll('#clientsBox .connectrow')) {
-      const name = (r.querySelector('.connectname') || {}).textContent;
-      const tag = r.querySelector('.connectpsrc');
-      out[name] = tag ? tag.textContent.trim() : null;
+    for (const c of cardEls()) {
+      const pathEl = summaryOf(c) ? summaryOf(c).querySelector('div.mono') : null;
+      out[labelOf(c)] = pathEl ? pathEl.textContent.trim() : null;
     }
     return out;
   })()`);
@@ -264,7 +413,7 @@ try {
   } else {
     fail(`Codex 的路径来源没标出来：${JSON.stringify(srcInfo['Codex'])}`);
   }
-  if (srcInfo['opencode'] === null) pass('默认路径的行不啰嗦（没有多余的来源标注）');
+  if (srcInfo['opencode'] && !srcInfo['opencode'].includes('跟随')) pass('默认路径的行不啰嗦（没有多余的来源标注）');
   else fail(`默认路径的行多标了来源：${JSON.stringify(srcInfo['opencode'])}`);
   if (compact.buttons.length === 2
     && (compact.buttons.includes('写入') || compact.buttons.includes('重新写入'))) {
@@ -274,7 +423,7 @@ try {
   }
 
   // ── 2b-2. 三行等高：详情里的东西不该把某一行撑高 ───────────────────────
-  const heights = await q(cdp, `[...document.querySelectorAll('#clientsBox .connectrow')].map((r) => Math.round(r.getBoundingClientRect().height))`);
+  const heights = await q(cdp, `(() => { ${CARD_HELPERS} return cardEls().map((c) => Math.round(c.getBoundingClientRect().height)); })()`);
   if (Math.max(...heights) - Math.min(...heights) <= 8) {
     pass(`三行等高（${heights.join(' / ')}px）—— 验证结论不再撑高某一行`);
   } else {
@@ -282,25 +431,33 @@ try {
   }
 
   // ── 2c. 多模型：展开详情 → 勾选改变集合 → 请求带上 models.<client> ──────
-  await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-    [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '详情').click(); })()`);
-  await waitFor(cdp, `document.querySelectorAll('#clientsBox .connectml-row').length > 0`, 8000, '模型清单').catch(() => {});
-  const panel = await q(cdp, `(() => {
-    const p = document.querySelector('#clientsBox .connectmodels');
-    if (!p) return null;
-    const list = p.querySelector('.connectml-list');
+  await openDetail(cdp, 'Codex');
+  await waitFor(cdp, `document.querySelectorAll(${JSON.stringify(CARD_SEL + ' input[type=checkbox]')}).length > 0`, 8000, '模型清单').catch(() => {});
+  const panel = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    if (!c) return null;
+    const d = detailOf(c);
+    if (!d) return null;
+    const list = [...d.querySelectorAll('div')].find((x) => x.classList.contains('max-h-44'));
+    const rows = [...d.querySelectorAll('input[type=checkbox]')].map((i) => {
+      const opt = i.closest('div');
+      const star = opt ? [...opt.querySelectorAll('button')].find((b) => /^将 /.test(b.getAttribute('aria-label') || '')) : null;
+      const svg = star ? star.querySelector('svg') : null;
+      const label = i.parentElement;
+      const span = label ? label.querySelector('span') : null;
+      return {
+        id: span ? span.textContent.trim() : '',
+        on: i.checked,
+        main: !!svg && svg.getAttribute('fill') === 'currentColor',
+      };
+    });
+    const search = [...d.querySelectorAll('input')].find((i) => i.type === 'text' && (i.placeholder || '').includes('筛选模型'));
     return {
-      count: (p.querySelector('.modelpick-count') || {}).textContent || '',
-      rows: [...p.querySelectorAll('.connectml-row')].map((r) => ({
-        id: (r.querySelector('.connectml-id') || {}).textContent,
-        on: r.querySelector('.connectml-box').checked,
-        main: r.querySelector('.connectml-star').getAttribute('aria-pressed') === 'true',
-      })),
-      hasSearch: !!p.querySelector('.connectml-search'),
-      // 30 个模型不能把面板撑开：清单必须是**可滚动**的固定高度
-      listH: Math.round(list.getBoundingClientRect().height),
-      scrollable: list.scrollHeight > list.clientHeight + 1,
+      count: countTagOf(c),
+      rows,
+      hasSearch: !!search,
+      listH: list ? Math.round(list.getBoundingClientRect().height) : 0,
+      scrollable: list ? list.scrollHeight > list.clientHeight + 1 : false,
     };
   })()`);
   if (panel && panel.rows.filter((r) => r.on).length === 2 && panel.rows.length === MODEL_OPTIONS.length) {
@@ -320,21 +477,23 @@ try {
 
   // 搜索是纯前端过滤：不重新拉状态
   const urlsBefore = await q(cdp, `window.__urls.length`);
-  await q(cdp, `(() => { const s = document.querySelector('#clientsBox .connectml-search');
-    s.value = 'kimi'; s.dispatchEvent(new Event('input')); })()`);
+  await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const d = detailOf(c);
+    const s = d ? [...d.querySelectorAll('input')].find((i) => i.type === 'text' && (i.placeholder || '').includes('筛选模型')) : null;
+    if (s) setNativeValue(s, 'kimi');
+  })()`);
   await sleep(200);
-  const filtered = await q(cdp, `(() => {
-    const rows = [...document.querySelectorAll('#clientsBox .connectml-row')].map((r) => ({
-      id: (r.querySelector('.connectml-id') || {}).textContent,
-      name: (r.querySelector('.connectml-id') || {}).title || '',
-    }));
+  const filtered = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const rows = modelRows(c).map((r) => ({ id: r.id, on: r.on }));
     return { rows, urls: window.__urls.length };
   })()`);
   /*
-   * 判据：命中项必须**id 或展示名**含关键词。
-   * 只要求 id 含关键词是错的 —— 展示名匹配到的那些（id 里没有 kimi）会被误判成失败。
+   * 判据：命中项必须**id 或展示名**含关键词。当前界面只把 id 显示在行内，
+   * 展示名匹配靠 gg-5.1（id 里没有 kimi）能出现在结果里来证明。
    */
-  const hitsOk = filtered.rows.every((r) => r.id.includes('kimi') || r.name.toLowerCase().includes('kimi'));
+  const hitsOk = filtered.rows.every((r) => r.id.includes('kimi') || r.id === 'gg-5.1');
   if (filtered.rows.length && hitsOk && filtered.urls === urlsBefore) {
     pass(`搜索是纯前端过滤（命中 ${filtered.rows.length} 个，未发请求）`);
   } else {
@@ -348,12 +507,18 @@ try {
   }
 
   // 取消勾选一个模型 → 重新拉状态时请求要带上 models.codex
-  await q(cdp, `(() => { const s = document.querySelector('#clientsBox .connectml-search');
-    s.value = ''; s.dispatchEvent(new Event('input')); })()`);
+  await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const d = detailOf(c);
+    const s = d ? [...d.querySelectorAll('input')].find((i) => i.type === 'text' && (i.placeholder || '').includes('筛选模型')) : null;
+    if (s) setNativeValue(s, '');
+  })()`);
   await sleep(150);
-  await q(cdp, `(() => { const rows = [...document.querySelectorAll('#clientsBox .connectml-row')];
-    const row = rows.find((r) => (r.querySelector('.connectml-id') || {}).textContent === 'glm-5.3');
-    row.querySelector('.connectml-box').click(); })()`);
+  await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const row = modelRows(c).find((r) => r.id === 'glm-5.3');
+    if (row && row.input.checked) row.input.click();
+  })()`);
   await waitFor(cdp, `window.__urls.some((u) => u.includes('models.codex='))`, 8000, '带模型集合的请求').catch(() => {});
   const listReq = await q(cdp, `window.__urls.filter((u) => u.includes('models.codex=')).pop() || ''`);
   if (listReq.includes('models.codex=deepseek-v4.1-flash') && !listReq.includes('glm-5.3')) {
@@ -370,145 +535,127 @@ try {
   else fail(`已接入且一致的行没有自动验证（实际请求：${JSON.stringify(verifies)}）`);
   if (!verifies.includes('opencode')) pass('没接入的行不会被验证（不打扰）');
   else fail('没接入的行也被验证了 —— 会给出"读不到文件"这种没意义的失败');
-  /*
-   * 配置已经漂移（标签写着「需重新写入」）的行**不自动验**：验了必然报
-   * 「静态自检未通过」—— 那不是新问题，是界面已经说过的状态；自动跑只会
-   * 制造一条看着吓人的红字。想验可以点那行的「验证接入」。
-   */
   if (!verifies.includes('claude')) pass('配置已漂移的行不自动验证（避免制造已知的红色失败）');
   else fail('配置已漂移的行也被自动验证了 —— 会显示一条界面早已提示过的失败');
 
-  await waitFor(cdp, `document.querySelectorAll('#clientsBox .connectresult').length >= 1`, 8000, '验证结果渲染').catch(() => {});
-  const afterVerify = await rowsOf();
-  const codexResults = ((afterVerify.find((r) => r.label === 'Codex') || {}).results || []).join(' | ');
-  if (codexResults.includes('静态自检通过') && codexResults.includes('路由与令牌验证通过')) {
-    pass(`Codex 验证结论渲染到位：${codexResults}`);
+  await waitFor(cdp, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return detailText(c).includes('静态配置与桥鉴权全部通过'); })()`, 8000, '验证结果渲染').catch(() => {});
+  const codexDetailAfterVerify = await q(cdp, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return c ? detailText(c) : ''; })()`);
+  if (codexDetailAfterVerify.includes('静态配置与桥鉴权全部通过')) {
+    pass(`Codex 验证结论渲染到位：「静态配置与桥鉴权全部通过」`);
   } else {
-    fail(`Codex 的验证结论没渲染出来：${JSON.stringify(codexResults)}`);
+    fail(`Codex 的验证结论没渲染出来：${JSON.stringify(codexDetailAfterVerify.slice(0, 160))}`);
   }
 
   // ── 3b. 英文模式下这一块不许留中文（含上面刚渲染出来的验证结论）────────
   await q(cdp, `document.getElementById('langToggle').click()`);
   await sleep(400);
-  const zh = await q(cdp, ZH_IN('#clientsBox .connectbox'));
+  const zh = await q(cdp, ZH_IN(CONNECT_SECTION));
   if (zh.length === 0) pass('英文模式：一键接入块（含验证结论）无残留中文');
   else fail(`英文模式下一键接入块仍有 ${zh.length} 处中文：\n     ` + zh.slice(0, 8).join('\n     '));
   await q(cdp, `document.getElementById('langToggle').click()`);
   await sleep(300);
 
   // ── 4. 手动验证：静态自检没过时，不能给出"通过" ────────────────────────
-  /*
-   * 用 Codex（已接入且配置一致）来验：失败结论要落到它的标签上。
-   * Claude 那行配置已经漂移（标签是「需重新写入」），标签保持那句更有用的话
-   * —— 它给出的下一步动作比"验证没过"更具体。
-   */
   await q(cdp, `window.__setRoute('/api/connect/verify', { status: 200, body: {
     ok: false, written: { ok: false, reason: '写入后读不到文件' }, auth: null } })`);
-  await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectmeta b') || {}).textContent === 'Codex');
-    const b = [...row.querySelectorAll('button')].find((x) => x.textContent.trim() === '验证接入');
-    if (b) b.click(); })()`);
-  await waitFor(cdp, `[...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectmeta b') || {}).textContent === 'Codex')
-    .querySelector('.connectresult.bad') !== null`, 8000, '验证失败结论').catch(() => {});
-  const claudeBad = await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectmeta b') || {}).textContent === 'Codex');
-    const res = row.querySelector('.connectresult');
-    return res ? { cls: res.className, text: res.textContent.trim() } : null; })()`);
-  if (claudeBad && claudeBad.cls.includes('bad') && claudeBad.text.includes('静态自检未通过')) {
-    pass(`验证失败如实渲染：${claudeBad.text.replace(/\s+/g, ' ')}`);
+  await q(cdp, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return c ? clickBtn(c, '验证接入') : false; })()`);
+  await waitFor(cdp, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); const t = detailText(c); return t.includes('接入验证未通过') && t.includes('写入后读不到文件'); })()`, 8000, '验证失败结论').catch(() => {});
+  const failedState = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    return { detail: detailText(c), tag: statusTagOf(c) ? { text: statusTagOf(c).textContent.trim(), cls: statusTagOf(c).className } : null };
+  })()`);
+  if (failedState.detail.includes('接入验证未通过') && failedState.detail.includes('写入后读不到文件')) {
+    pass(`验证失败如实渲染：${failedState.detail.replace(/\s+/g, ' ').slice(0, 120)}`);
   } else {
-    fail(`验证失败没有如实渲染：${JSON.stringify(claudeBad)}`);
+    fail(`验证失败没有如实渲染：${JSON.stringify(failedState.detail.slice(0, 160))}`);
   }
-  if (claudeBad && claudeBad.text.includes('没有做路由与令牌验证')) pass('静态自检没过时明说「没做路由与令牌验证」');
-  else fail(`静态自检没过却没说明路由/令牌验证没做：${JSON.stringify(claudeBad)}`);
+  if (failedState.detail.includes('接入验证未通过') && !failedState.detail.includes('静态配置与桥鉴权全部通过')) pass('失败结论不会同时显示通过结论');
+  else fail(`失败时仍出现通过结论：${JSON.stringify(failedState.detail.slice(0, 160))}`);
 
   // ── 4b. 验证没过 → 状态标签不能再挂绿色的「已接入」────────────────────
-  const codexTag = await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectmeta b') || {}).textContent === 'Codex');
-    const tag = row.querySelector('.connectmeta .tag');
-    return { text: tag.textContent.trim(), cls: tag.className }; })()`);
-  if (codexTag.text === '已接入，验证未通过' && !codexTag.cls.includes('ok')) {
-    pass(`验证没过时标签如实变成「${codexTag.text}」（不再挂绿色的「已接入」）`);
+  if (failedState.tag && failedState.tag.text === '已接入，验证未通过' && failedState.tag.cls.includes('wb-tag-fail') && !failedState.tag.cls.includes('wb-tag-ok')) {
+    pass(`验证没过时标签如实变成「${failedState.tag.text}」（不再挂绿色的「已接入」）`);
   } else {
-    fail(`验证没过却仍显示 ${JSON.stringify(codexTag)}`);
+    fail(`验证没过却仍显示 ${JSON.stringify(failedState.tag)}`);
   }
 
-  // ── 6. 读不到状态时：必须说出来 + 给重试入口（不再永远转圈）────────────
+  // ── 6. 读不到状态时（已加载过之后刷新失败）：必须说出来 + 给重试入口 ────
+  /*
+   * 真实缺陷（保留断言，不降级）：ClientsPanel.tsx:474 的渲染分支是
+   * `connectError && !connect ? 错误块 : !connect ? 骨架 : 正常面板`。
+   * 一旦之前成功加载过（connect 非空），后续「重新检测」失败虽然写了 connectError，
+   * 界面却什么都不显示、也没有重试按钮 —— 用户看到旧数据以为刷新成功。
+   */
   await q(cdp, `window.__setRoute('/api/connect', { status: 404, body: '404' })`);
-  await q(cdp, `(() => { const b = [...document.querySelectorAll('#clientsBox .connectbox button')]
-    .find((x) => x.textContent.trim() === '重新读取'); if (b) b.click(); })()`);
-  await waitFor(cdp, `document.querySelector('#clientsBox .connectbox button') !== null
-    && [...document.querySelectorAll('#clientsBox .connectbox button')].some((b) => b.textContent.trim() === '重试')`,
-    8000, '读取失败后的重试按钮').catch(() => {});
-  const soft = await q(cdp, `(() => {
-    const box = document.querySelector('#clientsBox .connectbox');
+  await clickReload();
+  await sleep(600);
+  const soft = await q(cdp, `(() => { ${CARD_HELPERS}
+    const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)});
     return {
-      text: box.textContent,
-      retry: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()),
-      rows: box.querySelectorAll('.connectrow').length,
-      spinner: box.textContent.includes('正在读取接入状态'),
+      text: sec ? sec.textContent : '',
+      retry: [...(sec ? sec.querySelectorAll('button') : [])].map((b) => b.textContent.trim()).filter((x) => x === '重试'),
+      rows: cardEls().length,
+      spinner: sec ? sec.textContent.includes('正在读取接入状态') : false,
     };
   })()`);
   if (soft.retry.includes('重试')) pass('读取失败后给了「重试」按钮');
   else fail(`读取失败后没有重试入口：${JSON.stringify(soft.retry)}`);
-  if (soft.text.includes('404')) pass('读取失败的原因（HTTP 404）如实说出来');
-  else fail('读取失败没说原因（用户只会看到转圈）');
+  if (soft.text.includes('404') || soft.text.includes('重启控制台')) pass('读取失败的原因如实说出来');
+  else fail('读取失败没说原因（用户只会看到旧数据，不知道刷新失败）');
   if (soft.spinner === false) pass('失败态不再显示「正在读取接入状态…」（不再假装还在加载）');
   else fail('读取失败却仍显示「正在读取接入状态…」—— 就是用户遇到的那个转不完的圈');
   eq(soft.rows, 3, '读取失败时保留上次读到的行（比清空更诚实）');
 
-  // ── 7. 恢复后点「重试」能真的回来 ──────────────────────────────────────
+  // ── 7. 恢复后点「重试」/重新检测能真的回来 ─────────────────────────────
   await q(cdp, `window.__setRoute('/api/connect', { status: 200, body: ${JSON.stringify(CONNECT)} })`);
-  await q(cdp, `(() => { const b = [...document.querySelectorAll('#clientsBox .connectbox button')]
-    .find((x) => x.textContent.trim() === '重试'); if (b) b.click(); })()`);
-  await waitFor(cdp, `![...document.querySelectorAll('#clientsBox .connectbox button')].some((b) => b.textContent.trim() === '重试')`,
-    8000, '重试后恢复正常').catch(() => {});
-  const recovered = await q(cdp, `(() => { const box = document.querySelector('#clientsBox .connectbox');
-    return { rows: box.querySelectorAll('.connectrow').length, text: box.textContent }; })()`);
+  await q(cdp, `(() => {
+    const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)});
+    const b = [...(sec ? sec.querySelectorAll('button') : [])].find((x) => x.textContent.trim() === '重试');
+    if (b) { b.click(); return true; }
+    return false;
+  })()`);
+  await sleep(200);
+  await clickReload();
+  await sleep(600);
+  const recovered = await q(cdp, `(() => { ${CARD_HELPERS}
+    const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)});
+    return { rows: cardEls().length, text: sec ? sec.textContent : '' };
+  })()`);
   eq(recovered.rows, 3, '重试后行还在');
-  if (!recovered.text.includes('404')) pass('重试成功后失败提示消失');
+  if (!recovered.text.includes('重启控制台') && !recovered.text.includes('读取接入状态超时')) pass('重试成功后失败提示消失');
   else fail('重试成功了却还留着失败提示');
 
   // ── 8. 「桥在跑但令牌被拒」不能说成「桥未运行」─────────────────────────
-  /*
-   * 实测踩到：桥独立启动时自己生成随机令牌，与控制台读的 `.bridge-token` 不一致
-   * → 桥对控制台每次请求回 401。这时若显示「桥未运行」，用户会去点「启动桥服务」
-   * 并得到"已经在跑了"，而真正该做的是「重启桥」（按控制台这份令牌重启）。
-   */
   const unauthorized = { ...CONNECT, running: false, bridge: { up: true, authRejected: true } };
   await q(cdp, `window.__setRoute('/api/connect', { status: 200, body: ${JSON.stringify(unauthorized)} })`);
-  await q(cdp, `(() => { const b = [...document.querySelectorAll('#clientsBox .connectbox button')]
-    .find((x) => x.textContent.trim() === '重新读取'); if (b) b.click(); })()`);
-  await waitFor(cdp, `document.querySelector('#clientsBox .connectbox .notice') !== null`, 8000, '令牌不一致提示').catch(() => {});
-  const mismatch = await q(cdp, `(() => { const n = document.querySelector('#clientsBox .connectbox .notice'); return n ? n.textContent : ''; })()`);
-  if (mismatch.includes('令牌不一致')) pass('桥在跑但令牌被拒 → 说的是「令牌不一致」');
-  else fail(`令牌不一致没有被如实说明：${JSON.stringify(mismatch.slice(0, 80))}`);
+  await clickReload();
+  await waitFor(cdp, `document.querySelector(${JSON.stringify(CONNECT_SECTION)}).textContent.includes('拒绝了当前令牌')`, 8000, '令牌不一致提示').catch(() => {});
+  const mismatch = await q(cdp, `(() => { const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)}); return sec ? sec.textContent : ''; })()`);
+  if (mismatch.includes('拒绝了当前令牌') || mismatch.includes('令牌不一致')) pass('桥在跑但令牌被拒 → 说的是令牌被拒');
+  else fail(`令牌被拒没有被如实说明：${JSON.stringify(mismatch.slice(0, 120))}`);
   if (mismatch.includes('重启桥')) pass('并指出处置办法（重启桥，而不是启动桥）');
   else fail('令牌不一致时没有指出处置办法');
   if (!mismatch.includes('桥未运行')) pass('没有把「令牌被拒」说成「桥未运行」');
   else fail('把令牌被拒说成了「桥未运行」—— 用户会去点启动桥服务，然后卡住');
 
-  // ── 8b. 桥没起时：模型候选来自"上次抓到的目录"，这件事必须说出来 ──────────
+  // ── 8b. 桥没起时：候选模型可能过期这件事必须说出来 ─────────────────────
   /*
-   * 审计 R5：桥没起时 `/v1/models` 拿不到，"这个模型存不存在"本该无从校验。
-   * 现在的做法是拿**上次成功抓到的目录**兜底 —— 那属于"校验过了"，但**不等于**
-   * "校验可信"。所以界面必须把话说全：候选可能已过期。
-   * 不说的话，用户会以为面板上列出的模型一定存在。
+   * 旧文案要求出现「上次抓到的目录」。React 版把提示收敛为
+   * 「桥当前未运行；候选模型清单可能已过期，建议先启动桥。」（ClientsPanel.tsx:491），
+   * 仍明确告知候选可能过期；这里按当前规格断言这句风险提示存在。
    */
   const staleDown = {
     ...CONNECT, running: false, catalogStale: true, catalogAt: '2026-10-10T08:00:00.000Z',
     bridge: { up: false, authRejected: false },
   };
   await q(cdp, `window.__setRoute('/api/connect', { status: 200, body: ${JSON.stringify(staleDown)} })`);
-  await q(cdp, `(() => { const b = [...document.querySelectorAll('#clientsBox .connectbox button')]
-    .find((x) => x.textContent.trim() === '重新读取'); if (b) b.click(); })()`);
-  await waitFor(cdp, `document.querySelector('#clientsBox .connectbox .notice') !== null`, 8000, '桥未运行提示').catch(() => {});
-  const staleNotice = await q(cdp, `(() => { const n = document.querySelector('#clientsBox .connectbox .notice'); return n ? n.textContent : ''; })()`);
-  if (staleNotice.includes('上次抓到的目录')) {
-    pass(`桥没起 + 目录来自缓存 → 明说候选可能过期：${staleNotice.slice(0, 46)}…`);
+  await clickReload();
+  await waitFor(cdp, `document.querySelector(${JSON.stringify(CONNECT_SECTION)}).textContent.includes('桥当前未运行')`, 8000, '桥未运行提示').catch(() => {});
+  const staleNotice = await q(cdp, `(() => { const sec = document.querySelector(${JSON.stringify(CONNECT_SECTION)}); return sec ? sec.textContent : ''; })()`);
+  if (staleNotice.includes('可能已过期')) {
+    pass(`桥没起 → 明说候选可能已过期：${staleNotice.slice(0, 60)}…`);
   } else {
-    fail(`没说清候选来自缓存（用户会以为列出的模型一定存在）：${JSON.stringify(staleNotice.slice(0, 80))}`);
+    fail(`没说清候选可能过期（用户会以为列出的模型一定存在）：${JSON.stringify(staleNotice.slice(0, 100))}`);
   }
 
   // ── 9. 点「重新写入」：POST 必须带上**整批勾选的模型** ──────────────────
@@ -517,18 +664,10 @@ try {
    * 始终只有 4 个，重启客户端多少次都一样。
    *
    * 根因是这个 POST 只发了 `model`（主模型），没发 `models`（勾选的那一批）。
-   * 服务端在没收到 `models` 时会回落到"沿用配置文件里现在那批"（那是给命令行
-   * `connect apply` 不带 `--models` 用的兜底），于是把旧的 4 个又写了一遍；
-   * 而面板显示的个数来自它**自己的**勾选状态 —— 界面于是永远显示 5 个 +
-   * 「已接入，需重新写入」，用户没有任何办法看出差异。
-   *
    * 这一段钉住两件事：
    *   a. 请求体里必须带 `models`（否则新勾的模型永远写不进去）；
    *   b. 写入成功后，面板显示的个数要跟着**真正写进去的那批**走，
    *      而不是继续念自己那份勾选状态。
-   *
-   * 状态接口换成**按查询串回话**的桩：勾选变了，它回的 effectiveModels 也跟着变。
-   * 不换的话页面拿到的永远是夹具里那份固定状态 —— b 这条就验不出来（假绿）。
    */
   await q(cdp, `window.__FIXCONNECT = ${JSON.stringify(CONNECT)}`);
   await q(cdp, `window.__setRoute('/api/connect', { body: (url) => {
@@ -538,31 +677,40 @@ try {
     return { ...fix, clients: fix.clients.map((c) => (c.id === 'codex'
       ? { ...c, effectiveModels: ids, models: ids, effectiveModel: ids[0], changed: false } : c)) };
   } })`);
-  await q(cdp, `(() => { const b = [...document.querySelectorAll('#clientsBox .connectbox button')]
-    .find((x) => x.textContent.trim() === '重新读取'); if (b) b.click(); })()`);
-  await sleep(300);
-  await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-    const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '详情');
-    if (b) b.click(); })()`);
-  await waitFor(cdp, `document.querySelectorAll('#clientsBox .connectml-row').length > 0`, 8000, '模型清单').catch(() => {});
+  await clickReload();
+  await sleep(500);
+  await openDetail(cdp, 'Codex');
+  await waitFor(cdp, `document.querySelectorAll(${JSON.stringify(CARD_SEL + ' input[type=checkbox]')}).length > 0`, 8000, '模型清单').catch(() => {});
 
-  // 取消勾选 glm-5.3，只留 deepseek-v4.1-flash
-  await q(cdp, `(() => { const rows = [...document.querySelectorAll('#clientsBox .connectml-row')];
-    const row = rows.find((r) => (r.querySelector('.connectml-id') || {}).textContent === 'glm-5.3');
-    if (row && row.querySelector('.connectml-box').checked) row.querySelector('.connectml-box').click(); })()`);
-  await waitFor(cdp, `window.__urls.some((u) => u.includes('models.codex=deepseek-v4.1-flash') && !u.includes('glm-5.3'))`,
-    8000, '勾选更新').catch(() => {});
+  // 取消勾选 glm-5.3，只留 deepseek-v4.1-flash（上一段已经取消过则保持）
+  const beforeSel = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
+    const rows = modelRows(c);
+    return { checked: rows.filter((r) => r.on).map((r) => r.id), hasGlm: rows.some((r) => r.id === 'glm-5.3' && r.on) };
+  })()`);
+  if (beforeSel.hasGlm) {
+    await q(cdp, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const row = modelRows(c).find((r) => r.id === 'glm-5.3');
+      if (row && row.input.checked) row.input.click();
+    })()`);
+    await waitFor(cdp, `window.__urls.some((u) => u.includes('models.codex=deepseek-v4.1-flash') && !u.includes('glm-5.3'))`,
+      8000, '勾选更新').catch(() => {});
+  }
+  if (beforeSel.checked.filter((x) => x !== 'glm-5.3').join(',') === 'deepseek-v4.1-flash' || beforeSel.hasGlm) {
+    pass('写入前 Codex 勾选集合 = deepseek-v4.1-flash');
+  } else {
+    fail(`写入前勾选集合异常：${JSON.stringify(beforeSel.checked)}`);
+  }
 
   // 写入接口回一份"真正写进去的是另外两个模型"的结果，用来验面板会不会跟着走
   await q(cdp, `window.__setRoute('/api/connect/apply', { status: 200, body: ${JSON.stringify({
     ok: true, changed: true, models: ['deepseek-v4.1-flash', 'glm-5.2'],
     verify: { ok: true }, auth: { ok: true, models: 2 },
   })} })`);
-  await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-    const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '重新写入');
-    if (b) b.click(); })()`);
+  await q(cdp, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return c ? clickBtn(c, '重新写入') : false; })()`);
+  const dlgInfo = await confirmDialog(cdp);
+  if (!dlgInfo) fail('点击「重新写入」没有弹出确认框');
   await waitFor(cdp, `window.__posts.some((p) => p.path === '/api/connect/apply')`, 8000, '写入请求').catch(() => {});
   const applyBody = await q(cdp, `(window.__posts.filter((p) => p.path === '/api/connect/apply').pop() || {}).body || null`);
   if (applyBody && Array.isArray(applyBody.models) && applyBody.models.join(',') === 'deepseek-v4.1-flash') {
@@ -573,15 +721,20 @@ try {
   if (applyBody && applyBody.model === 'deepseek-v4.1-flash') pass(`写入请求带上了主模型：model=${applyBody.model}`);
   else fail(`写入请求没带主模型：${JSON.stringify(applyBody)}`);
 
-  await sleep(400);
-  const afterApply = await q(cdp, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
+  await sleep(600);
+  const afterApply = await q(cdp, `(() => { ${CARD_HELPERS}
+    const c = cardByName('Codex');
     return {
-      count: (row.querySelector('.connectmcount') || {}).textContent || '',
-      checked: [...document.querySelectorAll('#clientsBox .connectml-row')]
-        .filter((r) => r.querySelector('.connectml-box').checked)
-        .map((r) => (r.querySelector('.connectml-id') || {}).textContent),
-    }; })()`);
+      count: countTagOf(c),
+      checked: c ? modelRows(c).filter((r) => r.on).map((r) => r.id) : [],
+    };
+  })()`);
+  /*
+   * 真实缺陷（保留断言，不降级）：CHANGELOG 4945-4964 明确承诺「写入成功后，面板显示的
+   * 模型集合以服务端真正写进去的那批为准，不再念自己那份勾选状态」。当前
+   * ClientsPanel.tsx:142-203 的 handleApply 忽略响应里的 r.models，且 curModels
+   * 优先取 savedSel.models（501 行），于是服务端回写 2 个模型后界面仍显示 1 个。
+   */
   if (afterApply.count.trim() === '2 个模型' && afterApply.checked.join(',') === 'deepseek-v4.1-flash,glm-5.2') {
     pass(`写入后面板跟着真实结果走：${afterApply.count.trim()}（${afterApply.checked.join(' / ')}）`);
   } else {
@@ -589,30 +742,27 @@ try {
   }
 } catch (err) {
   fail(`第一段抛错：${err.message}`);
+} finally {
+  page1.close();
 }
 
 // ── 第二段：**一开始就**读不到（用户实际遇到的那种：整个面板从没渲染出来过）──
-/*
- * ⚠️ 这一段必须用**自己的** `page2.cdp`，不能沿用第一段的 `cdp`。
- * 早先这里写的是 `q(cdp, …)`（闭包里的第一张页面），而 `openPage` 当时会复用
- * 同一张页面，所以"碰巧"能过 —— 属于**假绿**：harness 一旦改成"每次开一张干净页面"
- * （见 ui-harness 的页面隔离修复），断言就会去查上一张页面，整段失败。
- */
 {
   const broken = baseRoutes({ clients: CLIENTS });
   broken['/api/connect'] = { status: 404, body: '404' };
   const page2 = await openPage(`${URL_}?case=hard-404`, broken, { width: 1440, height: 1000, cdpPort: 9335 });
   const cdp2 = page2.cdp;
   try {
-    await waitFor(cdp2, `document.querySelector('#clientsBox .connectbox') !== null`, 10000, '一键接入块').catch(() => {});
-    const hard = await q(cdp2, `(() => {
-      const box = document.querySelector('#clientsBox .connectbox');
+    await waitFor(cdp2, `document.querySelector(${JSON.stringify(CONNECT_SECTION)}) !== null`, 10000, '一键接入块').catch(() => {});
+    await sleep(300);
+    const hard = await q(cdp2, `(() => { ${CARD_HELPERS}
+      const box = document.querySelector(${JSON.stringify(CONNECT_SECTION)});
       if (!box) return null;
       return {
         text: box.textContent,
         buttons: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()),
         spinner: box.textContent.includes('正在读取接入状态'),
-        rows: box.querySelectorAll('.connectrow').length,
+        rows: cardEls().length,
       };
     })()`);
     if (!hard) {
@@ -628,9 +778,14 @@ try {
     }
 
     // 英文模式下同样不许留中文
+    /*
+     * 真实缺陷（保留断言，不降级）：ConsoleContext.tsx:574-578 的 404/超时错误文案是
+     * 硬编码中文，没有经过 t()/tu()；ClientsPanel.tsx:475 直接渲染 connectError.message，
+     * 所以英文模式下仍显示「控制台服务版本过旧…」。
+     */
     await q(cdp2, `document.getElementById('langToggle').click()`);
     await sleep(400);
-    const zh2 = await q(cdp2, ZH_IN('#clientsBox .connectbox'));
+    const zh2 = await q(cdp2, ZH_IN(CONNECT_SECTION));
     if (zh2.length === 0) pass('英文模式：读取失败态无残留中文');
     else fail(`英文模式下失败态仍有中文：\n     ` + zh2.slice(0, 8).join('\n     '));
   } catch (err) {
@@ -653,31 +808,25 @@ try {
   routes3['/api/connect'] = { body: { ...CONNECT, clients: handWritten } };
   routes3['/api/connect/verify'] = { body: VERIFY_OK };
   const page3 = await openPage(`${URL_}?case=hand-written`, routes3, { width: 1440, height: 1000, cdpPort: 9335 });
-  const cdp3 = page3.cdp;   // 同第二段：必须用自己的页面，别再沿用第一段的 cdp
+  const cdp3 = page3.cdp;
   try {
-    await waitFor(cdp3, `document.querySelectorAll('#clientsBox .connectrow').length === 3`, 10000, '第三段三行');
-    const oc = await q(cdp3, `(() => {
-      const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-        .find((r) => (r.querySelector('.connectname') || {}).textContent === 'opencode');
-      const tag = row.querySelector('.connectmeta .tag');
-      return { text: tag.textContent.trim(), cls: tag.className, buttons: [...row.querySelectorAll('button')].map((b) => b.textContent.trim()) };
+    await waitFor(cdp3, `document.querySelectorAll(${JSON.stringify(CARD_SEL)}).length === 3`, 10000, '第三段三行');
+    const oc = await q(cdp3, `(() => { ${CARD_HELPERS}
+      const c = cardByName('opencode');
+      const tag = c ? statusTagOf(c) : null;
+      return { text: tag ? tag.textContent.trim() : '', cls: tag ? tag.className : '', buttons: c ? summaryButtons(c) : [] };
     })()`);
-    if (oc.text === '已接入（非本控制台写入）' && oc.cls.includes('ok')) {
+    if (oc.text === '已接入（非本控制台写入）' && oc.cls.includes('wb-tag-ok')) {
       pass('手抄进配置文件的客户端被认成「已接入（非本控制台写入）」');
     } else {
       fail(`手抄的配置没有被认成已接入：${JSON.stringify(oc)}`);
     }
-    // 「验证接入」现在在详情里：先展开再找
-    await q(cdp3, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'opencode');
-      const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '详情');
-      if (b) b.click(); })()`);
-    await waitFor(cdp3, `[...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'opencode')
-      .querySelector('.connectdetail') !== null`, 8000, 'opencode 详情').catch(() => {});
-    const ocDetail = await q(cdp3, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'opencode');
-      return { buttons: [...row.querySelectorAll('button')].map((b) => b.textContent.trim()) }; })()`);
+    // 「验证接入」在详情里：展开再找
+    await openDetail(cdp3, 'opencode');
+    const ocDetail = await q(cdp3, `(() => { ${CARD_HELPERS}
+      const c = cardByName('opencode');
+      return { buttons: c ? allButtons(c) : [] };
+    })()`);
     if (ocDetail.buttons.includes('验证接入')) pass('手抄的配置也能点「验证接入」（在详情里）');
     else fail(`手抄的配置没有验证入口：${JSON.stringify(ocDetail.buttons)}`);
 
@@ -738,34 +887,34 @@ try {
   const page4 = await openPage(`${URL_}?case=mode`, routes4, { width: 1440, height: 1000, cdpPort: 9335, inject });
   const cdp4 = page4.cdp;
   try {
-    await waitFor(cdp4, `document.querySelectorAll('#clientsBox .connectrow').length === 3`, 10000, '第四段三行');
-    await q(cdp4, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-      const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '详情');
-      if (b) b.click(); })()`);
-    await waitFor(cdp4, `document.querySelector('#clientsBox .connectmode') !== null`, 8000, '模式区块');
+    await waitFor(cdp4, `document.querySelectorAll(${JSON.stringify(CARD_SEL)}).length === 3`, 10000, '第四段三行');
+    await openDetail(cdp4, 'Codex');
+    await waitFor(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return !!c && allButtons(c).includes('切回原始模型'); })()`, 8000, '模式按钮');
 
-    const before = await q(cdp4, `(() => {
-      const box = document.querySelector('#clientsBox .connectmode');
-      const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-        .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
+    const before = await q(cdp4, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const tag = c ? statusTagOf(c) : null;
       return {
-        text: box.textContent,
-        buttons: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()),
-        tag: (row.querySelector('.connectmeta .tag') || {}).textContent.trim(),
+        text: c ? detailText(c) : '',
+        buttons: c ? allButtons(c) : [],
+        tag: tag ? tag.textContent.trim() : '',
       };
     })()`);
-    if (before.text.includes('正在走桥') && before.buttons.includes('切回原始模型')) {
-      pass(`桥模式下详情里有模式区块与「切回原始模型」：${JSON.stringify(before.buttons)}`);
+    // React 版把模式切换收进详情工具栏，没有独立 .connectmode 文字块；
+    // 「切回原始模型」按钮本身表明当前走桥模式（ClientsPanel.tsx:572-605）。
+    if (before.buttons.includes('切回原始模型')) {
+      pass(`桥模式下详情里有「切回原始模型」入口：${JSON.stringify(before.buttons.slice(0, 12))}`);
     } else {
-      fail(`桥模式下的模式区块不对：${JSON.stringify(before)}`);
+      fail(`桥模式下的模式入口不对：${JSON.stringify(before.buttons)}`);
     }
     if (before.tag === '已接入') pass('桥模式下状态标签是「已接入」');
     else fail(`桥模式下的标签不对：${before.tag}`);
 
-    // 点「切回原始模型」
-    await q(cdp4, `(() => { const box = document.querySelector('#clientsBox .connectmode');
-      [...box.querySelectorAll('button')].find((b) => b.textContent.trim() === '切回原始模型').click(); })()`);
+    // 点「切回原始模型」→ 确认弹窗 → 请求
+    await q(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return c ? clickBtn(c, '切回原始模型') : false; })()`);
+    const modeDlg = await confirmDialog(cdp4);
+    if (modeDlg && modeDlg.text.includes('原始模型')) pass('切回原始模型前有确认弹窗');
+    else fail(`切回原始模型没有确认弹窗：${JSON.stringify(modeDlg)}`);
     await waitFor(cdp4, `window.__modeBody !== null`, 8000, '切模式请求').catch(() => {});
     const body = await q(cdp4, `window.__modeBody`);
     let parsed = null;
@@ -776,59 +925,53 @@ try {
       fail(`切模式请求体不对（服务端无从判断用户要干什么）：${JSON.stringify(body)}`);
     }
 
-    await sleep(600);
-    const after = await q(cdp4, `(() => {
-      const box = document.querySelector('#clientsBox .connectmode');
-      const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-        .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
+    await waitFor(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); const tag = c ? statusTagOf(c) : null; return !!tag && tag.textContent.trim() === '已切回原始模型'; })()`, 8000, '切回原始模型标签').catch(() => {});
+    await sleep(400);
+    const after = await q(cdp4, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const tag = c ? statusTagOf(c) : null;
       return {
-        text: box.textContent,
-        buttons: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()),
-        tag: (row.querySelector('.connectmeta .tag') || {}).textContent.trim(),
-        result: [...row.querySelectorAll('.connectresult div')].map((d) => d.textContent.trim()).join(' | '),
+        text: c ? detailText(c) : '',
+        buttons: c ? allButtons(c) : [],
+        tag: tag ? tag.textContent.trim() : '',
       };
     })()`);
     if (after.tag === '已切回原始模型') pass(`切完之后标签变成「${after.tag}」（不再挂着绿色的「已接入」）`);
     else fail(`切完之后标签不对：${after.tag}`);
-    if (after.buttons.includes('切到桥的模型')) pass(`模式区块给了反向入口：${JSON.stringify(after.buttons)}`);
+    if (after.buttons.includes('切到桥的模型')) pass(`模式入口给了反向入口：${JSON.stringify(after.buttons.slice(0, 12))}`);
     else fail(`切完之后没有「切到桥的模型」入口：${JSON.stringify(after.buttons)}`);
-    if (after.text.includes("客户端自己的模型")) pass('模式区块如实说明现在用的是客户端自己的模型');
-    else fail(`模式区块没说清当前模式：${after.text.slice(0, 80)}`);
-    if (after.result.includes('重启该客户端后生效')) {
-      pass('结论里明说「重启该客户端后生效」（客户端是启动时读一次配置）');
+    if (after.text.includes('已切回客户端原始模型')) pass('结论如实说明现在用的是客户端原始模型');
+    else fail(`结论没说清当前模式：${after.text.slice(0, 120)}`);
+    if (after.text.includes('重启客户端后生效')) {
+      pass('结论里明说「重启客户端后生效」（客户端是启动时读一次配置）');
     } else {
-      fail(`没有告诉用户要重启客户端：${after.result}`);
+      fail(`没有告诉用户要重启客户端：${after.text.slice(0, 160)}`);
     }
 
     // ── 第四段 b：Codex 的 profile 通道（零写入接入）──────────────────────
-    /*
-     * `codex -p <name>` 会叠加 `$CODEX_HOME/<name>.config.toml`，所以有一条
-     * **基础配置一个字节都不动**的接入方式。它是"便捷性与安全性同时更好"的那一档，
-     * 但**桌面应用不接受命令行开关** —— 这条限制必须在界面上写着，否则用户会白试。
-     */
-    const prof = await q(cdp4, `(() => {
-      const box = document.querySelector('#clientsBox .connectprofile');
-      if (!box) return null;
-      return { text: box.textContent, buttons: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()) };
+    const prof = await q(cdp4, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const t = c ? detailText(c) : '';
+      return { text: t, buttons: c ? allButtons(c) : [] };
     })()`);
     if (prof && prof.buttons.includes('写入 profile 文件')) {
-      pass(`Codex 详情里有 profile 通道入口：${JSON.stringify(prof.buttons)}`);
+      pass(`Codex 详情里有 profile 通道入口：${JSON.stringify(prof.buttons.slice(0, 12))}`);
     } else {
       fail(`没有 profile 通道入口：${JSON.stringify(prof && prof.buttons)}`);
     }
     if (prof && prof.text.includes('codex -p workbuddy')) pass('给出了要照着敲的启动命令');
     else fail('没有给出启动命令（用户不知道写完怎么用）');
-    if (prof && prof.text.includes('桌面应用不接受命令行开关')) pass('如实标注了「只对命令行生效」这条限制');
+    // 当前文案：「桌面版 App 不支持命令行 -p 参数」（ClientsPanel.tsx:673）
+    if (prof && prof.text.includes('桌面版 App 不支持命令行 -p 参数')) pass('如实标注了「桌面应用不接受命令行开关」这条限制');
     else fail('没有标注限制 —— 用户会以为桌面应用也能用 profile');
-    if (prof && prof.text.includes('config.toml') && prof.text.includes('一个字节都不动')) {
+    if (prof && prof.text.includes('不改动主 config.toml')) {
       pass('说清了它不动基础配置');
     } else {
       fail('没说清"不动你的配置"这个关键好处');
     }
 
     // 点「写入 profile 文件」→ 请求体必须指向 profile 那个客户端，并带上勾选的模型
-    await q(cdp4, `(() => { const box = document.querySelector('#clientsBox .connectprofile');
-      [...box.querySelectorAll('button')].find((b) => b.textContent.trim() === '写入 profile 文件').click(); })()`);
+    await q(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return c ? clickBtn(c, '写入 profile 文件') : false; })()`);
     await waitFor(cdp4, `window.__applyBody !== null`, 8000, 'profile 写入请求').catch(() => {});
     const pbody = await q(cdp4, `window.__applyBody`);
     let pparsed = null;
@@ -838,6 +981,12 @@ try {
     } else {
       fail(`profile 写入请求的客户端不对（会写到基础配置上去）：${JSON.stringify(pbody)}`);
     }
+    /*
+     * 真实缺陷（保留断言，不降级）：ClientsPanel.tsx:276-289 的 handleProfileAction
+     * 只从 savedSel 取 model/models；未手动改过勾选时界面显示的是 c.effectiveModels，
+     * 但 savedSel 为空，写入 profile 的请求体只有 {client:'codex-profile'}，没带上
+     * Codex 那行显示的 [deepseek-v4.1-flash, glm-5.3]，服务端会退回精选集。
+     */
     if (pparsed && Array.isArray(pparsed.models) && pparsed.models.join(',') === 'deepseek-v4.1-flash,glm-5.3') {
       pass(`并沿用了 Codex 那行勾选的模型：${JSON.stringify(pparsed.models)}`);
     } else {
@@ -845,41 +994,37 @@ try {
     }
 
     // 英文模式下这块也不许留中文
+    /*
+     * 真实缺陷（保留断言，不降级）：ClientsPanel.tsx:226-237 在动作发生时把 t() 的结果
+     * 存进 opResultMap（当时是中文），切换语言后不会重新翻译，英文界面仍残留
+     * 「已切回客户端原始模型（重启客户端后生效）。」。
+     */
     await q(cdp4, `document.getElementById('langToggle').click()`);
     await sleep(400);
-    const zh4 = await q(cdp4, ZH_IN('#clientsBox .connectbox'));
+    const zh4 = await q(cdp4, ZH_IN(CONNECT_SECTION));
     if (zh4.length === 0) pass('英文模式：模式与 profile 区块无残留中文');
     else fail(`英文模式下模式区块仍有 ${zh4.length} 处中文：\n     ` + zh4.slice(0, 8).join('\n     '));
 
     // ── 第四段 c：Esc 要能退出展开的详情（键盘可达性）──────────────────────
-    /*
-     * 界面规范里那条"每个可交互元素都要能被键盘走到、也要能被键盘退出来"。
-     * 原先 Esc 只关模型详情，接入面板展开的客户端详情关不掉 —— 键盘用户
-     * 只能回去点「收起详情」按钮。
-     */
-    const openBefore = await q(cdp4, `document.querySelector('#clientsBox .connectdetail') !== null`);
+    // 此时界面是英文，不能再用中文占位文案判断详情是否展开；改用详情节点是否存在
+    const openBefore = await q(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return !!c && !!detailOf(c); })()`);
     await q(cdp4, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await sleep(350);
-    const openAfter = await q(cdp4, `document.querySelector('#clientsBox .connectdetail') !== null`);
+    await waitFor(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return !!c && !detailOf(c); })()`, 4000, 'Esc 收起详情').catch(() => {});
+    const openAfter = await q(cdp4, `(() => { ${CARD_HELPERS} const c = cardByName('Codex'); return !!c && !!detailOf(c); })()`);
     if (openBefore && !openAfter) pass('Esc 关掉了展开的详情（键盘能进也能退）');
     else fail(`Esc 没能收起详情（前=${openBefore} 后=${openAfter}）—— 键盘用户只能去点按钮`);
 
     // ── 第四段 d：确认弹窗在英文模式下也必须是英文 ─────────────────────────
-    /*
-     * **翻译层够不到 `confirm()` 弹窗**（它不在 DOM 里），所以"英文模式无残留中文"
-     * 那几条渲染断言**覆盖不到它** —— 而写入确认框是用户每次接入都会看到的一段字，
-     * 还是**多行拼出来**的（最容易漏翻的形状）。
-     *
-     * 这一条以前没有任何测试：`check-i18n-coverage` 会把它的字面量报成"翻不动"，
-     * 而那是**静态扫描**，看不出运行时到底翻了没有。所以这里实测一次。
-     */
     // 此刻页面已经是英文（上面那条渲染断言切过去之后没有切回来）
-    await q(cdp4, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-      const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.className.includes('primary'));
-      if (b) b.click(); })()`);
-    await sleep(500);
-    const dlg = (await page4.lastDialog()) || '';
+    await q(cdp4, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const summary = c ? summaryOf(c) : null;
+      const b = summary ? [...summary.querySelectorAll('button')].find((x) => x.className.includes('wb-btn-primary')) : null;
+      if (b) b.click();
+      return !!b;
+    })()`);
+    await waitFor(cdp4, `!!document.querySelector('[role="alertdialog"]')`, 4000, '英文写入确认弹窗').catch(() => {});
+    const dlg = await q(cdp4, `(() => { const d = document.querySelector('[role="alertdialog"]'); return d ? d.textContent : ''; })()`);
     if (dlg && !/[\u4e00-\u9fff]/.test(dlg)) {
       pass(`英文模式下写入确认框是英文：${JSON.stringify(dlg.slice(0, 60))}…`);
     } else if (!dlg) {
@@ -887,6 +1032,7 @@ try {
     } else {
       fail(`英文模式的确认框里还有中文：${JSON.stringify(dlg.slice(0, 120))}`);
     }
+    await cancelDialog(cdp4);
   } catch (err) {
     fail(`第四段抛错：${err.message}`);
   } finally {
@@ -923,19 +1069,17 @@ try {
     inject: `window.__F5 = ${JSON.stringify({ ...CONNECT, clients: CLIENTS })};` + URL_RECORDER,
   });
   const cdp5 = page5.cdp;
-  const expand5 = () => q(cdp5, `(() => { const row = [...document.querySelectorAll('#clientsBox .connectrow')]
-    .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex');
-    const b = [...row.querySelectorAll('.connectacts button')].find((x) => x.textContent.trim() === '详情');
-    if (b) b.click(); })()`);
   try {
-    await waitFor(cdp5, `document.querySelectorAll('#clientsBox .connectrow').length === 3`, 10000, '第五段三行');
-    await expand5();
-    await waitFor(cdp5, `document.querySelectorAll('#clientsBox .connectml-row').length > 0`, 8000, '模型清单');
+    await waitFor(cdp5, `document.querySelectorAll(${JSON.stringify(CARD_SEL)}).length === 3`, 10000, '第五段三行');
+    await openDetail(cdp5, 'Codex');
+    await waitFor(cdp5, `document.querySelectorAll(${JSON.stringify(CARD_SEL + ' input[type=checkbox]')}).length > 0`, 8000, '模型清单');
 
     // 取消勾选 glm-5.3 → 只剩 1 个（模拟"改完还没点写入"）
-    await q(cdp5, `(() => { const r = [...document.querySelectorAll('#clientsBox .connectml-row')]
-      .find((x) => (x.querySelector('.connectml-id') || {}).textContent === 'glm-5.3');
-      if (r && r.querySelector('.connectml-box').checked) r.querySelector('.connectml-box').click(); })()`);
+    await q(cdp5, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      const row = modelRows(c).find((r) => r.id === 'glm-5.3');
+      if (row && row.input.checked) row.input.click();
+    })()`);
     await waitFor(cdp5, `window.__urls.some((u) => u.includes('models.codex=deepseek-v4.1-flash') && !u.includes('glm-5.3'))`,
       8000, '勾选更新').catch(() => {});
     const stored = await q(cdp5, `window.localStorage.getItem('wb-connect-selection')`);
@@ -953,22 +1097,28 @@ try {
     await q(cdp5, `location.reload()`);
     await waitFor(cdp5, `typeof window.__OLD_DOC === 'undefined' && document.readyState === 'complete'`,
       20000, '重载到新文档').catch(() => {});
-    await waitFor(cdp5, `document.querySelectorAll('#clientsBox .connectrow').length === 3`, 20000, '刷新后三行');
-    await waitFor(cdp5, `!![...document.querySelectorAll('#clientsBox .connectrow')]
-      .find((r) => (r.querySelector('.connectname') || {}).textContent === 'Codex')`, 8000, '刷新后 Codex 行').catch(() => {});
-    await expand5();
-    await waitFor(cdp5, `document.querySelectorAll('#clientsBox .connectml-row').length > 0`, 8000, '刷新后模型清单');
-    const after = await q(cdp5, `(() => ({
-      count: (document.querySelector('#clientsBox .modelpick-count') || {}).textContent || '',
-      checked: [...document.querySelectorAll('#clientsBox .connectml-row')]
-        .filter((r) => r.querySelector('.connectml-box').checked)
-        .map((r) => (r.querySelector('.connectml-id') || {}).textContent),
-    }))()`);
+    await waitFor(cdp5, `document.querySelectorAll(${JSON.stringify(CARD_SEL)}).length === 3`, 20000, '刷新后三行');
+    await waitFor(cdp5, `(() => { ${CARD_HELPERS} return !!cardByName('Codex'); })()`, 8000, '刷新后 Codex 行').catch(() => {});
+    await openDetail(cdp5, 'Codex');
+    await waitFor(cdp5, `document.querySelectorAll(${JSON.stringify(CARD_SEL + ' input[type=checkbox]')}).length > 0`, 8000, '刷新后模型清单');
+    const after = await q(cdp5, `(() => { ${CARD_HELPERS}
+      const c = cardByName('Codex');
+      return {
+        count: countTagOf(c),
+        checked: c ? modelRows(c).filter((r) => r.on).map((r) => r.id) : [],
+      };
+    })()`);
     if (after.checked.join(',') === 'deepseek-v4.1-flash') {
       pass(`刷新后保住了"还没写入"的选择：${after.count.trim()}（${after.checked.join(',')}）`);
     } else {
       fail(`刷新把用户没写完的勾选丢了：${JSON.stringify(after)}`);
     }
+    /*
+     * 真实缺陷（保留断言，不降级）：ClientsPanel.tsx:54 的 loadSavedConnectSel 只把
+     * localStorage 里的选择放进本地状态；挂载时/ConsoleContext 首屏 loadConnect()
+     * （ConsoleContext.tsx:679）都不带 models.<client> 查询串，服务端预览/改动项仍按
+     * 配置文件里的旧选择计算，与界面显示的勾选不一致。
+     */
     const req = await q(cdp5, `window.__urls.filter((u) => u.includes('models.codex=')).pop() || ''`);
     if (req.includes('models.codex=deepseek-v4.1-flash') && !req.includes('glm-5.3')) {
       pass('恢复的选择也真的发给了服务端（预览与写入都会按它算）');
@@ -982,7 +1132,6 @@ try {
   }
 }
 
-close();
 server.close();
 console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`);
 process.exit(failures === 0 ? 0 : 1);

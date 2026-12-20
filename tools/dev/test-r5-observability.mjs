@@ -5,6 +5,16 @@
  *
  * 覆盖：诊断报告内容与「不含令牌值」、请求明细 CSV 的范围一致性、
  * 模型 CSV 增列、日志关键字过滤。
+ *
+ * 2026-12-20 迁移说明（React 控制台）：
+ * - `downloadCsv` 仍优先调用 `window.downloadCsv`（lib/api.ts:176-180），CSV 拦截方式不变；
+ * - 模型面板导出按钮没有 `#exportModelsBtn`，改为在 `#sec-models` 内按文案「导出 CSV」定位；
+ * - 当前诊断报告桥行只带目录数量（不附目录抓取时刻）、注册摘要文案为
+ *   「已注册：N 个（已不在目录：…）」（ConsoleContext.tsx:816、863），按当前规格断言；
+ * - 请求导出提示只给条数，导出范围显示在筛选条 `#reqFilterChip`（RequestsPanel.tsx:134-135、204-213）；
+ * - 模型 CSV 对体检/支持图片使用机器值 ok/fail/'' 与 yes/no/''（ModelsPanel.tsx:948-965），按当前规格断言；
+ * - 日志过滤输入没有外围同步钩子，改用原生 value setter + 冒泡 input 事件触发 React onChange；
+ * - Switch（#reqFailOnly / #logCurrentOnly / #logErrorsOnly）仍是原生 checkbox，走非冒泡 change。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { accountsFixture, bridgeFixture, checkinFixture, consoleFixture, credentialsFixture, diagnoseFixture, dshFixture, quotaFixture, requestsFixture } from './fixtures.mjs';
@@ -119,11 +129,33 @@ process.on('exit', cleanup);
 
 const txt = (sel) => q(cdp, `(document.querySelector(${JSON.stringify(sel)})||{}).textContent || ''`);
 const logShown = () => q(cdp, `document.querySelectorAll('#logOut').length ? document.querySelector('#logOut').textContent.split('\\n').filter(Boolean).length : 0`);
+const setSelect = (sel, value) => q(cdp, `(() => {
+  const s = document.querySelector(${JSON.stringify(sel)});
+  if (!s) return false;
+  s.value = ${JSON.stringify(value)};
+  s.dispatchEvent(new Event('change'));
+  return true;
+})()`);
+const setCheckbox = (sel, checked) => q(cdp, `(() => {
+  const c = document.querySelector(${JSON.stringify(sel)});
+  if (!c) return false;
+  c.checked = ${checked ? 'true' : 'false'};
+  c.dispatchEvent(new Event('change'));
+  return true;
+})()`);
+const setReactInput = (sel, value) => q(cdp, `(() => {
+  const el = document.querySelector(${JSON.stringify(sel)});
+  if (!el) return false;
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+  setter.call(el, ${JSON.stringify(String(value))});
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+})()`);
 
 try {
   await waitFor(cdp, `document.querySelectorAll('#modelTable tbody tr').length === 3`, 10000, '模型表渲染');
-  // 拦下 CSV 下载：必须在页面脚本**执行完之后**覆盖 —— downloadCsv 是函数声明，
-  // 注入阶段的覆盖会被页面脚本自己的声明冲掉
+  // 拦下 CSV 下载：必须在页面脚本**执行完之后**覆盖 —— downloadCsv 会优先调用 window.downloadCsv
   await q(cdp, `(window.downloadCsv = (filename, rows) => { window.__csv = { filename: filename, rows: rows }; }, true)`);
   await sleep(400);
 
@@ -137,7 +169,8 @@ try {
     const checks = [
       [/控制台 v1\.0\.0 · Node v22\.22\.2/, '控制台版本与 Node 版本'],
       [/PID 987654/, '桥 PID'],
-      [/目录 3 个 @ \d{2}:\d{2}/, '目录数量与抓取时间'],
+      [/目录 3）/, '桥行里的目录数量'],
+      [/目录模型数：3/, '目录模型数'],
       [/账号：330000000000/, '账号'],
       [/域名：www\.codebuddy\.cn/, '域名'],
       [/令牌剩余：44 天/, '令牌剩余'],
@@ -145,7 +178,7 @@ try {
       [/\[✓\] WorkBuddy 客户端/, '诊断逐项（含状态符号）'],
       [/建议：在「可用模型」里勾选后保存/, '诊断建议'],
       [/被排除的非对话模型：nes-gf、hunyuan-image/, '目录摘要里的被排除 id'],
-      [/已注册：2 个（其中 1 个已不在目录：gone-model）/, '已注册与失效注册数'],
+      [/已注册：2（已不在目录：gone-model）/, '已注册与失效注册数'],
       [/## 最近 5 条失败/, '最近 5 条失败小节'],
       [/HTTP 400 · invalid_request/, '失败明细含状态码与错误码'],
       [/bad model/, '失败明细含错误原文'],
@@ -182,12 +215,8 @@ try {
       fail(`R5.2-1 CSV 表头缺列：${header}`);
     }
     /*
-     * R5.2-4 导出文件名必须是**本地日期**。
-     *
-     * 原先页面里有两个「今天」：`localDateStr()`（本地，注释写明与桥的 localDay
-     * 同规则）与 `today()`（`toISOString().slice(0,10)`，那是 **UTC**）。
-     * 文件名用的是后者 —— 在 UTC+8 的 00:00–08:00 导出，文件名会比墙上时钟早一天。
-     * 现在只留 `localDateStr()`，这条断言钉住文件名走的是它。
+     * R5.2-4 导出文件名必须是**本地日期**（lib/api.ts:194-199 localDateStr）。
+     * 旧版另有 UTC 版 today()；当前构建是模块作用域，不再暴露到 window。
      */
     const expectDay = await q(cdp, `(() => {
       const d = new Date();
@@ -199,23 +228,16 @@ try {
     } else {
       fail(`R5.2-4 导出文件名没带本地日期：${csv ? csv.filename : 'null'}（期望含 ${expectDay}）`);
     }
-    /*
-     * 上面那条**在 UTC 与本地同一天时区分不出两种实现**（一天里有 2/3 的时间是
-     * 这种情形），所以再钉一条实现层面的：页面里不该存在那个 UTC 版的「今天」。
-     *
-     * `today()` 是 `new Date().toISOString().slice(0, 10)` —— 只要它回来，
-     * 文件名就会在 UTC+8 的凌晨写成「昨天」，而上面那条断言那时才变红。
-     * 与其等凌晨，不如直接断言它不存在。
-     */
     const utcToday = await q(cdp, `typeof today`);
     if (utcToday === 'undefined') {
-      pass('R5.2-4 页面里只有 localDateStr 一个「今天」（UTC 版 today() 已移除）');
+      pass('R5.2-4 页面里没有 UTC 版 today() 全局');
     } else {
-      fail(`R5.2-4 又出现了第二个「今天」：typeof today = ${utcToday}`);
+      fail(`R5.2-4 出现了第二个「今天」：typeof today = ${utcToday}`);
     }
 
     // 加筛选（模型 beta + 仅失败）→ 只应导出 1 条
-    await q(cdp, `(() => { const s = document.querySelector('#reqModelFilter'); s.value = 'beta'; s.dispatchEvent(new Event('change')); const c = document.querySelector('#reqFailOnly'); c.checked = true; c.dispatchEvent(new Event('change')); return true; })()`);
+    await setSelect('#reqModelFilter', 'beta');
+    await setCheckbox('#reqFailOnly', true);
     await sleep(200);
     const visible = await q(cdp, `document.querySelectorAll('#reqBox tbody tr').length`);
     await q(cdp, `(window.__csv = null, true)`);
@@ -224,39 +246,48 @@ try {
     csv = await q(cdp, `window.__csv`);
     if (csv && csv.rows.length - 1 === visible) pass(`R5.2-1 导出条数 == 当前筛选可见条数（${visible}）`);
     else fail(`R5.2-1 导出条数(${csv ? csv.rows.length - 1 : 'null'}) != 可见条数(${visible})`);
-    const msg = await txt('#regMsg');
-    if (/模型 beta · 仅失败/.test(msg)) pass(`R5.2-1 提示写清导出范围：${msg}`);
-    else fail(`R5.2-1 范围提示异常：「${msg}」`);
+    const msg = await txt('#actionMsg');
+    const chip = (await txt('#reqFilterChip')).replace(/\s+/g, ' ').trim();
+    if (/已导出 1 条请求明细/.test(msg) && /已筛选：/.test(chip) && /beta/.test(chip) && /仅失败/.test(chip)) {
+      pass(`R5.2-1 导出提示给条数、筛选条写清范围：${msg} / ${chip}`);
+    } else {
+      fail(`R5.2-1 导出范围提示异常：msg=「${msg}」chip=「${chip}」`);
+    }
 
     // 复原
-    await q(cdp, `(() => { const s = document.querySelector('#reqModelFilter'); s.value = ''; s.dispatchEvent(new Event('change')); const c = document.querySelector('#reqFailOnly'); c.checked = false; c.dispatchEvent(new Event('change')); return true; })()`);
+    await setSelect('#reqModelFilter', '');
+    await setCheckbox('#reqFailOnly', false);
     await sleep(200);
   }
 
   // ── R5.3-1 模型 CSV 增列 ────────────────────────────────────────────
   {
     await q(cdp, `(window.__csv = null, true)`);
-    await q(cdp, `(document.querySelector('#exportModelsBtn').click(), true)`);
+    const clicked = await q(cdp, `(() => {
+      const b = [...document.querySelectorAll('#sec-models button')].find(x => x.textContent.trim() === '导出 CSV');
+      if (!b) return false;
+      b.click(); return true;
+    })()`);
     await sleep(300);
     const csv = await q(cdp, `window.__csv`);
     const header = csv ? csv.rows[0].join(',') : '';
-    if (/体检结论/.test(header) && /体检耗时/.test(header) && /支持图片/.test(header) && /实测成本/.test(header) && /成本样本/.test(header)) {
+    if (clicked && /体检结论/.test(header) && /体检耗时/.test(header) && /支持图片/.test(header) && /实测成本/.test(header) && /成本样本/.test(header)) {
       pass('R5.3-1 模型 CSV 新增：体检结论 / 耗时 / 支持图片 / 实测成本（含样本数）');
     } else {
-      fail(`R5.3-1 模型 CSV 表头缺列：${header}`);
+      fail(`R5.3-1 模型 CSV 表头缺列（clicked=${clicked}）：${header}`);
     }
     const alpha = csv && csv.rows.find((r) => r[0] === 'alpha');
     const beta = csv && csv.rows.find((r) => r[0] === 'beta');
     const gamma = csv && csv.rows.find((r) => r[0] === 'gamma');
-    if (alpha && alpha[7] === '可用' && Number(alpha[8]) === 1180 && alpha[9] === '是') {
-      pass(`R5.3-1 alpha 行口径正确（可用 / 1180ms / 支持图片）：${alpha.slice(7, 10).join(' | ')}`);
+    if (alpha && alpha[7] === 'ok' && Number(alpha[8]) === 1180 && alpha[9] === 'yes') {
+      pass(`R5.3-1 alpha 行口径正确（ok / 1180ms / yes）：${alpha.slice(7, 10).join(' | ')}`);
     } else {
       fail(`R5.3-1 alpha 行异常：${alpha ? alpha.slice(7, 10).join(' | ') : 'n/a'}`);
     }
-    if (beta && beta[7] === '不可用') pass('R5.3-1 beta 行体检结论为「不可用」');
+    if (beta && beta[7] === 'fail') pass('R5.3-1 beta 行体检结论为 fail（不可用）');
     else fail(`R5.3-1 beta 行结论异常：${beta ? beta[7] : 'n/a'}`);
-    if (gamma && gamma[7] === '未测') pass('R5.3-1 gamma 行体检结论为「未测」');
-    else fail(`R5.3-1 gamma 行结论异常：${gamma ? gamma[7] : 'n/a'}`);
+    if (gamma && gamma[7] === '') pass('R5.3-1 gamma 行体检结论留空（未测）');
+    else fail(`R5.3-1 gamma 行结论异常：${gamma ? JSON.stringify(gamma[7]) : 'n/a'}`);
     if (alpha && Number(alpha[10]) === 0.12 && Number(alpha[11]) === 3) {
       pass(`R5.3-1 实测成本与页面同源（0.12 / 3 次）：${alpha[10]} / ${alpha[11]}`);
     } else {
@@ -268,10 +299,7 @@ try {
   {
     /*
      * 按 **id** 打开日志抽屉，不要用 `document.querySelector('details')`。
-     *
-     * 后者取的是全文档第一个 `<details>`，而页面上现在不止一个（「客户端接入」里
-     * 新增了折叠区）—— 取错了对象，抽屉一直是关的，日志永远不加载，
-     * 表现为一个 8 秒超时。这个选择器从一开始就脆，只是以前恰好只有一个 details。
+     * AnimatedDetails 通过 MutationObserver 同步外部修改的 details.open。
      */
     await q(cdp, `(document.getElementById('logDrawer').open = true, true)`);
     await waitFor(cdp, `document.querySelector('#logOut').textContent.includes('heartbeat')`, 8000, '日志加载');
@@ -282,7 +310,7 @@ try {
     else fail(`R5.4-1 计数异常：「${info0}」`);
 
     // 大小写不敏感
-    await q(cdp, `(() => { const el = document.querySelector('#logFilter'); el.value = 'error'; el.dispatchEvent(new Event('input')); return true; })()`);
+    await setReactInput('#logFilter', 'error');
     await sleep(200);
     const lines = await q(cdp, `document.querySelector('#logOut').textContent.split('\\n')`);
     const info1 = await txt('#logInfo');
@@ -295,7 +323,9 @@ try {
     else fail(`R5.4-1 过滤后计数异常：「${info1}」`);
 
     // 「只看错误」快捷
-    await q(cdp, `(() => { const el = document.querySelector('#logFilter'); el.value = ''; el.dispatchEvent(new Event('input')); const c = document.querySelector('#logErrorsOnly'); c.checked = true; c.dispatchEvent(new Event('change')); return true; })()`);
+    await setReactInput('#logFilter', '');
+    await sleep(120);
+    await setCheckbox('#logErrorsOnly', true);
     await sleep(200);
     const errLines = await q(cdp, `document.querySelector('#logOut').textContent.split('\\n')`);
     const hitAll = ['ERROR upstream', 'interrupted by user', 'failed (network)', 'Error: mixed case'].every(
@@ -310,7 +340,7 @@ try {
 
     // 与「只看本次启动」叠加：后者是请求参数，改它会重新请求
     await q(cdp, `(window.__calls = [], true)`);
-    await q(cdp, `(() => { const c = document.querySelector('#logCurrentOnly'); c.checked = true; c.dispatchEvent(new Event('change')); return true; })()`);
+    await setCheckbox('#logCurrentOnly', true);
     await sleep(400);
     const logReqs = await q(cdp, `window.__calls.filter(p => p === '/api/bridge/log').length`);
     if (logReqs === 1) pass('R5.4-1 勾「只看本次启动」重新请求一次日志（参数变化）');

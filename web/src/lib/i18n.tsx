@@ -101,8 +101,8 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 
 function withViewTransition(mutate: () => void) {
   const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  if (!reduced && typeof doc.startViewTransition === 'function') {
+  // 整页交叉淡化是透明度不是 motion：reduce 下仍走 View Transition，时长由 CSS 媒体查询压到 120ms。
+  if (typeof doc.startViewTransition === 'function') {
     doc.startViewTransition(mutate);
   } else {
     mutate();

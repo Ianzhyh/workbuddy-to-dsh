@@ -11,16 +11,19 @@
  *
  * ## 现在的机制
  *
- * 交给平台的 View Transitions API：`withViewTransition(cb)` 包住状态变更，
- * 浏览器把「旧的一帧」「新的一帧」各自快照后自己交叉淡化。
- * 所以断言的对象变了 —— 不再逐帧取某个属性的中间值，而是：
+ * 交给平台的 View Transitions API：React 版的 `withViewTransition(cb)`
+ * （`ConsoleContext.tsx` / `i18n.tsx`）包住状态变更，浏览器把「旧的一帧」
+ * 「新的一帧」各自快照后自己交叉淡化。
+ * 所以断言的对象是：
  *
  *   1. `startViewTransition` **真的被调用**（用 spy，不是查有没有 class）；
  *   2. 过渡期间存在 `::view-transition-old/new(root)` 的伪元素动画，
  *      **且 currentTime 在推进** —— 只有动画对象、不推进，等于没动；
- *   3. 状态落点正确（主题属性、图标显隐、语言文案）；
+ *   3. 状态落点正确（主题属性、lucide 太阳/月亮图标切换、语言文案）；
  *   4. **降级路径**：没有这个 API 时状态**照样要能切** ——
- *      动画是装饰，状态不能因为动画而丢。这条最容易在重构里被忽略。
+ *      动画是装饰，状态不能因为动画而丢；
+ *   5. **reduce 下保留交叉淡化但压短**（颜色/透明度不是 motion），
+ *      与 docs/DESIGN_SYSTEM.md §6.9 的约定一致。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { baseRoutes, CATALOG } from './fixtures.mjs';
@@ -33,7 +36,7 @@ const pass = (m) => console.log('✓ ' + m);
 
 const server = await startStaticServer(PORT);
 const { cdp, close } = await openPage(`http://127.0.0.1:${PORT}/`, baseRoutes({ dshReady: true, catalog: CATALOG }), {
-  width: 1280, height: 900,
+  width: 1280, height: 900, cdpPort: 9397,
   inject: `window.__ERRORS = []; window.addEventListener('error', (e) => window.__ERRORS.push(String(e.message)));`,
 });
 
@@ -69,54 +72,79 @@ async function waitPseudo(maxMs = 900) {
   return out;
 }
 
+/**
+ * 轮询采两次样，确认同一批伪元素动画的 `currentTime` 真的向前走了。
+ * 返回 `{ first, later }`：first 是第一次看到动画时的采样，later 是推进后的采样。
+ */
+async function waitPseudoAdvance(maxMs = 900) {
+  const t0 = Date.now();
+  let first = [];
+  let later = [];
+  do {
+    const cur = await q(cdp, PSEUDO);
+    if (cur.length) {
+      if (!first.length) first = cur;
+      else {
+        const m0 = Math.max(0, ...first.map((x) => x.t));
+        const m1 = Math.max(0, ...cur.map((x) => x.t));
+        if (m1 > m0) { later = cur; return { first, later }; }
+      }
+    }
+    await sleep(25);
+  } while (Date.now() - t0 < maxMs);
+  return { first, later };
+}
+
+/** 主题按钮里的 lucide 图标（浅色显月亮、深色显太阳）。 */
+const themeState = () => q(cdp, `(() => {
+  const svgs = document.querySelectorAll('#themeToggle svg');
+  return {
+    theme: document.documentElement.getAttribute('data-theme'),
+    icon: svgs[0] ? (svgs[0].getAttribute('class') || '') : '',
+    iconCount: svgs.length,
+  };
+})()`);
+
 try {
   await waitFor(cdp, `document.querySelectorAll('#modelTable tbody tr').length > 0`, 15000, '控制台渲染');
   await sleep(700);
   await q(cdp, SPY);
 
   // ── 1. 主题切换 ───────────────────────────────────────────────────────
-  await q(cdp, `commitTheme('light')`); // 只落状态、不带动画：给断言一个确定的起点
-  await sleep(250);
-  const before = await q(cdp, `(() => {
-    const sun = document.getElementById('themeIconSun'), moon = document.getElementById('themeIconMoon');
-    return {
-      theme: document.documentElement.getAttribute('data-theme'),
-      sun: getComputedStyle(sun).opacity, moon: getComputedStyle(moon).opacity,
-      calls: window.__vtSpy.calls,
-    };
-  })()`);
+  // 给断言一个确定的浅色起点（替代旧全局 commitTheme('light')）：
+  // 无头浏览器可能偏好深色，必要时点一次主题按钮切到浅色，并等过渡走完。
+  if (await q(cdp, `document.documentElement.getAttribute('data-theme')`) !== 'light') {
+    await q(cdp, `document.getElementById('themeToggle').click()`);
+    await waitFor(cdp, `document.documentElement.getAttribute('data-theme') === 'light'`, 3000, '切到浅色起点');
+    await sleep(450);
+  }
+  const before = { ...(await themeState()), calls: await q(cdp, `window.__vtSpy.calls`) };
 
   await q(cdp, `document.getElementById('themeToggle').click()`);
-  // 取样用**轮询**而不是固定 sleep（见 waitPseudo 的注释）
-  const during = { calls: await q(cdp, `window.__vtSpy.calls`), pseudo: await waitPseudo() };
-  await sleep(90);
-  const later = await q(cdp, `${PSEUDO}`);
+  // 取样用**轮询**而不是固定等待（见 waitPseudo 的注释）
+  const during = { calls: await q(cdp, `window.__vtSpy.calls`), ...(await waitPseudoAdvance()) };
   await sleep(500);
-  const after = await q(cdp, `(() => {
-    const sun = document.getElementById('themeIconSun'), moon = document.getElementById('themeIconMoon');
-    return {
-      theme: document.documentElement.getAttribute('data-theme'),
-      sun: getComputedStyle(sun).opacity, moon: getComputedStyle(moon).opacity,
-    };
-  })()`);
+  const after = await themeState();
 
   if (during.calls === before.calls + 1) pass('切主题调用了 startViewTransition');
   else fail(`切主题没有走 View Transition（调用数 ${before.calls} → ${during.calls}）`);
 
-  const kinds = new Set(during.pseudo.map((x) => x.p));
+  const kinds = new Set(during.first.map((x) => x.p));
   if ([...kinds].some((p) => p.includes('view-transition-new(root)'))) {
     pass(`过渡期间有整页伪元素动画（${[...kinds].join(' / ')}）`);
-  } else fail(`没有整页交叉淡化的伪元素动画：${JSON.stringify(during.pseudo)}`);
+  } else fail(`没有整页交叉淡化的伪元素动画：${JSON.stringify(during.first)}`);
 
-  const maxT0 = Math.max(0, ...during.pseudo.map((x) => x.t));
-  const maxT1 = Math.max(0, ...later.map((x) => x.t));
-  if (later.length && maxT1 > maxT0) pass(`交叉淡化在推进（currentTime ${maxT0}ms → ${maxT1}ms）`);
-  else fail(`伪元素动画没有推进：${JSON.stringify(during.pseudo)} → ${JSON.stringify(later)}`);
+  const maxT0 = Math.max(0, ...during.first.map((x) => x.t));
+  const maxT1 = Math.max(0, ...during.later.map((x) => x.t));
+  if (during.later.length && maxT1 > maxT0) pass(`交叉淡化在推进（currentTime ${maxT0}ms → ${maxT1}ms）`);
+  else fail(`伪元素动画没有推进：${JSON.stringify(during.first)} → ${JSON.stringify(during.later)}`);
 
   if (before.theme === 'light' && after.theme === 'dark') pass('主题状态落点正确（light → dark）');
   else fail(`主题没切换：${before.theme} → ${after.theme}`);
-  if (before.moon === '1' && after.sun === '1' && after.moon === '0') pass('图标状态正确（浅色显月亮、深色显太阳）');
-  else fail(`图标状态不对：浅色 moon/sun=${before.moon}/${before.sun}，深色 sun/moon=${after.sun}/${after.moon}`);
+  const iconsOk = before.iconCount === 1 && /lucide-moon/.test(before.icon)
+    && after.iconCount === 1 && /lucide-sun/.test(after.icon);
+  if (iconsOk) pass('图标状态正确（浅色显月亮 lucide-moon、深色显太阳 lucide-sun）');
+  else fail(`图标状态不对：浅色图标=${before.icon}（${before.iconCount} 个），深色图标=${after.icon}（${after.iconCount} 个）`);
 
   // ── 2. 语言切换 ───────────────────────────────────────────────────────
   const langBefore = await q(cdp, `(() => ({
@@ -143,10 +171,17 @@ try {
   // ── 3. 降级路径：没有这个 API 时，状态照样要能切 ─────────────────────
   await q(cdp, `(() => { window.__vtOrig = document.startViewTransition; document.startViewTransition = undefined; })()`);
   await q(cdp, `document.getElementById('themeToggle').click()`);
-  const fbTheme = await q(cdp, `document.documentElement.getAttribute('data-theme')`);
+  let fbTheme = null;
+  try {
+    await waitFor(cdp, `document.documentElement.getAttribute('data-theme') !== ${JSON.stringify(after.theme)}`, 2000, '降级主题切换');
+  } catch { /* 下面读取实际值给出失败信息 */ }
+  fbTheme = await q(cdp, `document.documentElement.getAttribute('data-theme')`);
   await q(cdp, `document.getElementById('langToggle').click()`);
-  await sleep(120);
-  const fbLang = await q(cdp, `document.getElementById('langToggleText').textContent`);
+  let fbLang = null;
+  try {
+    await waitFor(cdp, `document.getElementById('langToggleText').textContent !== ${JSON.stringify(langAfter.text)}`, 2000, '降级语言切换');
+  } catch { /* 下面读取实际值给出失败信息 */ }
+  fbLang = await q(cdp, `document.getElementById('langToggleText').textContent`);
   if (fbTheme !== after.theme) pass('无 View Transitions 时主题仍然切换（状态不依赖动画）');
   else fail(`降级时主题没切：${after.theme} → ${fbTheme}`);
   if (fbLang !== langAfter.text) pass('无 View Transitions 时语言仍然切换');
@@ -157,6 +192,7 @@ try {
   await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   await sleep(200);
   const rmReduce = await q(cdp, `matchMedia('(prefers-reduced-motion: reduce)').matches`);
+  const rmCallsBefore = await q(cdp, `window.__vtSpy.calls`);
   await q(cdp, `document.getElementById('themeToggle').click()`);
   /*
    * 只看 `old` / `new` 两条淡入淡出：`::view-transition-group(root)` 那一条是
@@ -177,11 +213,12 @@ try {
     } while (Date.now() - t0 < 900);
   }
   await sleep(300);
+  const rmCallsAfter = await q(cdp, `window.__vtSpy.calls`);
   await cdp.send('Emulation.setEmulatedMedia', { features: [] });
   if (!rmReduce) fail('模拟 prefers-reduced-motion 没生效，这段断言没意义');
   else if (rmDurations.length && rmDurations.every((d) => d <= 200)) {
     pass(`reduce 下交叉淡化保留但压短（${rmDurations[0]}ms）—— 颜色/透明度不是 motion，不该被一起关掉`);
-  } else fail(`reduce 下的过渡时长不符合预期：${JSON.stringify(rmDurations)}`);
+  } else fail(`reduce 下的过渡时长不符合预期：${JSON.stringify(rmDurations)}（startViewTransition 调用 ${rmCallsBefore} → ${rmCallsAfter}）`);
 
   // ── 5. 运行时报错 ─────────────────────────────────────────────────────
   const errs = await q(cdp, `window.__ERRORS`);

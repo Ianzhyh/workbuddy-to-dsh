@@ -534,3 +534,25 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 
 - **自查补强（发现并修掉一个“以为修好了”的缺口）**：首次用不设 `WORKBUDDY_APP_VERSION`/`WORKBUDDY_CLI_VERSION` 的真实 SDK 隔离桥复测时，设备令牌正常（1274 字符 `v3:`），但 UA 仍是回退值 `WorkBuddy/5.9.3 … CLI/2.165.0`（因为明文登录文件不需要解 AtRest → 没触发 exe 版本探测）。已修：`turing-device.mjs` 从 SDK 同源的 `cli/product.json`（`genieVersion`）与 `cli/package.json`（`version`）读出 app/cli 版本，`onSdkDiscovered` 回调回填 `desktopIdentity`（显式 env 仍优先）；`bridge.test.mjs` 新增「未设版本 env 时从 Turing SDK 布局反推 5.13.2 / 2.185.0」用例；真机复测 UA 变为 `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`。
 - **其他自查**：`refreshBusyLevels`、插件促销补抓 `/v3/config`、`fetchQuotaSummary`、`/v2/billing/meter/get-user-resource` 这些额外直连 `fetch` 也都补了 `ensureDeviceToken` + `X-Device-Token`；取 token 子进程只继承路径/系统/代理白名单环境变量（不把用户其它密钥交给厂商原生模块）；`lib/config-schema.mjs` 登记两个新数值配置以便诊断校验无效取值；`WORKBUDDY_TURING_SDK_DIR` 列入 `.env` 拒绝键，`WORKBUDDY_DEVICE_TOKEN_FILE` 列入敏感配置。 | ⚠️ 代码与本地实证完成；待发布后由报告者在真实账号复测
+
+## 17. 旧 UI 测试债清偿（28 个改版前失败用例 → 当前 React 控制台）与迁移中修掉的真实产品缺陷（2026-12-20 追加）
+
+- **背景**：控制台在 `b0e0561` 改为 React 19 后，`tools/dev/test-*.mjs` 里 28 个旧手写 DOM/旧全局函数/旧规格用例一直红着（旧 `test:ui` 14/42 通过）。本次分 5 组逐文件迁移到当前 React DOM 与当前规格；不 skip、不删断言、不用放宽断言换绿；发现真实产品缺陷则先保留失败断言、修产品后复测。另 2 个新增回归（`test-settings-check-persistent.mjs`、`test-upstream-commit-list.mjs`）+ 本次新增 `test-upstream-preserve-local.mjs` 使总数达 45 个。
+- **迁移范围**：账号别名/排序/插件账号/操作恢复/详情（5）、r1 联动/r2 目录/r3 提醒/对话参数/r5 可观测/r6 详情（6）、客户端/一键接入/模型选择器/对话（4）、强调色图标/配色/卡片动效/过渡/控件套件（5）、r9 范围/r10 图表/周趋势/r11 签到/进行中请求/数据排版/文本间距/r7 安全/导出操作（8）。
+- **迁移中暴露并修复的真实产品缺陷（均有测试断言钉住）**：
+  1. **目录刷新失败误报成功**（`ModelsPanel.tsx`）：真实后端失败退回旧缓存时只带 `staleMs` 不带 `error`，页面却提示「上游模型目录已刷新。」；改为 `!d || d.error || d.staleMs != null` 均按失败提示原因与缓存时间，`ConsoleContext.loadModels` 在 `staleMs` 时同样保留旧列表/错误信息。
+  2. **连点「刷新目录」并发 5 次请求**（`ModelsPanel.tsx`）：`refreshingCatalog` state 尚未重渲染时无效，加 `refreshCatalogInFlightRef` 同步抢占；5 连点只发 1 次。
+  3. **模型详情点空白不关闭**（`ModelsPanel.tsx`）：React 版只迁了 Esc；补回 document click 监听（排除 `tr.detail-row` 与 `.infobtn`），恢复「Esc / 点空白 / 再点 ⓘ」三路关闭。
+  4. **reduce 下整页交叉淡化被直接跳过**（`ConsoleContext.tsx` / `i18n.tsx` / `index.css`）：与 `docs/DESIGN_SYSTEM.md §6.9`「透明度不是 motion，保留并压到 120ms」相反。改为始终走 `startViewTransition`，CSS 普通 260ms、`prefers-reduced-motion` 下 120ms。
+  5. **自绘提示气泡缺失**（`web/src/components/ui/TooltipLayer.tsx` / `App.tsx` / `index.css`）：README「自绘控件」要求的 `#tip` 圆角气泡与悬停摘 `title`、离开还原在 React 版完全没实现；新增全局 `TooltipLayer`（事件委托、只悬停摘 title 保留可访问描述、滚动/失焦收起、8px 圆角主题令牌样式）。
+  6. **WCAG 文本间距下账号副信息被裁**（`AccountsPanel.tsx`）：`copilot.tencent.com · 剩余 …` 一行在舒适模式下 `truncate` 横向裁 9px；两处副信息行改为 `break-words` 自动换行，间距扫描全部通过。
+  7. **模型面板丢失 dsh 写入入口**（`ModelsPanel.tsx`）：`POST /api/register` 与服务端逻辑仍在，但 React 面板没有「保存到 dsh 设置」「同步可用模型到 dsh」；恢复两个按钮（`#saveRegBtn`/`#syncUsableBtn`）、同步确认框（`useDialog().confirm`，写明替换勾选+自动备份）、S = 体检可用 ∩ 当前目录、空集合禁用+「先做一次体检」tooltip、写入后按 `routeSource` 提示「已写入 cordis.patch.yml，立即生效」或「DSH Desktop 0.2.0 下次启动导入 settings.yaml」。
+  8. **一键接入/客户端面板 6 处**（`ClientsPanel.tsx` / `ConsoleContext.tsx`）：① 已加载后刷新失败不再静默——保留旧行同时显示错误块+重试，重试成功消失；② 404/超时错误改用 `t()` 且渲染时按当前语言重译（英文模式无残留中文）；③ `/api/connect/apply` 返回的 `models/model` 回写本地选择，面板以服务端真实写入集合为准；④ profile 写入沿用界面当前生效选择（`savedSel` 为空时取 `c.effectiveModels`）并带 `model+models`；⑤ 模式/撤销/写入结论改为 `{zh,en}` 键，切语言后重新翻译；⑥ 挂载时把 localStorage 恢复的勾选作为 `models.<client>` 查询串发给 `/api/connect`（首屏/刷新后预览与写入都按它算）。
+  9. **复制反馈与可访问性**（`CopyButton.tsx` / `ConsoleContext.tsx` / `ClientsPanel.tsx` / `Panel.tsx`）：`CopyButton` 增加 `announce()` 写 `#liveRegion`（`announce` 对重复同文案用 U+200B 交替，保证连续复制同一项也产生新播报）；接入面板说明文字、备份目录、模型提示及 `Panel` 时间戳由 `--faint` 改 `--muted`，亮/暗主题对比度全部 ≥4.5:1；配置片段 `<pre>` 改 `whitespace-pre-wrap break-all`，320/390px 下无需横向滚动；`#clientsStamp` 等其余元素均达标。
+- **验收**：完成上述修复后重点单测：`test-r2-catalog`、`test-r6-detail`、`test-transitions`、`test-ui-kit`、`test-text-spacing`、`test-r8-details`、`test-connect-panel`、`test-clients-panel` 逐项全部通过；全量 `npm run test:ui` 结果记录见第 18 节。 | ✅ 迁移与产品修复完成
+
+## 18. 全量 test:ui 与 v1.27.0 发版验收（2026-12-20 追加）
+
+- `npm run test:ui`：**45 / 45 全部通过**（含迁移的 28 个旧用例 + 3 个新增回归 + 原有通过项；单文件输出记于 `.tmp-bench/test-ui-final.log`）。
+- 迁移中产品缺陷修复后重点回归逐项通过：`test-r2-catalog`、`test-r6-detail`、`test-transitions`、`test-ui-kit`、`test-text-spacing`、`test-r8-details`、`test-connect-panel`、`test-clients-panel`。
+- 本轮第二次自查补强（#42）：真实 SDK 隔离桥复测发现未设版本 env 时 UA 回退 5.9.3；已通过 SDK 同源 `cli/product.json` + `cli/package.json` 反推 `desktopIdentity` 修复并加单测/集成测；`test:bridge` 471/471 通过；设备令牌子进程环境变量白名单收紧。

@@ -1,5 +1,5 @@
 /**
- * 视觉对齐守卫：**控件图标的颜色必须走令牌**（不得写死在 SVG data-URI 里）。
+ * 视觉对齐守卫：**控件图标的颜色必须走令牌**（不得写死在图标本体里）。
  *
  *   node tools/dev/test-accent-icons.mjs
  *
@@ -16,14 +16,17 @@
  * 这种缺陷**读代码看不出来**（`stroke='%232563eb'` 混在一串 URL 编码里），
  * 页面上也不报错 —— 只有把"当前方案的主色"和"箭头实际渲染色"对起来量才发现。
  *
- * ## 两道检查
+ * ## 现在的实现与两道检查
  *
- * 1. **静态**：样式与页面里不允许再出现"带写死颜色的图标 data-URI"。
- *    唯一的例外是 `mask-image` —— mask 只取图形的 alpha 通道，颜色由
- *    `background-color` 决定，图形里写什么色都无效（见 style.css 注释）。
+ * React 控制台的下拉箭头是 `Select.tsx` 里的 lucide `ChevronDown` SVG，颜色在
+ * 组件里用 CSS 令牌切换（空闲 `--muted` / 展开 `--primary-text`），不再有
+ * mask data-URI。所以：
+ *
+ * 1. **静态**：样式与页面里不允许再出现"带写死颜色的图标 data-URI"；
+ *    同时确认箭头实现仍在且颜色由令牌驱动（防"扫描空跑"）。
  * 2. **运行时**：5 套配色 × 2 主题逐个量箭头**实际渲染色**，
- *    必须分别等于 `--muted`（空闲）与 `--primary`（悬停 / 展开），
- *    且**绝不能等于**旧皇家蓝的那两个值。
+ *    必须分别等于 `--muted`（空闲）与 `--primary-text`（展开），
+ *    且**绝不能等于**旧皇家蓝的那两个值；图形本身也必须真的画出来。
  *
  * 量之前必须 `withTransitionsOff`（箭头颜色本身是过渡属性）——
  * 否则读到的是过渡起始帧（本项目在对比度扫描上踩过同一个坑）。
@@ -63,9 +66,17 @@ const pass = (m) => console.log('✓ ' + m);
   }
   if (!hits) pass(`静态扫描：${FILES.join(' / ')} 中没有写死颜色的图标 data-URI（mask 例外 ${masked} 处）`);
 
-  // 防假绿：这条守卫的前提是"图标确实用 mask 实现"，一个 mask 都没有说明实现被整体撤掉了
-  if (masked === 0) fail('一处 mask-image 都没有 —— 箭头实现被撤掉了？（静态扫描此刻等于空跑）');
-  else pass(`mask 实现存在（${masked} 处），静态扫描不是空跑`);
+  // 防假绿：现在箭头是 React 里的 lucide SVG，不再用 mask data-URI。
+  // 守卫落在实现源头：箭头组件必须存在，且颜色由令牌驱动（不是写死色值）。
+  const selectSrc = readFileSync(join(ROOT, 'web/src/components/ui/Select.tsx'), 'utf8');
+  const chevron = /<ChevronDown[\s\S]*?\/>/.exec(selectSrc)?.[0] || '';
+  const tokenDriven = /var\(--muted\)/.test(chevron) && /var\(--primary-text\)/.test(chevron);
+  const hardCoded = /#[0-9a-fA-F]{3,8}\b/.test(chevron);
+  if (chevron && tokenDriven && !hardCoded) {
+    pass('图标实现存在（Select.tsx 的 ChevronDown）且颜色由 --muted / --primary-text 令牌驱动 —— 静态扫描不是空跑');
+  } else {
+    fail(`下拉箭头图标没有走令牌：chevron=${!!chevron} tokenDriven=${tokenDriven} hardCoded=${hardCoded}`);
+  }
 }
 
 // ── 二、运行时：5 套配色 × 2 主题，箭头实际渲染色必须跟着令牌走 ────────
@@ -84,15 +95,28 @@ const tokenRgb = (name) => q(cdp, `(() => {
   return getComputedStyle(el).color;
 })()`);
 
+/** 默认面板上「统计天数」自绘下拉的触发器（可见、稳定） */
+const TRIGGER = `document.querySelector('#usageDays')?.closest('.dd')?.querySelector('.dd-trigger')`;
+
 const arrowNow = () => q(cdp, `(() => {
-  const a = document.querySelector('.dd .dd-arrow');
-  if (!a) return null;
-  const cs = getComputedStyle(a);
-  return { bg: cs.backgroundColor, mask: cs.webkitMaskImage || cs.maskImage, w: a.getBoundingClientRect().width };
+  const t = ${TRIGGER};
+  if (!t) return null;
+  const svg = t.querySelector('svg');
+  if (!svg) return null;
+  const cs = getComputedStyle(svg);
+  const r = svg.getBoundingClientRect();
+  return {
+    color: cs.color,
+    w: r.width,
+    h: r.height,
+    expanded: t.getAttribute('aria-expanded'),
+    paths: svg.querySelectorAll('path,circle,line,polyline,rect').length,
+    strokeAttr: svg.getAttribute('stroke'),
+  };
 })()`);
 
 try {
-  await waitFor(cdp, `document.querySelectorAll('.dd .dd-arrow').length >= 9`, 10000, '自绘下拉就绪');
+  await waitFor(cdp, `!!(${TRIGGER} && ${TRIGGER}.querySelector('svg'))`, 15000, '自绘下拉就绪');
   await sleep(300);
 
   await withTransitionsOff(cdp, async () => {
@@ -102,36 +126,42 @@ try {
         await q(cdp, `(() => {
           document.documentElement.setAttribute('data-theme', '${theme}');
           document.documentElement.setAttribute('data-accent', '${accent}');
-          window.ddCloseAll && window.ddCloseAll();
+          const t = ${TRIGGER};
+          if (t && t.getAttribute('aria-expanded') === 'true') t.click();
           return true;
         })()`);
-        await sleep(60);
+        await sleep(200);
 
         const wantIdle = await tokenRgb('--muted');
-        const wantActive = await tokenRgb('--primary');
+        const wantActive = await tokenRgb('--primary-text');
         const info = await arrowNow();
-        if (!info || !(info.w > 0)) { fail(`[${theme}/${accent}] 找不到箭头元素（或尺寸为 0）`); continue; }
+        if (!info || !(info.w > 0) || !(info.h > 0)) { fail(`[${theme}/${accent}] 找不到箭头元素（或尺寸为 0）`); continue; }
 
         // 空闲态
-        if (info.bg === wantIdle) pass(`[${theme}/${accent}] 空闲箭头 = --muted ${wantIdle}`);
-        else fail(`[${theme}/${accent}] 空闲箭头 = ${info.bg}，应为 --muted ${wantIdle}`);
-        if (OLD_ROYAL.includes(info.bg)) fail(`[${theme}/${accent}] 空闲箭头又出现了旧皇家蓝 ${info.bg}`);
+        if (info.color === wantIdle) pass(`[${theme}/${accent}] 空闲箭头 = --muted ${wantIdle}`);
+        else fail(`[${theme}/${accent}] 空闲箭头 = ${info.color}，应为 --muted ${wantIdle}`);
+        if (OLD_ROYAL.includes(info.color)) fail(`[${theme}/${accent}] 空闲箭头又出现了旧皇家蓝 ${info.color}`);
 
-        // 展开态（.dd.open）
-        await q(cdp, `(() => { const t = document.querySelector('.dd .dd-trigger'); t.click(); return true; })()`);
-        await sleep(60);
+        // 展开态
+        await q(cdp, `(() => { const t = ${TRIGGER}; t.click(); return true; })()`);
+        await sleep(120);
         const open = await arrowNow();
-        const isOpen = await q(cdp, `!!document.querySelector('.dd.open')`);
-        if (!isOpen) { fail(`[${theme}/${accent}] 下拉没打开，展开态量不到`); continue; }
-        if (open.bg === wantActive) pass(`[${theme}/${accent}] 展开箭头 = --primary ${wantActive}`);
-        else fail(`[${theme}/${accent}] 展开箭头 = ${open.bg}，应为 --primary ${wantActive}`);
-        if (OLD_ROYAL.includes(open.bg)) fail(`[${theme}/${accent}] 展开箭头又出现了旧皇家蓝 ${open.bg}`);
+        const menuOpen = await q(cdp, `!!document.querySelector('.dd-menu[role="listbox"]')`);
+        if (!menuOpen || !open || open.expanded !== 'true') { fail(`[${theme}/${accent}] 下拉没打开，展开态量不到`); continue; }
+        if (open.color === wantActive) pass(`[${theme}/${accent}] 展开箭头 = --primary-text ${wantActive}`);
+        else fail(`[${theme}/${accent}] 展开箭头 = ${open.color}，应为 --primary-text ${wantActive}`);
+        if (OLD_ROYAL.includes(open.color)) fail(`[${theme}/${accent}] 展开箭头又出现了旧皇家蓝 ${open.color}`);
 
-        // 图形还在（mask 没被改成 none）—— 颜色对了但形状没了同样是坏
-        if (open.mask && open.mask !== 'none') pass(`[${theme}/${accent}] 箭头图形由 mask 提供`); 
-        else fail(`[${theme}/${accent}] mask 缺失（mask=${open.mask}）—— 箭头会被画成一块实心方块`);
+        // 图形还在且描边跟令牌走（不是被换成一整块实心方块）
+        if (open.paths > 0 && open.strokeAttr === 'currentColor') {
+          pass(`[${theme}/${accent}] 箭头图形存在且描边跟令牌（lucide SVG path）`);
+        } else {
+          fail(`[${theme}/${accent}] 箭头图形缺失或描边不跟令牌（paths=${open.paths} stroke=${open.strokeAttr}）`);
+        }
 
-        await q(cdp, `window.ddCloseAll && window.ddCloseAll()`);
+        // 收起，供下一轮使用
+        await q(cdp, `(() => { const t = ${TRIGGER}; if (t && t.getAttribute('aria-expanded') === 'true') t.click(); return true; })()`);
+        await sleep(200);
         checked += 1;
       }
     }

@@ -143,8 +143,8 @@ const ConsoleContext = createContext<ConsoleContextValue | null>(null);
 
 function withViewTransition(mutate: () => void) {
   const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  if (!reduced && typeof doc.startViewTransition === 'function') {
+  // 整页交叉淡化是透明度不是 motion：reduce 下仍走 View Transition，时长由 CSS 媒体查询压到 120ms。
+  if (typeof doc.startViewTransition === 'function') {
     doc.startViewTransition(mutate);
   } else {
     mutate();
@@ -262,8 +262,12 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const identityPollingRef = useRef(false);
 
   const announce = useCallback((text: string) => {
-    setLiveAnnouncement('');
-    requestAnimationFrame(() => setLiveAnnouncement(text));
+    /*
+     * 同一句播报连续触发（例如连续点同一个「复制」）时 React 对相同字符串不更新
+     * DOM，屏幕阅读器与验收都看不到「有新播报」；用一个不可见 U+200B 在重复时
+     * 交替一下，保证每次动作都会让 aria-live 节点内容真正变化。
+     */
+    setLiveAnnouncement((prev) => (prev === text ? `${text}\u200B` : text));
   }, []);
 
   const setMsg = useCallback((text: string, tone: '' | 'good' | 'err' = '', title?: string) => {
@@ -410,8 +414,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const url = refresh ? '/api/models?refresh=1' : '/api/models';
     const d = await api<ModelsResponse>(url, { timeoutMs: 30_000 });
     if (d && Array.isArray(d.models)) {
-      if (refresh && d.error && modelsRef.current?.models?.length) {
-        setModels((prev) => (prev ? { ...prev, staleMs: d.staleMs, error: d.error } : d));
+      if (refresh && (d.error || d.staleMs != null) && modelsRef.current?.models?.length) {
+        setModels((prev) => (prev ? { ...prev, staleMs: d.staleMs, error: d.error ?? prev.error } : d));
       } else {
         setModels(d);
       }
@@ -572,13 +576,13 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return r.body;
     }
     const msg = r.status === 404
-      ? '控制台服务版本过旧（缺少 /api/connect 接口），请重启控制台进程。'
+      ? t('控制台服务版本过旧（缺少 /api/connect 接口），请重启控制台进程。', 'Console server is outdated (missing /api/connect). Restart the console process.')
       : r.netError === 'timeout'
-        ? '读取接入状态超时（15 秒），请重试。'
+        ? t('读取接入状态超时（15 秒），请重试。', 'Timed out reading connect status (15s). Retry.')
         : r.body?.error || r.netError || `HTTP ${r.status || 'network error'}`;
     setConnectError({ status: r.status, message: msg, netError: r.netError });
     return null;
-  }, []);
+  }, [t]);
 
   const loadClients = useCallback(async () => {
     const d = await api<ClientsResponse>('/api/clients');

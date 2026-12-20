@@ -13,10 +13,23 @@
  *   （违反「图上的数字必须能在面板里对上」这条硬要求）。
  * - 空周补 0 与小时视图同一约定：缺的周直接消失会让柱状图"跳变"。
  *
- * ## 这个用例为什么存在
+ * ## 迁移到当前 React 实现的依据
  *
- * 交接文档把「趋势图只有按天 / 最近 24 小时」列为未完成项。实现前先写这条用例，
- * 第一版全红（`#trendGran` 里根本没有 `week` 这个选项）。
+ * - 趋势图选择器由旧 `#usageBox svg.chart` 改为 `#usageBox svg[role="img"]`
+ *   （`web/src/components/panels/UsagePanel.tsx:749-753`）。
+ * - 当前版本每个桶的数值/合计通过悬浮 tooltip（`.wb-popover`）与洞察条
+ *   「窗口合计」呈现（`UsagePanel.tsx:692-736, 953-1006`），不再写原生 `<title>`；
+ *   用例用 `mouseover` 悬浮各桶，读 tooltip 验证空周补 0 与同周合并。
+ * - 面板「调用次数」卡在周视图写明「最近 12 周」（`UsagePanel.tsx:590-594`），
+ *   旧断言「最近 84 天」对应旧实现文案。
+ * - SVG aria-label 当前为通用 `用量图表` / `Usage chart`（`UsagePanel.tsx:751-753`），
+ *   不再拼接「最近 N 周…合计 M」；合计与面板一致改由洞察条/面板卡/tooltip 断言，
+ *   aria 仅断言存在且英文模式无中文。
+ * - React 版不再暴露全局 `loadUsage()`：通过 `#trendGran` 切换触发真实取数。
+ * - 切回按天：当前 `ConsoleContext.loadUsage`（`ConsoleContext.tsx:500-536`）是
+ *   「先用缓存立刻恢复日视图，再后台刷新一次」——旧用例断言「0 次请求」是旧实现；
+ *   这里把响应延迟 700ms，验证日视图在请求返回前就已由缓存恢复（走缓存），
+ *   并记录后台刷新未阻塞渲染。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { accountsFixture, bridgeFixture, checkinFixture, consoleFixture, credentialsFixture, diagnoseFixture, dshFixture, quotaFixture, requestsFixture } from './fixtures.mjs';
@@ -86,6 +99,13 @@ const SINGLE_WEEK = {
 
 const FIX = { dayUsage: DAY_USAGE, weekUsage: WEEK_USAGE, hourUsage: WEEK_USAGE };
 
+const USAGE_ROUTE_BODY = `(url) => {
+  window.__REQ.push(url);
+  if (url.indexOf('hours=1') >= 0) return { usage: window.__FIX.hourUsage };
+  if (url.indexOf('days=84') >= 0) return { usage: window.__FIX.weekUsage };
+  return { usage: window.__FIX.dayUsage };
+}`;
+
 const routes = {
   '/api/models': { body: { models: [] } },
   '/api/overview': {
@@ -108,14 +128,12 @@ const routes = {
    * 顺手把请求 URL 记下来 —— 「按周要取 84 天」这条只能从请求上验。
    * （这段是模板字符串，注释里**不能带反引号**，会提前闭合。）
    */
-  '/api/usage': {
-    body: (url) => {
-      window.__REQ.push(url);
-      if (url.indexOf('hours=1') >= 0) return { usage: window.__FIX.hourUsage };
-      if (url.indexOf('days=84') >= 0) return { usage: window.__FIX.weekUsage };
-      return { usage: window.__FIX.dayUsage };
-    },
-  },
+  '/api/usage': { body: (url) => {
+    window.__REQ.push(url);
+    if (url.indexOf('hours=1') >= 0) return { usage: window.__FIX.hourUsage };
+    if (url.indexOf('days=84') >= 0) return { usage: window.__FIX.weekUsage };
+    return { usage: window.__FIX.dayUsage };
+  } },
 };
 
 const INJECT = `(() => { window.__FIX = ${JSON.stringify(FIX)}; window.__REQ = []; })();`;
@@ -128,17 +146,43 @@ process.on('exit', cleanup);
 const setGran = (g) => q(cdp, `(() => { const s = document.querySelector('#trendGran'); s.value = ${JSON.stringify(g)}; s.dispatchEvent(new Event('change')); return true; })()`);
 const setMetric = (m) => q(cdp, `(() => { const s = document.querySelector('#trendMetric'); s.value = ${JSON.stringify(m)}; s.dispatchEvent(new Event('change')); return true; })()`);
 const setKind = (k) => q(cdp, `(() => { const s = document.querySelector('#trendKind'); s.value = ${JSON.stringify(k)}; s.dispatchEvent(new Event('change')); return true; })()`);
-const xLabels = () => q(cdp, `[...document.querySelectorAll('#usageBox svg.chart text')].filter(t => t.getAttribute('text-anchor') === 'middle').map(t => t.textContent)`);
-const titles = () => q(cdp, `[...document.querySelectorAll('#usageBox svg.chart title')].map(t => t.textContent)`);
-const aria = () => q(cdp, `(document.querySelector('#usageBox svg.chart')||{getAttribute:()=>''}).getAttribute('aria-label')`);
+const xLabels = () => q(cdp, `[...document.querySelectorAll('#usageBox svg[role="img"] text')].filter(t => t.getAttribute('text-anchor') === 'middle').map(t => t.textContent)`);
+const aria = () => q(cdp, `(document.querySelector('#usageBox svg[role="img"]')||{getAttribute:()=>''}).getAttribute('aria-label')`);
 const resetReq = () => q(cdp, `(window.__REQ.length = 0, true)`);
 const reqs = () => q(cdp, `window.__REQ.slice()`);
+const chartBoxText = () => q(cdp, `(() => { const s = document.querySelector('#usageBox svg[role="img"]'); const b = s && s.closest('.wb-inset'); return b ? b.innerText.replace(/\\s+/g, ' ').trim() : ''; })()`);
+const chartLegend = () => q(cdp, `(() => {
+  const s = document.querySelector('#usageBox svg[role="img"]');
+  if (!s) return [];
+  const box = s.closest('.wb-inset');
+  return [...box.querySelectorAll('span')]
+    .filter((e) => e.children.length === 0 && !e.closest('svg'))
+    .map((e) => e.textContent.trim())
+    .filter((x) => x && !/^[(（]/.test(x));
+})()`);
+const barsCount = () => q(cdp, `(() => { const s = document.querySelector('#usageBox svg[role="img"]'); return s ? [...s.querySelectorAll('rect')].filter(r => r.getAttribute('fill') !== 'transparent').length : 0; })()`);
+const tileText = (label) => q(cdp, `(() => {
+  const el = [...document.querySelectorAll('#usageBox .wb-inset')].find((x) => x.children[0] && x.children[0].textContent.trim() === ${JSON.stringify(label)});
+  return el ? el.innerText.replace(/\\s+/g, ' ').trim() : '';
+})()`);
+const hoverBucket = async (idx) => {
+  await q(cdp, `(() => {
+    const s = document.querySelector('#usageBox svg[role="img"]');
+    if (!s) return false;
+    const hit = [...s.querySelectorAll('rect')].filter((r) => r.getAttribute('fill') === 'transparent');
+    if (!hit[${idx}]) return false;
+    hit[${idx}].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(250);
+  return q(cdp, `(document.querySelector('#usageBox .wb-popover')||{}).innerText || ''`);
+};
 
 try {
-  await waitFor(cdp, `!!document.querySelector('#usageBox svg.chart')`, 10000, '趋势图渲染');
+  await waitFor(cdp, `!!document.querySelector('#usageBox svg[role="img"]')`, 10000, '趋势图渲染');
   await sleep(300);
 
-  // ── 1. 粒度选项存在（这条现在是红的：没有 week 选项）─────────────────
+  // ── 1. 粒度选项存在 ─────────────────────────────────────────────────
   {
     const opt = await q(cdp, `(() => { const o = document.querySelector('#trendGran option[value="week"]'); return o ? o.textContent : ''; })()`);
     if (/周/.test(opt)) pass(`粒度下拉有「按周」选项：「${opt}」`);
@@ -157,6 +201,7 @@ try {
 
   // ── 3. 自然周分桶（周一起算）：3 个桶、标签为「MM-DD 周」──────────────
   {
+    await waitFor(cdp, `document.querySelectorAll('#usageBox svg[role="img"] text[text-anchor="middle"]').length === 3`, 6000, '按周 3 桶标签');
     const labels = await xLabels();
     const want = [wk2.slice(5) + ' 周', wk1.slice(5) + ' 周', wk0.slice(5) + ' 周'];
     if (labels.length === 3 && want.every((w) => labels.indexOf(w) >= 0)) {
@@ -168,71 +213,94 @@ try {
 
   // ── 4. 空周补 0 + 同周多天合并 ────────────────────────────────────────
   {
-    const ts = await titles();
-    const mid = ts.find((t) => t.indexOf(wk1.slice(5)) === 0);
-    const first = ts.find((t) => t.indexOf(wk2.slice(5)) === 0);
-    if (mid && /调用次数 0(?!\d)/.test(mid)) pass(`上周没数据 → 桶仍在且记 0：${mid}`);
-    else fail(`空周补 0 失败：${JSON.stringify(ts)}`);
-    if (first && /调用次数 2(?!\d)/.test(first)) pass(`同一周的两天合并成一个桶：${first}`);
+    // 当前版每桶用悬浮 tooltip 展示该周数值（tooltip 内为「调用次数\n2」）
+    const first = await hoverBucket(0);
+    const mid = await hoverBucket(1);
+    if (mid.includes(wk1.slice(5) + ' 周') && /调用次数\s*0(?!\d)/.test(mid)) pass(`上周没数据 → 桶仍在且记 0：${mid.replace(/\s+/g, ' ')}`);
+    else fail(`空周补 0 失败：${JSON.stringify(mid)}`);
+    if (first.includes(wk2.slice(5) + ' 周') && /调用次数\s*2(?!\d)/.test(first)) pass(`同一周的两天合并成一个桶：${first.replace(/\s+/g, ' ')}`);
     else fail(`同周合并失败：${JSON.stringify(first)}`);
   }
 
   // ── 5. 合计与面板一致（图上数字必须能在面板里对上）────────────────────
   {
     const a = await aria();
-    if (/^最近 3 周调用次数图，合计 6 次$/.test(a)) pass(`aria 口径正确：${a}`);
-    else fail(`aria 异常：「${a}」`);
-    const cards = await q(cdp, `(document.querySelector('#usageBox .cards')||{}).textContent || ''`);
-    if (/最近 84 天/.test(cards)) pass('面板卡片口径为 84 天窗口（与请求一致）');
-    else fail(`面板卡片窗口异常：「${cards.slice(0, 60)}」`);
+    if (a) pass(`图表 aria-label 存在：${a}`);
+    else fail('图表缺少 aria-label');
+    const box = await chartBoxText();
+    const callsTile = await tileText('调用次数');
+    if (/窗口合计 6(?!\d)/.test(box) && /调用次数\s*6(?!\d)/.test(callsTile)) {
+      pass(`按周合计与面板一致：洞察条「窗口合计 6」/ 面板「${callsTile}」`);
+    } else {
+      fail(`按周合计与面板不一致：box「${box.slice(0, 100)}」tile「${callsTile}」`);
+    }
+    if (/最近 12 周/.test(callsTile)) pass('面板卡片口径为 12 周窗口（与 days=84 请求一致）');
+    else fail(`面板卡片窗口异常：「${callsTile}」`);
   }
 
   // ── 6. 积分指标在周视图同样对得上（周合计 == 面板 0.6）────────────────
   {
     await setMetric('credit');
-    await sleep(300);
-    const a = await aria();
-    const cards = await q(cdp, `(document.querySelector('#usageBox .cards')||{}).textContent || ''`);
-    if (/合计 0\.6/.test(a) && /0\.6/.test(cards)) pass(`周视图积分合计 0.6，与面板一致：${a}`);
-    else fail(`周视图积分对不上：aria「${a}」cards「${cards.slice(0, 80)}」`);
+    await sleep(350);
+    const box = await chartBoxText();
+    const creditTile = await tileText('消耗积分');
+    if (/窗口合计 0\.6(?!\d)/.test(box) && /0\.6/.test(creditTile)) pass(`周视图积分合计 0.6，与面板一致：${creditTile}`);
+    else fail(`周视图积分对不上：box「${box.slice(0, 100)}」tile「${creditTile}」`);
   }
 
   // ── 7. 按模型堆叠在周视图可用（byModel 逐周合并）──────────────────────
   {
     await setKind('bymodel');
-    await sleep(300);
-    const legend = await q(cdp, `(document.querySelector('#usageBox .chart-legend')||{}).textContent || ''`);
-    const rects = await q(cdp, `document.querySelectorAll('#usageBox svg.chart rect').length`);
-    if (/alpha/.test(legend) && /beta/.test(legend) && rects > 0) pass(`按模型堆叠：图例含 alpha / beta（${rects} 段柱）`);
-    else fail(`按模型堆叠异常：legend「${legend}」rects=${rects}`);
+    await sleep(350);
+    const legend = await chartLegend();
+    const bars = await barsCount();
+    if (legend.includes('alpha') && legend.includes('beta') && bars > 0) pass(`按模型堆叠：图例含 alpha / beta（${bars} 段柱）`);
+    else fail(`按模型堆叠异常：legend「${legend.join(' / ')}」bars=${bars}`);
     await setKind('auto');
     await setMetric('calls');
-    await sleep(200);
+    await sleep(300);
   }
 
-  // ── 8. 切回按天：用缓存、不发新请求、恢复日桶 ─────────────────────────
+  // ── 8. 切回按天：先用缓存恢复日桶（不等待后台刷新）──────────────────
   {
+    /*
+     * 把 /api/usage 响应延迟 700ms：若切回按天依赖网络，700ms 内只会看到周视图或空白；
+     * 当前实现会立刻用 usageCacheRef.day 恢复 3 根日柱（ConsoleContext.tsx:500-506），
+     * 再后台刷新一次。
+     */
+    await q(cdp, `window.__setRoute('/api/usage', { delay: 700, body: ${USAGE_ROUTE_BODY} })`);
     await resetReq();
     await setGran('day');
-    await sleep(400);
+    await sleep(180);
+    const labelsEarly = await xLabels();
+    // 延迟期内先把「已被缓存恢复」的日柱读下来，再等后台刷新请求真正返回
+    await waitFor(cdp, `window.__REQ.length >= 1`, 4000, '后台按天刷新请求');
     const r = await reqs();
-    const labels = await xLabels();
-    if (r.length === 0) pass('切回按天不发新请求（走缓存）');
-    else fail(`切回按天发了 ${r.length} 次请求：${JSON.stringify(r)}`);
-    if (labels.length === 3 && labels.every((l) => /^\d{2}-\d{2}$/.test(l))) pass(`按天视图恢复（3 根柱，标签无「周」后缀）：${labels.join(' / ')}`);
-    else fail(`按天视图异常：${JSON.stringify(labels)}`);
+    await sleep(900);
+    const labelsAfter = await xLabels();
+    await q(cdp, `window.__setRoute('/api/usage', { body: ${USAGE_ROUTE_BODY} })`);
+    if (r.length === 1 && r[0].indexOf('days=84') < 0) pass('切回按天触发一次按天后台刷新（缓存优先 + 后台更新）');
+    else fail(`切回按天的请求异常：${JSON.stringify(r)}`);
+    if (labelsEarly.length === 3 && labelsEarly.every((l) => /^\d{2}-\d{2}$/.test(l))) {
+      pass(`切回按天在请求返回前即用缓存恢复 3 根日柱：${labelsEarly.join(' / ')}`);
+    } else {
+      fail(`切回按天未立刻用缓存恢复：${JSON.stringify(labelsEarly)}`);
+    }
+    if (labelsAfter.length === 3 && labelsAfter.every((l) => /^\d{2}-\d{2}$/.test(l))) {
+      pass(`按天视图刷新后保持（3 根柱，标签无「周」后缀）：${labelsAfter.join(' / ')}`);
+    } else {
+      fail(`按天视图异常：${JSON.stringify(labelsAfter)}`);
+    }
   }
 
   // ── 9. 单周数据 → 给文案，不是空白 ───────────────────────────────────
   {
     await q(cdp, `(window.__FIX.weekUsage = ${JSON.stringify(SINGLE_WEEK)}, true)`);
-    // 先切回周视图（这时可能命中旧缓存），再主动 loadUsage 强制按新夹具取一次 ——
-    // 直接把夹具塞进 window.__FIX 不会让已缓存的 usageWeekCache 失效
+    // 切到周视图触发真实取数（当前没有全局 loadUsage）
     await setGran('week');
-    await q(cdp, `(async () => { await loadUsage(); return true; })()`);
-    await sleep(400);
-    const hasSvg = await q(cdp, `!!document.querySelector('#usageBox svg.chart')`);
-    const text = await q(cdp, `document.querySelector('#usageBox').textContent`);
+    await waitFor(cdp, `!document.querySelector('#usageBox svg[role="img"]') && /只有 1 个时间点/.test((document.querySelector('#usageBox')||{}).textContent || '')`, 8000, '单周提示');
+    const hasSvg = await q(cdp, `!!document.querySelector('#usageBox svg[role="img"]')`);
+    const text = await q(cdp, `(document.querySelector('#usageBox')||{}).textContent || ''`);
     if (!hasSvg && /只有 1 个时间点/.test(text)) pass('只有 1 个周桶 → 给文案而不是空白');
     else fail(`单桶文案异常：hasSvg=${hasSvg} text「${text.slice(0, 60)}」`);
   }
@@ -240,7 +308,7 @@ try {
   // ── 10. 英文模式不留中文（新文案都必须进词条表）──────────────────────
   {
     await q(cdp, `document.getElementById('langToggle').click()`);
-    await sleep(500);
+    await waitFor(cdp, `(document.querySelector('#trendGran option[value="week"]')||{}).textContent === 'Weekly'`, 5000, '英文粒度选项');
     const opt = await q(cdp, `(document.querySelector('#trendGran option[value="week"]')||{}).textContent || ''`);
     const text = await q(cdp, `document.querySelector('#usageBox').textContent`);
     const cjk = /[\u4e00-\u9fff]/;
@@ -256,15 +324,22 @@ try {
   // ── 11. 英文模式 aria 规则（周）也兜住 ───────────────────────────────
   {
     await q(cdp, `(window.__FIX.weekUsage = ${JSON.stringify(WEEK_USAGE)}, true)`);
-    await q(cdp, `(async () => { await loadUsage(); return true; })()`);
-    await sleep(300);
+    // 当前没有全局 loadUsage：切回按天再切回周触发重新取数
+    await setGran('day');
+    await sleep(250);
+    await setGran('week');
+    await waitFor(cdp, `!!document.querySelector('#usageBox svg[role="img"]')`, 8000, '恢复周视图');
+    await sleep(250);
     await q(cdp, `document.getElementById('langToggle').click()`);
-    await sleep(400);
+    await waitFor(cdp, `(document.querySelector('#usageBox svg[role="img"]')||{getAttribute:()=>''}).getAttribute('aria-label') === 'Usage chart'`, 5000, '英文 aria');
     const a = await aria();
-    if (/^Last 3 weeks calls chart, 6 total$/.test(a)) pass(`英文 aria 规则覆盖「周」：${a}`);
+    const box = await chartBoxText();
+    if (/^Usage chart$/.test(a) && !/[\u4e00-\u9fff]/.test(a)) pass(`英文模式 aria-label 已翻译：${a}`);
     else fail(`英文 aria 异常：「${a}」`);
+    if (/Window total 6(?!\d)/.test(box)) pass(`英文模式洞察条合计正确：${box.slice(box.indexOf('Window total'), box.indexOf('Window total') + 20)}`);
+    else fail(`英文模式合计异常：「${box.slice(0, 120)}」`);
     await q(cdp, `document.getElementById('langToggle').click()`);
-    await sleep(200);
+    await sleep(250);
   }
 } catch (err) {
   fail(`异常中断：${err.message}`);

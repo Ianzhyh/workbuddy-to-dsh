@@ -826,9 +826,35 @@ summary:focus-visible,
 
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 180ms;
+  animation-duration: 260ms;
   animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
+/* 整页交叉淡化是透明度不是 motion：reduce 下保留，只把时长压到 120ms（DESIGN_SYSTEM §6.9）。 */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 120ms !important;
+  }
+}
+/* 自绘提示气泡（TooltipLayer.tsx；悬停时替代系统原生 title 提示框）。 */
+.wb-tip {
+  position: fixed;
+  z-index: 10000;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong, var(--border));
+  box-shadow: var(--shadow-lift);
+  pointer-events: none;
+  transform: translateX(-50%);
+  white-space: normal;
+  word-break: break-word;
+}
+.wb-tip[hidden] { display: none; }
 /* ═══════════════════ 对话导入面板 ═══════════════════ */
 /*
  * 三级折叠：客户端 → 账号 → 项目 → 会话。

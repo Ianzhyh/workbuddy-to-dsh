@@ -81,7 +81,7 @@ export const Panel: React.FC<PanelProps> = ({
         <div className="flex-1" />
         <div className="flex flex-wrap items-center gap-2">
           {stamp && (
-            <span id={stampId} className="mono text-[11px] font-medium" style={{ color: 'var(--faint)' }}>
+            <span id={stampId} className="mono text-[11px] font-medium" style={{ color: 'var(--muted)' }}>
               {stamp}
             </span>
           )}

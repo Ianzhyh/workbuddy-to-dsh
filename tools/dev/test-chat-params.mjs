@@ -19,6 +19,11 @@
  *      「默认」，不能把 `max` 发过去。
  *
  * 全程打桩，不打上游、不花钱。
+ *
+ * 2026-12-20 迁移说明（React 控制台）：
+ * - 控件仍是真实 input/select（Select/Switch 保留原生控件），但由 `useNativeInputSync`
+ *   兜底外部脚本写入，这里改派发**非冒泡** input/change（App 的 React 监听不重复触发）；
+ * - 发送后流式响应需等本轮结束（`#sendBtn` 恢复可用）再发下一条，避免被 streaming 拦截。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { baseRoutes, CATALOG } from './fixtures.mjs';
@@ -56,20 +61,33 @@ const cleanup = () => { try { cdp.close(); } catch { /* 忽略 */ } try { server
 process.on('exit', cleanup);
 
 const chatPosts = () => q(cdp, `window.__posts.filter((p) => p.path === '/api/chat').map((p) => p.body)`);
+const idle = () => waitFor(cdp, `!document.querySelector('#sendBtn').disabled`, 8000, '流式回复完成');
 const setVal = (sel, value) => q(cdp, `(() => {
   const el = document.querySelector(${JSON.stringify(sel)});
   if (!el) return false;
   el.value = ${JSON.stringify(String(value))};
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
+  el.dispatchEvent(new Event('input'));
+  el.dispatchEvent(new Event('change'));
   return true;
 })()`);
 const pickModel = (id) => q(cdp, `(() => {
   const s = document.querySelector('#modelSel');
   s.value = ${JSON.stringify(id)};
-  s.dispatchEvent(new Event('change', { bubbles: true }));
+  s.dispatchEvent(new Event('change'));
   return s.value;
 })()`);
+const setEffort = (value) => q(cdp, `(() => {
+  const s = document.querySelector('#chatEffort');
+  s.value = ${JSON.stringify(value)};
+  s.dispatchEvent(new Event('change'));
+  return s.value;
+})()`);
+const sendAndWait = async (expectCount) => {
+  await q(cdp, `document.querySelector('#sendBtn').click()`);
+  await waitFor(cdp, `window.__posts.filter((p) => p.path === '/api/chat').length === ${expectCount}`, 8000, `第 ${expectCount} 次发送`);
+  await sleep(250);
+  await idle();
+};
 
 try {
   await waitFor(cdp, `!!document.querySelector('#chatMaxTokens') && !!document.querySelector('#chatEffort')`, 12000, '采样参数控件存在');
@@ -80,8 +98,7 @@ try {
   {
     await pickModel('with-effort');
     await setVal('#promptInput', '你好');
-    await q(cdp, `document.querySelector('#sendBtn').click()`);
-    await waitFor(cdp, `window.__posts.filter((p) => p.path === '/api/chat').length === 1`, 8000, '第一次发送');
+    await sendAndWait(1);
     const [body] = await chatPosts();
     const extra = ['max_tokens', 'temperature', 'reasoning_effort'].filter((k) => k in body);
     if (!extra.length) pass('参数全留空时**一个都不发**（交给上游默认，不替用户猜）');
@@ -93,11 +110,10 @@ try {
     await setVal('#chatMaxTokens', '2048');
     await setVal('#chatTemperature', '0.3');
     await pickModel('with-effort');
-    await q(cdp, `(() => { const s = document.querySelector('#chatEffort'); s.value = 'high'; s.dispatchEvent(new Event('change')); return s.value; })()`);
+    await setEffort('high');
     await sleep(120);
     await setVal('#promptInput', '再来一句');
-    await q(cdp, `document.querySelector('#sendBtn').click()`);
-    await waitFor(cdp, `window.__posts.filter((p) => p.path === '/api/chat').length === 2`, 8000, '第二次发送');
+    await sendAndWait(2);
     const [, body] = await chatPosts();
     if (body.max_tokens === 2048) pass('max_tokens 按**数字**发出（2048，不是 "2048"）');
     else fail(`max_tokens 异常：${JSON.stringify(body.max_tokens)}`);
@@ -112,6 +128,7 @@ try {
     const before = (await chatPosts()).length;
     await setVal('#chatTemperature', '9');
     await setVal('#promptInput', '这句不该发出去');
+    await sleep(100);
     await q(cdp, `document.querySelector('#sendBtn').click()`);
     await sleep(500);
     const after = (await chatPosts()).length;
@@ -123,6 +140,7 @@ try {
 
     await setVal('#chatTemperature', '0.3');
     await setVal('#chatMaxTokens', '0');
+    await sleep(100);
     const before2 = (await chatPosts()).length;
     await q(cdp, `document.querySelector('#sendBtn').click()`);
     await sleep(400);
@@ -147,7 +165,7 @@ try {
     else fail(`默认档位提示异常：「${hint}」`);
 
     /* 选 high 之后切到不支持推理的模型：必须回到「默认」且禁用 */
-    await q(cdp, `(() => { const s = document.querySelector('#chatEffort'); s.value = 'high'; s.dispatchEvent(new Event('change')); return s.value; })()`);
+    await setEffort('high');
     await pickModel('no-effort');
     await sleep(160);
     const state = await q(cdp, `(() => {

@@ -18,6 +18,7 @@ import { CommandPalette } from './components/ui/CommandPalette';
 import { DialogProvider, useDialog } from './components/ui/Dialog';
 import { scrollToPageSection } from './components/ui/PageContents';
 import { FloatingToast } from './components/ui/Toast';
+import { TooltipLayer } from './components/ui/TooltipLayer';
 import { ConsoleProvider, useConsole } from './context/ConsoleContext';
 import { api, copyToClipboard } from './lib/api';
 import { I18nProvider, useI18n } from './lib/i18n';
@@ -248,6 +249,7 @@ const ConsoleWorkspace: React.FC = () => {
 
       <UpstreamUpdateModal />
       <FloatingToast message={actionMsg} />
+      <TooltipLayer />
     </>
   );
 };

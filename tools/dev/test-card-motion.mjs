@@ -1,5 +1,5 @@
 /**
- * 卡片入场动效：**依次浮现**，且**不会把悬停抬升压死**。
+ * 卡片入场动效：**依次浮现**，且**不会把悬停交互压死**。
  *
  *   node tools/dev/test-card-motion.mjs
  *
@@ -7,16 +7,20 @@
  *
  * 入场动画用 CSS animation 实现，而 **animation 的优先级高于普通声明** ——
  * 只要 fill-mode 写了 `both`/`forwards`，动画的结束帧就会**永久**留在元素上，
- * `.card:hover { transform: translateY(-2px) }` 会被无声地压掉：
+ * 悬停态（`--shadow-lift` 抬升 / 边框加深）或 transform 会被无声地压掉：
  * 鼠标移上去什么都不发生，**代码读起来完全正常**，控制台也不报任何错。
  *
- * 这类"动画吃掉了交互"的问题没法靠看代码发现，只能真的把鼠标移上去量 transform。
+ * 这类"动画吃掉了交互"的问题没法靠看代码发现，只能真的把鼠标移上去量计算样式。
  * 所以本用例用 CDP 的 Input.dispatchMouseEvent 发真实鼠标事件，量计算样式。
  *
  * 另一条：延迟必须是**递增**的。八个延迟写成一样，看起来"有动画"，但那是
  * 八个各自为政的小动画，不是"一屏数据依次铺开"—— 编排和堆叠的区别就在这里。
+ *
+ * 当前 React 版 KpiCards 的结构是 `#cards` 下两组网格，每张卡是
+ * `.wb-kpi.wb-animate-in`（动画名 `wb-fade-up`，fill-mode `backwards`，
+ * 动画结束后不残留 transform；悬停反馈由边框 + `--shadow-lift` 表达）。
  */
-import { startStaticServer, openPage, q, sleep } from './ui-harness.mjs';
+import { startStaticServer, openPage, q, sleep, waitFor } from './ui-harness.mjs';
 import { baseRoutes } from './fixtures.mjs';
 
 let failures = 0;
@@ -32,21 +36,22 @@ const cleanup = () => { try { close(); } catch { /* 忽略 */ } try { server.clo
 process.on('exit', cleanup);
 
 // ── 1. 延迟递增 ────────────────────────────────────────────────────────
-await sleep(1400); // 等首屏数据渲染完（卡片是 innerHTML 拼出来的）
+await waitFor(cdp, `document.querySelectorAll('#cards .wb-kpi.wb-animate-in').length >= 4`, 15000, '状态卡渲染');
 /*
- * **按各自的 `.cards` 容器分组**再判递增。
+ * **按各自的网格容器分组**再判递增。
  *
- * 页面上不止一个卡片网格（状态卡 8 张 + 诊断卡 5 张），而 `:nth-child`
- * 是**按父元素**数的 —— 拍平成一个序列去看，第二个网格会从 0 重新开始，
- * 于是"递增"这条会假失败。（第一版就是这么写的，报出
- * [0,45,…,315,0,45,…] 这种看着像 bug、其实是测法错的序列。）
+ * `:nth-child` 是**按父元素**数的 —— 拍平成一个序列去看，第二个网格会从 0
+ * 重新开始，于是"递增"这条会假失败。这里直接按 parentElement 分组。
  */
 const grids = await q(cdp, `(() => {
-  return [...document.querySelectorAll('.cards')].map((g) =>
-    [...g.querySelectorAll(':scope > .card')].map((c) => {
-      const d = getComputedStyle(c).animationDelay;
-      return d.endsWith('ms') ? parseFloat(d) : parseFloat(d) * 1000;
-    }));
+  const groups = [];
+  for (const c of document.querySelectorAll('#cards .wb-kpi.wb-animate-in')) {
+    let g = groups.find((x) => x.parent === c.parentElement);
+    if (!g) { g = { parent: c.parentElement, delays: [] }; groups.push(g); }
+    const d = getComputedStyle(c).animationDelay;
+    g.delays.push(d.endsWith('ms') ? parseFloat(d) : parseFloat(d) * 1000);
+  }
+  return groups.map((g) => g.delays);
 })()`);
 
 console.log('  各网格的 animation-delay: ' + JSON.stringify(grids));
@@ -62,9 +67,9 @@ for (let i = 0; i < grids.length; i++) {
 }
 
 // ── 2. 动画结束后 transform 必须"还"给层叠 ─────────────────────────────
-await sleep(900); // 让 0.34s 动画 + 最长 315ms 延迟全部跑完
+await sleep(900); // 让 0.24s 动画 + 最长 230ms 延迟全部跑完
 const settled = await q(cdp, `(() => {
-  const c = document.querySelector('.cards > .card');
+  const c = document.querySelector('#cards .wb-kpi.wb-animate-in');
   const cs = getComputedStyle(c);
   return { transform: cs.transform, opacity: cs.opacity };
 })()`);
@@ -72,41 +77,66 @@ console.log('  动画结束后: transform=' + settled.transform + ' opacity=' + 
 /*
  * 必须**严格**是 `none`。
  *
- * 这里第一版写成"`none` 或 `matrix(1,0,0,1,0,0)` 都算过"，结果 `both` 那个 bug
- * 也能通过 —— 因为 `both` 留下的结束帧正好就是 `translateY(0)`，算出来正是
- * `matrix(1,0,0,1,0,0)`。一条**分不出对错**的断言等于没有，所以收紧：
- * `.card` 自己没有任何 transform 声明，只有"动画确实不再生效"时才会是 `none`。
+ * `.wb-kpi` 自己没有任何 transform 声明，只有"动画确实不再生效"时才会是 `none`；
+ * `both`/`forwards` 留下的结束帧会是 `matrix(1, 0, 0, 1, 0, 0)`，这条断言能直接分清。
  */
 if (settled.transform === 'none') {
   pass('动画结束后 transform 已归还层叠（没有残留动画帧）');
 } else {
-  fail('动画结束后 transform 仍是 ' + settled.transform + ' —— fill-mode 用错了，会永久压住悬停');
+  fail('动画结束后 transform 仍是 ' + settled.transform + ' —— fill-mode 用错了，会永久压住交互');
 }
 
-// ── 3. 真实鼠标悬停：抬升必须生效 ──────────────────────────────────────
+// ── 3. 真实鼠标悬停：抬升反馈必须生效 ──────────────────────────────────
+// 量 idle 与 hover 两种计算样式；悬停抬升由 --border-strong + --shadow-lift 表达。
 const box = await q(cdp, `(() => {
-  const r = document.querySelector('.cards > .card').getBoundingClientRect();
+  const r = document.querySelector('#cards .wb-kpi.wb-animate-in').getBoundingClientRect();
   return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
 })()`);
+const styleOfFirst = () => q(cdp, `(() => {
+  const cs = getComputedStyle(document.querySelector('#cards .wb-kpi.wb-animate-in'));
+  return { border: cs.borderTopColor, shadow: cs.boxShadow, transform: cs.transform };
+})()`);
+const wantBorder = await q(cdp, `(() => {
+  const el = document.getElementById('__probe_border__') || Object.assign(document.createElement('span'), { id: '__probe_border__' });
+  el.style.border = '1px solid var(--border-strong)';
+  if (!el.isConnected) document.body.appendChild(el);
+  return getComputedStyle(el).borderTopColor;
+})()`);
+const idle = await styleOfFirst();
 await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, buttons: 0 });
-await sleep(420); // 过渡 0.2s
-
-const hovered = await q(cdp, `getComputedStyle(document.querySelector('.cards > .card')).transform`);
-const m = /matrix\(([^)]+)\)/.exec(hovered || '');
-const ty = m ? parseFloat(m[1].split(',')[5]) : 0;
-console.log('  悬停后 transform=' + hovered + '（translateY = ' + ty + 'px）');
-if (ty <= -1.5) pass('悬停抬升生效（translateY ' + ty + 'px）—— 动画没有吃掉交互');
-else fail('悬停后没有抬升（translateY ' + ty + 'px）—— 入场动画把 :hover 压死了');
+await sleep(420); // 过渡 180ms
+const hovered = await styleOfFirst();
+console.log('  悬停前: border=' + idle.border + ' shadow=' + idle.shadow.slice(0, 60));
+console.log('  悬停后: border=' + hovered.border + ' shadow=' + hovered.shadow.slice(0, 60));
+if (hovered.border === wantBorder && hovered.shadow !== idle.shadow) {
+  pass('悬停抬升生效（边框→--border-strong，阴影变为 --shadow-lift）—— 动画没有吃掉交互');
+} else {
+  fail(`悬停没有抬升：border ${idle.border} → ${hovered.border}（期望 ${wantBorder}），shadow 是否变化=${hovered.shadow !== idle.shadow}`);
+}
 
 // 移开鼠标，别影响后续断言
 await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 4, y: 4, buttons: 0 });
 
-// ── 4. prefers-reduced-motion 下必须关掉 ───────────────────────────────
+// ── 4. prefers-reduced-motion 下必须关掉动效 ───────────────────────────
+// 设计系统用 animation-duration: 0.01ms 压到不可见（而不是 animation: none），
+// 所以这里认「动画名为 none 或有效时长 ≤ 1ms」。
 await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
 await sleep(200);
-const rmName = await q(cdp, `getComputedStyle(document.querySelector('.cards > .card')).animationName`);
-if (rmName === 'none') pass('prefers-reduced-motion: reduce 下动画已关闭');
-else fail('晕动症用户仍会看到入场动画（animation-name=' + rmName + '）');
+const rm = await q(cdp, `(() => {
+  const cs = getComputedStyle(document.querySelector('#cards .wb-kpi.wb-animate-in'));
+  const d = cs.animationDuration;
+  return {
+    name: cs.animationName,
+    durationMs: d.endsWith('ms') ? parseFloat(d) : parseFloat(d) * 1000,
+    opacity: cs.opacity,
+    transform: cs.transform,
+  };
+})()`);
+if (rm.name === 'none' || rm.durationMs <= 1) {
+  pass(`prefers-reduced-motion: reduce 下入场动画已压到不可见（name=${rm.name} duration=${rm.durationMs}ms）`);
+} else {
+  fail(`晕动症用户仍会看到入场动画（animation-name=${rm.name} duration=${rm.durationMs}ms）`);
+}
 await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
 console.log('\n' + (failures ? failures + ' 项失败' : '全部通过'));

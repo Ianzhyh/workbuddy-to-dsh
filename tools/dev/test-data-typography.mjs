@@ -45,6 +45,16 @@ await q(cdp, `(() => {
   return false;
 })()`);
 await sleep(500);
+/*
+ * 「接入值」在 React 版属于「手动接入」折叠区（ClientsPanel 的 AnimatedDetails，
+ * 内容默认在 0fr 高度的 Collapse 里）。打开它，让接入值真正可见再量宽。
+ */
+await q(cdp, `(() => {
+  const s = document.querySelector('#clientsBox details.manualconnect summary');
+  if (s) { s.click(); return true; }
+  return false;
+})()`);
+await sleep(500);
 
 /**
  * 在给定选择器的元素上，量 '1111111111' 与 '8888888888' 的渲染宽度。
@@ -58,18 +68,23 @@ await sleep(500);
 const probe = await q(cdp, `(() => {
   const A = '1111111111';
   const B = '8888888888';
+  /*
+   * 选择器从旧手写 DOM 迁到 React 版当前结构（KpiCards / UsagePanel / ClientsPanel /
+   * ConsoleShell / DiagnosticsPanel / RequestsPanel），验收对象不变：
+   * 状态卡大/小数字、卡片脚注、用量表数值、表头、时间戳、接入值、徽章、标签、诊断值、筛选芯片。
+   */
   const targets = [
-    ['状态卡大数字', '.card .v'],
-    ['状态卡小数字', '.card .v.small'],
-    ['卡片脚注', '.card .note'],
-    ['用量表数值列', 'td.mono'],
+    ['状态卡大数字', '#cards .wb-kpi .leading-none'],
+    ['状态卡小数字', '#cards .wb-kpi .mt-2.font-semibold'],
+    ['卡片脚注', '#cards .wb-kpi div[class*="text-[11.5px]"][class*="truncate"]'],
+    ['用量表数值列', '#usageBox td.num'],
     ['表头', 'table th'],
-    ['时间戳', '.stamp'],
-    ['接入值', '.valuerow-v'],
-    ['徽章', '.badge'],
-    ['模型标签', '.tag'],
-    ['诊断值', '.diag-row .detail'],
-    ['筛选芯片', '.filterchip'],
+    ['时间戳', '#usageStamp'],
+    ['接入值', '#clientsBox code.block'],
+    ['徽章', '#badge'],
+    ['模型标签', '.wb-tag'],
+    ['诊断值', '.diag-row .mono'],
+    ['筛选芯片', '#reqFilterChip > span'],
   ];
   const widthOf = (el, text) => {
     const c = el.cloneNode(false);      // 同标签、同 class、同位置 → 同计算样式
@@ -125,7 +140,20 @@ for (const r of probe) {
 // 这里量的是**表头文字的右缘**与**该列数值的右缘**是否重合 —— 只有两者都右对齐
 // 才会重合；表头漏了 .num 就会差出一大截。
 const align = await q(cdp, `(() => {
-  const rightEdge = (el) => {
+  const rightEdge = (el, isHeader) => {
+    /*
+     * 「速度」列（ModelsPanel 第 10 列）的单元格是一个带左右内边距的按钮控件
+     * （.wb-btn.tpsbtn，舒适模式 padding-inline 14px + 1px 边框）。表头右缘对齐的是
+     * **控件外框右缘**（实测 1360），而按钮内文字右缘在 1345 —— 拿 range 量文字会把
+     * 按钮自身的内边距误判成表格 15px 错位。这里只在「单元格唯一子元素是交互控件」时
+     * 取控件外框右缘，其余仍量文字右缘：验收的仍是视觉上表头与值的右对齐。
+     */
+    if (!isHeader && el.children.length === 1) {
+      const child = el.children[0];
+      if (/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(child.tagName)) {
+        return Math.round(child.getBoundingClientRect().right);
+      }
+    }
     const range = document.createRange();
     range.selectNodeContents(el);
     const rects = range.getClientRects();
@@ -142,8 +170,8 @@ const align = await q(cdp, `(() => {
         col: (th.textContent || '').trim().slice(0, 10),
         thAlign: getComputedStyle(th).textAlign,
         tdAlign: getComputedStyle(td).textAlign,
-        thRight: rightEdge(th),
-        tdRight: rightEdge(td),
+        thRight: rightEdge(th, true),
+        tdRight: rightEdge(td, false),
       });
     });
   }

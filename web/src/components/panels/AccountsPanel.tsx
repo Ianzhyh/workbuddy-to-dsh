@@ -805,7 +805,7 @@ export const AccountsPanel: React.FC = () => {
                               </span>
                             )}
                           </div>
-                          <div className="mt-1 text-[11.5px] mono truncate" style={{ color: 'var(--muted)' }}>
+                          <div className="mt-1 text-[11.5px] mono break-words" style={{ color: 'var(--muted)' }}>
                             {[
                               /*
                                * 标题已用昵称/别名时，这里第二行才放身份编号（uin）与文件名，
@@ -1039,7 +1039,7 @@ export const AccountsPanel: React.FC = () => {
                               <span className="wb-tag wb-tag-info">{t('有插件凭据', 'Plugin credential')}</span>
                             )}
                           </div>
-                          <div className="mt-1 text-[11.5px] mono truncate" style={{ color: 'var(--muted)' }}>
+                          <div className="mt-1 text-[11.5px] mono break-words" style={{ color: 'var(--muted)' }}>
                             {[
                               row.account || '',
                               row.domain || '',

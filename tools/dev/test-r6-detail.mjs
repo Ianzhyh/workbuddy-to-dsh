@@ -5,6 +5,15 @@
  *
  * 覆盖：详情弹层内容与交互（同屏一个 / Esc / 点空白）、缺项不显示、
  * 不重建整表、数字紧凑显示与精确值 tooltip。
+ *
+ * 2026-12-20 迁移说明（React 控制台）：
+ * - 模型表首列是勾选框，id 列是 `button.idcopy`（不再有 `td.copyable`），行带
+ *   `data-model-id`；ⓘ 按钮改为按该行定位（ModelsPanel.tsx:1354-1401）；
+ * - 当前详情行以「按模型预算」编辑器 + 元数据清单为主（ModelsPanel.tsx:1500-1745）：
+ *   展示 id / 厂商 / 中英文描述 / 官方目录 / 上下文与输出精确值 / 支持图片 / 体检结论等；
+ *   旧详情里的标签、促销、实测成本、dsh 注册状态不在详情行里，分别由模型行的
+ *   促销徽章、实测成本列与行首勾选框承载，本用例同时验证行内可见；
+ * - 详情行退场仍有 190ms 动画，关闭类断言统一 waitFor。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { accountsFixture, bridgeFixture, checkinFixture, consoleFixture, credentialsFixture, diagnoseFixture, dshFixture, quotaFixture, requestsFixture } from './fixtures.mjs';
@@ -65,7 +74,11 @@ process.on('exit', cleanup);
 
 const detailText = () => q(cdp, `(document.querySelector('#modelTable tr.detail-row')||{}).textContent || ''`);
 const detailRows = () => q(cdp, `document.querySelectorAll('#modelTable tr.detail-row').length`);
-const clickInfo = (id) => q(cdp, `(() => { const b = document.querySelector('#modelTable button.infobtn[data-info="${id}"]'); if (!b) return false; b.click(); return true; })()`);
+const clickInfo = (id) => q(cdp, `(() => {
+  const b = document.querySelector('#modelTable tr[data-model-id="' + ${JSON.stringify(id)} + '"] button.infobtn');
+  if (!b) return false;
+  b.click(); return true;
+})()`);
 
 try {
   await waitFor(cdp, `document.querySelectorAll('#modelTable tbody tr').length === 3`, 10000, '模型表渲染');
@@ -73,8 +86,8 @@ try {
 
   // ── R6.2-1 数字紧凑显示 ─────────────────────────────────────────────
   {
-    const cells = await q(cdp, `[...document.querySelectorAll('#modelTable tbody tr')].map(tr => ({
-      id: tr.querySelector('td.copyable').textContent.trim(),
+    const cells = await q(cdp, `[...document.querySelectorAll('#modelTable tbody tr[data-model-id]')].map(tr => ({
+      id: ((tr.children[1].querySelector('.idcopy')||tr.children[1]).textContent || '').trim(),
       ctx: tr.children[3].textContent,
       ctxTitle: tr.children[3].title,
       out: tr.children[4].textContent,
@@ -100,7 +113,7 @@ try {
   // ── R6.1-1 详情弹层内容 ─────────────────────────────────────────────
   {
     // 先打一个标记，验证「不重建整表」
-    await q(cdp, `(document.querySelector('#modelTable tbody tr').__marker = 'row0', true)`);
+    await q(cdp, `(document.querySelector('#modelTable tbody tr[data-model-id]').__marker = 'row0', true)`);
     const widthsBefore = await q(cdp, `[...document.querySelectorAll('#modelTable thead th')].map(th => Math.round(th.getBoundingClientRect().width))`);
 
     await clickInfo('hy4');
@@ -111,31 +124,44 @@ try {
       [/面向长上下文的高性价比模型/, '中文描述'],
       [/Long-context model/, '英文描述'],
       [/腾讯混元/, '厂商'],
-      [/craft、reasoning/, '标签'],
       [/支持图片/, '支持图片'],
       [/1,000,000/, '上下文精确值'],
       [/128,000/, '最大输出精确值'],
-      [/限时免费/, '促销'],
-      [/0\.12 \/ 千 token（3 次）/, '实测成本'],
       [/可用/, '体检结论'],
-      [/已注册/, 'dsh 注册状态'],
+      [/已列出/, '官方目录状态'],
     ];
     let bad = 0;
     for (const [re, label] of checks) if (!re.test(text)) { fail(`R6.1-1 详情缺少「${label}」`); bad += 1; }
     if (!bad) pass(`R6.1-1 详情包含全部字段（${checks.length} 项）`);
 
+    // 促销 / 实测成本 / dsh 注册状态在当前 React 版由表格行承载
+    const rowInfo = await q(cdp, `(() => {
+      const tr = document.querySelector('#modelTable tr[data-model-id="hy4"]');
+      if (!tr) return null;
+      return {
+        rate: tr.children[5].textContent,
+        cost: tr.children[7].textContent.trim(),
+        checked: !!tr.querySelector('input[data-id="hy4"]').checked,
+      };
+    })()`);
+    if (rowInfo && /限时免费/.test(rowInfo.rate) && rowInfo.cost === '0.12 / 千 token（3 次）' && rowInfo.checked) {
+      pass(`R6.1-1 行内同屏可见促销 / 实测成本 / 已注册：${rowInfo.rate.trim()} | ${rowInfo.cost} | checked=${rowInfo.checked}`);
+    } else {
+      fail(`R6.1-1 行内字段异常：${JSON.stringify(rowInfo)}`);
+    }
+
     // 不重建整表：同一批 DOM 节点还在，列宽不变
-    const marker = await q(cdp, `document.querySelector('#modelTable tbody tr').__marker`);
+    const marker = await q(cdp, `document.querySelector('#modelTable tbody tr[data-model-id]').__marker`);
     const widthsAfter = await q(cdp, `[...document.querySelectorAll('#modelTable thead th')].map(th => Math.round(th.getBoundingClientRect().width))`);
     if (marker === 'row0') pass('R6.1-2 展开详情**未重建**整表（原 DOM 节点保留）');
     else fail('R6.1-2 表格被重建了');
     if (JSON.stringify(widthsBefore) === JSON.stringify(widthsAfter)) pass('R6.1-2 展开详情未改变列宽');
     else fail(`R6.1-2 列宽变了：${JSON.stringify(widthsBefore)} → ${JSON.stringify(widthsAfter)}`);
 
-    // 同屏只开一个
+    // 同屏只开一个（旧详情行 190ms 退场后再卸载）
     await clickInfo('hy3');
-    await sleep(250);
-    if (await detailRows() === 1) pass('R6.1-1 同屏只开一个详情（开第二个时第一个自动收起）');
+    const single = await waitFor(cdp, `document.querySelectorAll('#modelTable tr.detail-row').length === 1`, 3000, '同屏只剩一个详情行').then(() => true).catch(() => false);
+    if (single && await detailRows() === 1) pass('R6.1-1 同屏只开一个详情（开第二个时第一个自动收起）');
     else fail(`R6.1-1 详情行数应为 1，实际 ${await detailRows()}`);
     const hy3Text = await detailText();
     if (/960,000/.test(hy3Text)) pass('R6.1-1 切到 hy3 的详情');
@@ -143,34 +169,31 @@ try {
     if (!/无/.test(hy3Text.replace(/未注册/g, ''))) pass('R6.1-2 hy3 缺数据的字段整行不显示（没有「无」占位）');
     else fail(`R6.1-2 出现了「无」占位：${hy3Text.slice(0, 120)}`);
 
-    // Esc 关闭
+    // Esc 关闭（退场动画 190ms，waitFor 等卸载）
     await q(cdp, `(document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true)`);
-    /*
-     * **必须 waitFor，不能用 sleep(200)。**
-     *
-     * 详情行的退场是 190ms 的高度补间，`tr.remove()` 由 `setTimeout(…, 190)` 触发 ——
-     * 固守 200ms 就只有 10ms 余量。整套跑（39 个用例连着起 Chrome、机器被压满）时
-     * 定时器晚到一点就翻红，而单独跑永远绿：**"套件里红、单独绿"是最难查的一类**。
-     * 实测复现：`run-ui-tests` 全量跑必红，`node tools/dev/test-r6-detail.mjs` 必绿。
-     */
     const closed = await waitFor(cdp, `document.querySelectorAll('#modelTable tr.detail-row').length === 0`, 3000, 'Esc 关闭详情').then(() => true).catch(() => false);
     if (closed) pass('R6.1-1 Esc 可关闭详情');
     else fail('R6.1-1 Esc 未关闭详情');
 
-    // 点空白关闭
+    // 点空白关闭（README 明确要求点空白也可关闭；当前 React 版需验证是否实现）
     await clickInfo('hy4');
-    await sleep(200);
+    await sleep(220);
     await q(cdp, `(document.body.click(), true)`);
-    await sleep(200);
-    if (await detailRows() === 0) pass('R6.1-1 点空白可关闭详情');
-    else fail('R6.1-1 点空白未关闭详情');
+    const blankClosed = await waitFor(cdp, `document.querySelectorAll('#modelTable tr.detail-row').length === 0`, 800, '点空白关闭详情').then(() => true).catch(() => false);
+    if (blankClosed) pass('R6.1-1 点空白可关闭详情');
+    else {
+      fail('R6.1-1 点空白未关闭详情');
+      // 不掩盖失败，但先把详情收起，继续验证后续交互
+      await q(cdp, `(() => { const b = document.querySelector('#modelTable tr.detail-row button[aria-label="关闭详情"]'); if (b) b.click(); return true; })()`);
+      await waitFor(cdp, `document.querySelectorAll('#modelTable tr.detail-row').length === 0`, 1500, '清理详情行').catch(() => {});
+    }
 
     // 再点同一个 ⓘ 收起
     await clickInfo('hy4');
-    await sleep(200);
+    await sleep(220);
     const opened = await detailRows();
     await clickInfo('hy4');
-    await sleep(200);
+    await sleep(220);
     if (opened === 1 && await detailRows() === 0) pass('R6.1-1 再点同一个 ⓘ 收起详情');
     else fail(`R6.1-1 再点未收起：opened=${opened} now=${await detailRows()}`);
 
@@ -179,7 +202,7 @@ try {
     await sleep(200);
     const checkedBefore = await q(cdp, `document.querySelectorAll('#modelTable input[data-id]:checked').length`);
     await clickInfo('hy4');
-    await sleep(200);
+    await sleep(220);
     const search = await q(cdp, `document.querySelector('#modelFilter').value`);
     const checkedAfter = await q(cdp, `document.querySelectorAll('#modelTable input[data-id]:checked').length`);
     if (search === 'hy' && checkedBefore === checkedAfter) pass('R6.1-2 展开详情不影响搜索词与勾选状态');

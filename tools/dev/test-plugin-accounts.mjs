@@ -8,6 +8,10 @@
  *   2. 桌面端没有的插件账号追加到同一个列表，标「插件」，且不参与桌面排序。
  *   3. 「用插件凭据 / 使用」都先设 active、再把来源切到 plugin（一步到位）。
  *   4. 英文模式下合并行与插件独有行的文案都翻掉。
+ *
+ * 当前 React `AccountsPanel` 的 DOM：桌面行 `#accountList .wb-account[data-account]`，
+ * 插件独有行是 `#accountList` 下不带 `.wb-account` 的普通行；按钮/标签只看用户可见文案
+ * （旧 `data-plugin-acct` / `data-use-plugin` / `data-plugin-logout` 属性已不存在）。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { baseRoutes } from './fixtures.mjs';
@@ -64,22 +68,27 @@ const routes = {
 
 const server = await startStaticServer(PORT);
 const { cdp, close } = await openPage(URL_, routes);
-const cleanup = () => { try { cdp.close(); } catch { /* 忽略 */ } try { server.close(); } catch { /* 忽略 */ } };
+const cleanup = () => { try { close(); } catch { /* 忽略 */ } try { server.close(); } catch { /* 忽略 */ } };
 process.on('exit', cleanup);
 
 const posts = (path) => q(cdp, `window.__reqs.filter((r) => r.path === ${JSON.stringify(path)})`);
 const resetReqs = () => q(cdp, `(window.__reqs = [], true)`);
-const rows = () => q(cdp, `Array.from(document.querySelectorAll('#accountList .acct')).map((r) => ({
-  file: r.getAttribute('data-acct'),
-  pluginUid: r.getAttribute('data-plugin-acct'),
-  text: r.textContent,
-  grip: !!r.querySelector('[data-grip]'),
-  usePlugin: r.querySelector('[data-use-plugin]') ? r.querySelector('[data-use-plugin]').dataset.usePlugin : null,
-  logout: r.querySelector('[data-plugin-logout]') ? r.querySelector('[data-plugin-logout]').dataset.pluginLogout : null,
-}))`);
+const rows = () => q(cdp, `Array.from(document.querySelectorAll('#accountList > div')).map((r) => {
+  const isDesktop = r.classList.contains('wb-account');
+  const btns = Array.from(r.querySelectorAll('button')).map((b) => b.textContent.trim());
+  return {
+    kind: isDesktop ? 'desktop' : 'plugin',
+    file: isDesktop ? r.getAttribute('data-account') : null,
+    text: r.textContent,
+    grip: !!r.querySelector('.wb-grip'),
+    usePlugin: btns.includes('用插件凭据') || btns.includes('Use plugin'),
+    use: btns.includes('使用') || btns.includes('Use'),
+    logout: btns.includes('退出') || btns.includes('Sign out'),
+  };
+})`);
 
 try {
-  await waitFor(cdp, `document.querySelectorAll('#accountList .acct').length === 3`, 10000, '合并后的账号列表');
+  await waitFor(cdp, `document.querySelectorAll('#accountList > div').length === 3`, 10000, '合并后的账号列表');
   await sleep(300);
 
   // ── 1. 同账号合并 + 插件独有账号并进同一列表 ───────────────────────
@@ -97,14 +106,14 @@ try {
       pass('桌面行标「双凭据」并带插件凭据副行');
     } else fail(`桌面行缺双凭据标记：${desktopA && desktopA.text}`);
 
-    if (desktopA && desktopA.usePlugin === SHARED) pass('桌面行有「用插件凭据」并指向同账号凭据');
-    else fail(`桌面行的插件凭据按钮不对：${desktopA && desktopA.usePlugin}`);
+    if (desktopA && desktopA.usePlugin) pass('桌面行有「用插件凭据」按钮（同账号 uid 由下一节请求体核验）');
+    else fail(`桌面行缺「用插件凭据」按钮：${JSON.stringify(desktopA)}`);
 
-    const standalone = list.find(r => r.pluginUid === 'uid-plugin-only');
+    const standalone = list.find(r => r.kind === 'plugin' && r.text.includes('StandalonePlugin'));
     if (standalone && standalone.text.includes('插件') && standalone.text.includes('StandalonePlugin')) {
       pass('插件独有账号在同一列表里，标「插件」');
     } else fail(`插件独有账号没有并进列表：${standalone && standalone.text}`);
-    if (standalone && standalone.logout === 'uid-plugin-only' && !standalone.grip && standalone.file === null) {
+    if (standalone && standalone.logout && !standalone.grip && standalone.file === null) {
       pass('插件独有行有「退出」、没有拖拽手柄、不参与桌面排序');
     } else fail(`插件独有行结构不对：${JSON.stringify(standalone)}`);
   }
@@ -113,8 +122,8 @@ try {
   {
     await resetReqs();
     const ok = await q(cdp, `(() => {
-      const row = document.querySelector('#accountList .acct[data-plugin-acct="uid-plugin-only"]');
-      const btn = row && row.querySelector('[data-use-plugin]');
+      const row = [...document.querySelectorAll('#accountList > div')].find((r) => r.textContent.includes('StandalonePlugin'));
+      const btn = row && [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '使用');
       if (!btn) return false;
       btn.click();
       return true;
@@ -133,8 +142,8 @@ try {
   {
     await resetReqs();
     const ok = await q(cdp, `(() => {
-      const row = document.querySelector('#accountList .acct[data-acct="${D1.name}"]');
-      const btn = row && row.querySelector('[data-use-plugin]');
+      const row = document.querySelector('#accountList .wb-account[data-account="${D1.name}"]');
+      const btn = row && [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '用插件凭据');
       if (!btn) return false;
       btn.click();
       return true;
@@ -152,6 +161,7 @@ try {
   // ── 4. 英文：合并行与插件独有行都不残留中文 ─────────────────────────
   {
     await q(cdp, `document.getElementById('langToggle').click()`);
+    await waitFor(cdp, `document.documentElement.lang === 'en'`, 3000, '切到英文');
     await sleep(500);
     const cjk = await q(cdp, `(() => {
       const m = document.querySelector('#accountList').textContent.match(/[\\u4e00-\\u9fff]/g);

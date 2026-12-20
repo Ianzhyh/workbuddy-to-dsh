@@ -5,6 +5,15 @@
  *
  * 覆盖：标签页标题四态、顶部提示条（桥不可用 / 令牌临期 / 新失败 / 未签到）、
  * 水位线持久化、跨天恢复、转义、提醒数与面板同源。
+ *
+ * 2026-12-20 迁移说明（React 控制台）：
+ * - 不再有全局 `loadOverview/loadModels/loadRequests/loadCheckin/localDateStr`，
+ *   数据重拉改用顶部 `#refreshBtn`（refreshAll），本地日期在页面内按同一规则计算；
+ * - 提示条子结构改为 `#alertBar [role="alert"]`，正文是首个文本 span；操作/关闭按钮
+ *   按文案定位（关闭按钮统一为「知道了」，见 AlertsAndActions.tsx:336-388）；
+ * - 关闭提醒带 235ms 退场动画（AlertsAndActions.tsx:70-80），等待时间相应放宽；
+ * - 令牌临期文案为当前规格「桌面端/插件登录令牌将于 3 天内到期…」（AlertsAndActions.tsx:115-145），
+ *   不再包含旧版「2 天后到期 / 401」措辞。
  */
 import { startStaticServer, openPage, waitFor, q, sleep } from './ui-harness.mjs';
 import { accountsFixture, diagnoseFixture } from './fixtures.mjs';
@@ -67,21 +76,32 @@ const cleanup = () => { try { cdp.close(); } catch { /* 忽略 */ } try { server
 process.on('exit', cleanup);
 
 const title = () => q(cdp, `document.title`);
-const alertText = () => q(cdp, `[...document.querySelectorAll('#alertBar .alert')].map(e => e.querySelector('.alert-text').textContent).join(' | ')`);
+const alertText = () => q(cdp, `[...document.querySelectorAll('#alertBar [role="alert"]')].map(e => {
+  const body = e.querySelector(':scope > div:first-child > span:last-child') || e;
+  return body.textContent;
+}).join(' | ')`);
 const alertHidden = () => q(cdp, `document.querySelector('#alertBar').hidden`);
 const alertHtml = () => q(cdp, `document.querySelector('#alertBar').textContent`);
 const ls = (k) => q(cdp, `(function(){ try { return localStorage.getItem(${JSON.stringify(k)}); } catch(e){ return null; } })()`);
 const setFix = (patch) => { Object.assign(FIX, patch); return q(cdp, `(window.__FIX = ${JSON.stringify(FIX)}, true)`); };
 
-/** 重新拉一遍数据（不走 refreshBtn，免得和它的禁用逻辑纠缠） */
-const reloadData = () => q(cdp, `(async () => {
-  await loadOverview(); await loadModels(); await loadRequests(); await loadCheckin(); return true;
-})()`);
+/** 重新拉一遍数据（顶部「刷新」= refreshAll） */
+const reloadData = async () => {
+  await q(cdp, `(() => { const b = document.querySelector('#refreshBtn'); if (b) b.click(); return true; })()`);
+  await sleep(120);
+  await waitFor(cdp, `!document.querySelector('#refreshBtn').disabled`, 6000, '刷新完成').catch(() => {});
+  await sleep(180);
+};
 
-/** 点某个提示上的按钮（按文案定位）。 */
+/** 点某个提示上的按钮（按文案定位）。which='dismiss' 点「知道了」，否则点操作按钮。 */
 const clickAlertBtn = (match, which) => q(cdp, `(() => {
-  const b = [...document.querySelectorAll('#alertBar [data-alert-${which}]')]
-    .find(x => x.closest('.alert').textContent.includes(${JSON.stringify(match)}));
+  const alert = [...document.querySelectorAll('#alertBar [role="alert"]')]
+    .find(x => x.textContent.includes(${JSON.stringify(match)}));
+  if (!alert) return false;
+  const buttons = [...alert.querySelectorAll('button')];
+  const b = ${JSON.stringify(which)} === 'dismiss'
+    ? buttons.find(x => x.textContent.trim() === '知道了')
+    : buttons.find(x => x.textContent.trim() !== '知道了');
   if (!b) return false;
   b.click(); return true;
 })()`);
@@ -91,8 +111,9 @@ async function reloadPage() {
   await sleep(800);
   await waitFor(cdp, `!!document.querySelector('#modelTable tbody tr')`, 10000, '重载后模型表');
   await q(cdp, `(window.__FIX = ${JSON.stringify(FIX)}, true)`); // 恢复夹具
+  await sleep(200);
   await reloadData();
-  await sleep(300);
+  await sleep(200);
 }
 
 try {
@@ -121,7 +142,7 @@ try {
     const body = await alertHtml();
     if (/桥未运行/.test(body) && /启动桥服务/.test(body)) pass('R3.2-1 桥不可用提示含「启动桥服务」');
     else fail(`R3.2-1 桥不可用提示异常：「${body}」`);
-    const dismiss = await q(cdp, `document.querySelectorAll('#alertBar [data-alert-dismiss]').length`);
+    const dismiss = await q(cdp, `[...document.querySelectorAll('#alertBar [role="alert"] button')].filter(b => /知道了/.test(b.textContent)).length`);
     if (dismiss === 0) pass('R3.2-1 桥不可用提示**不可关闭**');
     else fail(`R3.2-1 桥不可用提示竟然可以关闭（${dismiss} 个关闭按钮）`);
 
@@ -136,14 +157,14 @@ try {
     await setFix({ remainingMs: 2 * 86400000 });
     await reloadData(); await sleep(250);
     const text = await alertText();
-    if (/2 天后到期/.test(text) && /续期/.test(text) && /401/.test(text)) {
+    if (/3 天内到期/.test(text) && /刷新登录/.test(text)) {
       pass(`R3.2-2 令牌 ≤3 天提醒且措辞如实：${text}`);
     } else {
       fail(`R3.2-2 令牌提醒文案不符：「${text}」`);
     }
 
     await clickAlertBtn('到期', 'dismiss');
-    await sleep(250);
+    await sleep(450);
     if (await alertHidden()) pass('R3.2-2 令牌提醒可关闭');
     else fail(`R3.2-2 关闭后仍在：「${await alertText()}」`);
     if (await ls('wb.muted.token') === '1') pass('R3.2-2 静默标记已写入 wb.muted.token');
@@ -172,15 +193,17 @@ try {
     if (/新失败 2/.test(t)) pass(`R3.1-2 标题追加「 · 新失败 2」：${t}`);
     else fail(`R3.1-2 标题未追加新失败：${t}`);
 
-    // R3.3-1 与面板同源同算
+    // R3.3-1 与面板同源同算（数据源即夹具里的 requests，与页面提示条同一份）
     const panelCount = await q(cdp, `(function(){
       const w = Number(localStorage.getItem('wb.failSeenTs') || 0);
-      return lastRequests.filter(r => !r.ok && Number(r.t) > w).length;
+      return (window.__FIX.requests || []).filter(r => !r.ok && r.probe !== true && Number(r.t) > w).length;
     })()`);
     const barCount = await q(cdp, `(function(){
-      const m = (document.querySelector('#alertBar .alert-text')||{}).textContent || '';
-      const g = m.match(/(\\d+) 条新的失败/);
-      return g ? Number(g[1]) : -1;
+      const m = ([...document.querySelectorAll('#alertBar [role="alert"]')].map(e => {
+        const body = e.querySelector(':scope > div:first-child > span:last-child') || e;
+        return body.textContent;
+      }).join(' | ') || '').match(/(\\d+) 条新的失败/);
+      return m ? Number(m[1]) : -1;
     })()`);
     if (panelCount === 2 && barCount === panelCount) {
       pass(`R3.3-1 提示条失败数(${barCount}) == 比水位线新的失败行数(${panelCount})`);
@@ -189,7 +212,7 @@ try {
     }
 
     await clickAlertBtn('新的失败', 'dismiss');
-    await sleep(250);
+    await sleep(450);
     const wm = await ls('wb.failSeenTs');
     if (wm && Number(wm) > 0) pass(`R3.2-3 点「知道了」推进水位线并落盘（wb.failSeenTs=${wm}）`);
     else fail(`R3.2-3 水位线未落盘：${wm}`);
@@ -222,20 +245,24 @@ try {
     const text = await alertText();
     if (/今天还没签到/.test(text)) pass(`R3.2-5 未签到提醒出现：${text}`);
     else fail(`R3.2-5 未签到提醒未出现：「${text}」`);
-    const hasBtn = await q(cdp, `!!document.querySelector('#alertBar .alert button[data-alert-act]')`);
+    const hasBtn = await q(cdp, `!![...document.querySelectorAll('#alertBar [role="alert"] button')].find(b => /立即签到/.test(b.textContent))`);
     if (hasBtn) pass('R3.2-5 未签到提醒带动作按钮');
     else fail('R3.2-5 未签到提醒缺少动作按钮');
 
     await clickAlertBtn('签到', 'dismiss');
-    await sleep(250);
+    await sleep(450);
     const muted = await ls('wb.muted.checkin');
-    const today = await q(cdp, `localDateStr()`);
+    const today = await q(cdp, `(() => {
+      const d = new Date();
+      const p = (n) => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+    })()`);
     if (muted === today) pass(`R3.2-5 关闭状态按**本地日期**记（wb.muted.checkin=${muted}）`);
     else fail(`R3.2-5 静默日期不符：${muted} vs ${today}`);
     if (await alertHidden()) pass('R3.2-5 关闭后当天不再出现');
     else fail('R3.2-5 关闭后仍在');
 
-    // 跨天恢复：把静默日期改成很久以前，然后**真实重载**（initAlerts 会重新读取）
+    // 跨天恢复：把静默日期改成很久以前，然后**真实重载**（组件初始化时重新读取）
     await q(cdp, `(localStorage.setItem('wb.muted.checkin', '2000-01-01'), true)`);
     await reloadPage();
     if (!(await alertHidden())) pass('R3.2-5 跨天后提醒自动恢复');
@@ -253,7 +280,7 @@ try {
     await reloadData(); await sleep(250);
     const injected = await q(cdp, `!!document.querySelector('#alertBar img')`);
     const xss = await q(cdp, `!!window.__XSS`);
-    if (!injected && !xss) pass('R3.2-6 提示条文案经过 escapeAttr（未产生元素注入）');
+    if (!injected && !xss) pass('R3.2-6 提示条文案按纯文本渲染（未产生元素注入）');
     else fail(`R3.2-6 发生了注入：img=${injected} xss=${xss}`);
     await setFix({ bridge: { ...FIX.bridge, ok: true, error: null } });
     await reloadData(); await sleep(200);

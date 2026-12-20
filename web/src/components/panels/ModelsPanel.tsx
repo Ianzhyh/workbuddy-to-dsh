@@ -34,6 +34,7 @@ import { useI18n } from '../../lib/i18n';
 import { useNativeInputSync } from '../../lib/useDomSync';
 import type { ModelItem, ModelPrefs, ProbeRecord, TpsResponse } from '../../types/api';
 import { EmptyState, Panel, SkeletonBlock } from '../ui/Panel';
+import { useDialog } from '../ui/Dialog';
 import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
 import { TokenSlider } from '../ui/TokenSlider';
@@ -173,6 +174,7 @@ export const ModelsPanel: React.FC = () => {
     setMsg,
   } = useConsole();
   const { en, t, tu } = useI18n();
+  const { confirm } = useDialog();
 
   const catalog = models?.models || [];
   const registeredSet = useMemo(() => new Set(overview?.dsh?.registeredModels || []), [overview?.dsh?.registeredModels]);
@@ -210,6 +212,7 @@ export const ModelsPanel: React.FC = () => {
 
   // Action busy states
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [savingReg, setSavingReg] = useState(false);
   const [regMsg, setRegMsg] = useState<{ text: string; tone: '' | 'good' | 'err' }>({ text: '', tone: '' });
 
   // Per-model context / output budget editor (shared with dsh panel via workbuddy-model-prefs.json)
@@ -528,14 +531,23 @@ export const ModelsPanel: React.FC = () => {
     }
   }, [defaultTouched, models?.modelsDefault]);
 
-  // Close open detail on Escape
+  // Close open detail on Escape or clicking outside (detail row / ⓘ button / close button keep it open)
   useEffect(() => {
-    if (!openDetailId) return;
+    if (!openDetailId) return undefined;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpenDetailId(null);
     };
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('tr.detail-row') || target?.closest?.('button.infobtn')) return;
+      setOpenDetailId(null);
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    document.addEventListener('click', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('click', onDocClick);
+    };
   }, [openDetailId]);
 
   // Measured cost lookup from usageDay.models
@@ -708,20 +720,104 @@ export const ModelsPanel: React.FC = () => {
     }
   };
 
+  const refreshCatalogInFlightRef = useRef(false);
+  /** 保存勾选的模型到 dsh（R8.1：按当前路由来源说明生效时机）。 */
+  const dshEffectNote = () => {
+    if (overview?.dsh?.routeSource === 'cordis.patch.yml') {
+      return t('；已写入 cordis.patch.yml，立即生效。', '; written to cordis.patch.yml, active immediately.');
+    }
+    return t(
+      '；DSH Desktop 0.2.0 会在下次启动时把 settings.yaml 导入 patch 层；已生效路径同时写入 cordis.patch.yml。',
+      '; DSH Desktop 0.2.0 imports settings.yaml into the patch layer on next start; the active path is also written to cordis.patch.yml.',
+    );
+  };
+
+  const saveRegistrationToDsh = async (idsOverride?: string[]) => {
+    const ids = (idsOverride || [...selectedIds]).filter((id) => catalog.some((m) => m.id === id));
+    if (!ids.length) {
+      setRegMsg({ text: t('请先勾选至少 1 个模型。', 'Select at least 1 model first.'), tone: 'err' });
+      return;
+    }
+    const payload = ids.map((id) => {
+      const m = catalog.find((x) => x.id === id);
+      return {
+        id,
+        name: m?.name || id,
+        contextWindow: (m as unknown as { context_window?: number } | undefined)?.context_window
+          ?? (m as unknown as { contextWindow?: number } | undefined)?.contextWindow,
+        maxTokens: (m as unknown as { max_output_tokens?: number } | undefined)?.max_output_tokens
+          ?? (m as unknown as { maxOutputTokens?: number } | undefined)?.maxOutputTokens,
+      };
+    });
+    setSavingReg(true);
+    setRegMsg({ text: t('正在写入…', 'Writing…'), tone: '' });
+    try {
+      const r = await api<{
+        saved?: boolean; count?: number; backup?: boolean; patchError?: string; error?: string;
+      }>('/api/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ models: payload }),
+      });
+      if (r.saved) {
+        setRegMsg({
+          text: t(
+            `已写入 ${r.count} 个模型${r.backup ? '，原文件已备份' : ''}${r.patchError ? `；cordis.patch.yml 写入失败：${r.patchError}` : ''}${dshEffectNote()}`,
+            `Wrote ${r.count} model(s)${r.backup ? ', original file backed up' : ''}${r.patchError ? `; cordis.patch.yml failed: ${r.patchError}` : ''}${overview?.dsh?.routeSource === 'cordis.patch.yml' ? '; written to cordis.patch.yml, active immediately.' : '; DSH Desktop 0.2.0 imports settings.yaml into the patch layer on next start; the active path is also written to cordis.patch.yml.'}`,
+          ),
+          tone: 'good',
+        });
+      } else {
+        setRegMsg({ text: t(`写入失败：${r.error || '未知错误'}`, `Write failed: ${r.error || 'unknown error'}`), tone: 'err' });
+      }
+    } catch (e) {
+      setRegMsg({ text: t(`写入失败：${e instanceof Error ? e.message : String(e)}`, `Write failed: ${e instanceof Error ? e.message : String(e)}`), tone: 'err' });
+    } finally {
+      setSavingReg(false);
+    }
+  };
+
+  /** 同步「体检可用 ∩ 当前目录」的模型到 dsh（R8.3）：确认后替换勾选并写入。 */
+  const handleSyncUsable = async () => {
+    const ids = usableIds;
+    if (!ids.length) {
+      setRegMsg({ text: t('先做一次体检：当前没有「可用」的模型可同步', 'Run a probe first: no usable models to sync'), tone: 'err' });
+      return;
+    }
+    const ok = await confirm(
+      t(
+        `将把 ${ids.length} 个「体检可用」的模型写入 dsh，会替换当前勾选；原文件会自动备份。\n\n确定继续？`,
+        `This will write ${ids.length} probe-usable model(s) to dsh, replacing the current selection; the original file is backed up automatically.\n\nContinue?`,
+      ),
+    );
+    if (!ok) return;
+    setSelectedIds(new Set(ids));
+    await saveRegistrationToDsh(ids);
+  };
+
   const handleRefreshCatalog = async () => {
+    // 连点兜底：React state 还没重新渲染时 disabled 尚未生效，用 ref 抢占保证只发一次请求。
+    if (refreshCatalogInFlightRef.current) return;
+    refreshCatalogInFlightRef.current = true;
     setRefreshingCatalog(true);
     try {
       const d = await loadModels({ refresh: true });
-      if (d?.error) {
-        const clk = d.staleMs != null ? fmtShortClock(Date.now() - d.staleMs) : overview?.bridge?.catalogAt ? fmtShortClock(overview.bridge.catalogAt) : '';
+      // 真实后端契约：上游刷新失败退回旧缓存时返回 `staleMs`（可能没有 error 字段）。
+      const failed = !d || Boolean(d.error) || d?.staleMs != null;
+      if (failed) {
+        const why = d?.error || t('上游未返回可用的模型目录', 'upstream returned no usable catalog');
+        const clk = d?.staleMs != null
+          ? fmtShortClock(Date.now() - d.staleMs)
+          : overview?.bridge?.catalogAt ? fmtShortClock(overview.bridge.catalogAt) : '';
         setMsg(
-          t(`目录刷新失败：${d.error}${clk ? `（仍显示 ${clk} 的缓存）` : ''}`, `Catalog refresh failed: ${d.error}${clk ? ` (showing ${clk} cache)` : ''}`),
+          t(`目录刷新失败：${why}${clk ? `（仍显示 ${clk} 的缓存）` : ''}`, `Catalog refresh failed: ${why}${clk ? ` (showing ${clk} cache)` : ''}`),
           'err',
         );
       } else {
         setMsg(t('上游模型目录已刷新。', 'Upstream model catalog refreshed.'), 'good');
       }
     } finally {
+      refreshCatalogInFlightRef.current = false;
       setRefreshingCatalog(false);
     }
   };
@@ -1143,6 +1239,31 @@ export const ModelsPanel: React.FC = () => {
                     {t(`取消勾选不可用的（${badCheckedIds.length}）`, `Uncheck failed (${badCheckedIds.length})`)}
                   </button>
                 )}
+                <button
+                  type="button"
+                  id="saveRegBtn"
+                  disabled={selectedIds.size === 0 || savingReg}
+                  onClick={() => void saveRegistrationToDsh()}
+                  className="wb-btn wb-btn-primary wb-btn-sm"
+                >
+                  {selectedIds.size > 0
+                    ? t(`保存到 dsh 设置（${selectedIds.size} 个）`, `Save to dsh (${selectedIds.size})`)
+                    : t('保存到 dsh 设置', 'Save to dsh')}
+                </button>
+                <button
+                  type="button"
+                  id="syncUsableBtn"
+                  disabled={usableIds.length === 0 || savingReg}
+                  title={usableIds.length === 0
+                    ? t('先做一次体检：当前没有「可用」结论可同步', 'Run a probe first: no usable verdicts to sync')
+                    : t('把体检可用的模型一次写入 dsh（会替换当前勾选，原文件自动备份）', 'Write all probe-usable models to dsh (replaces selection, backs up the file)')}
+                  onClick={() => void handleSyncUsable()}
+                  className="wb-btn wb-btn-sm"
+                >
+                  {usableIds.length > 0
+                    ? t(`同步可用模型到 dsh（${usableIds.length} 个）`, `Sync usable to dsh (${usableIds.length})`)
+                    : t('同步可用模型到 dsh', 'Sync usable to dsh')}
+                </button>
               </div>
             </div>
 
