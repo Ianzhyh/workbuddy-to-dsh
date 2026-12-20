@@ -2159,7 +2159,7 @@ export function apply(ctx, rawConfig = {}) {
          * 账号切换（staleQuota）仍同步等新值，避免把旧账号积分挂到新账号名下。
          */
         const warm = refreshQuotaInBackground(state.bridgeAccount);
-        if (coldQuota && warm) {
+        if (coldQuota) {
           await Promise.race([
             warm.catch(() => {}),
             new Promise((resolve) => { const t = setTimeout(resolve, COLD_QUOTA_WAIT_MS); t.unref?.(); }),
@@ -2168,34 +2168,34 @@ export function apply(ctx, rawConfig = {}) {
           quotaError = state.quotaCache.error;
         }
       } else {
-      try {
-        quotaValue = await client.quota(signal);
-        /*
-         * 桥现在会带回「这份余额属于哪个账号」。与探测到的桥账号不一致
-         * 说明取数期间又换号了 —— 宁可这一轮显示「—」，也不要把上一个
-         * 账号的余额挂在新账号下。
-         */
-        const quotaAccount = quotaValue && typeof quotaValue.account === 'string' ? quotaValue.account : '';
-        if (quotaAccount && reconciliation.account && quotaAccount !== reconciliation.account) {
-          quotaValue = null;
-          quotaError = '积分属于另一个账号，正在重新读取';
-          state.quotaCache = { at: 0, value: null, error: quotaError, account: null };
-        } else if (state.bridgeAccount === reconciliation.account) {
-          // 身份没再变才入缓存（避免"取的是新账号、标记却是旧账号"的错位）
-          state.quotaCache = {
-            at: Date.now(),
-            value: quotaValue,
-            error: '',
-            account: quotaAccount || reconciliation.account,
-          };
-          quotaError = '';
+        try {
+          quotaValue = await client.quota(signal);
+          /*
+           * 桥现在会带回「这份余额属于哪个账号」。与探测到的桥账号不一致
+           * 说明取数期间又换号了 —— 宁可这一轮显示「—」，也不要把上一个
+           * 账号的余额挂在新账号下。
+           */
+          const quotaAccount = quotaValue && typeof quotaValue.account === 'string' ? quotaValue.account : '';
+          if (quotaAccount && reconciliation.account && quotaAccount !== reconciliation.account) {
+            quotaValue = null;
+            quotaError = '积分属于另一个账号，正在重新读取';
+            state.quotaCache = { at: 0, value: null, error: quotaError, account: null };
+          } else if (state.bridgeAccount === reconciliation.account) {
+            // 身份没再变才入缓存（避免"取的是新账号、标记却是旧账号"的错位）
+            state.quotaCache = {
+              at: Date.now(),
+              value: quotaValue,
+              error: '',
+              account: quotaAccount || reconciliation.account,
+            };
+            quotaError = '';
+          }
+        } catch (error) {
+          quotaError = String(error?.message || error);
+          if (state.bridgeAccount === reconciliation.account) {
+            state.quotaCache = { ...state.quotaCache, at: Date.now(), error: quotaError, account: reconciliation.account };
+          }
         }
-      } catch (error) {
-        quotaError = String(error?.message || error);
-        if (state.bridgeAccount === reconciliation.account) {
-          state.quotaCache = { ...state.quotaCache, at: Date.now(), error: quotaError, account: reconciliation.account };
-        }
-      }
       }
     }
     // 签到状态：TTL 30 分钟，而且**绝不阻塞** status。

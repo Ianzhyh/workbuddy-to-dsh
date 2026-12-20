@@ -151,4 +151,16 @@
 
   代价如实说明：首次快照不再同步等慢上游，所以「首屏就带积分」变为「首次快响应、后台预热完成后（下一次轮询）带积分」；换账号/显式刷新仍同步保证积分属于新账号。vendor 已同步。测试：`test:lib` 379/0、`test:plugin` 468 pass / 0 fail / 9 skipped、`test:bridge` 459/0；eslint 通过。 | ✅ 完成 |
 | 7 | 断点续传跨进程评估/实现 | 评估结论：可做，已实现。原实现每次更新用随机 `mkdtempSync(tmpRoot,'dl-')` 且 finally 无条件删除，进程中断后半包必丢；只有同一次任务内重试能 `-C -`。改动：① `downloadCacheDir(tmpRoot,{url,version,assetName})` 由 SHA256(URL+版本+资产名) 前 24 位生成确定目录 `stateDir/tmp/downloads/<hash>/`，跨进程同目标同路径、不同 URL/版本隔离，目录内写 `meta.json`；② `downloadWithCurl(..., {resumeExisting:true})` 对已有半包**首次 GET 就带 `Range`**，已有文件等于 HEAD `Content-Length` 直接复用不发 GET，超过则视为脏缓存丢弃，服务端 416 / curl exit 33 删半包从头下；③ 更新安装成功、长度不符、SHA256 获取/格式失败、哈希不匹配、解包/白名单校验失败均立即删除缓存（坏包不复用），仅下载中断保留半包待续传；④ `pruneDownloadCache()` 下载前清理超过 7 天（`DOWNLOAD_CACHE_TTL_MS`）目录、旧式 `dl-*` 遗留目录，并按数量只保留最新 5 个（当前目录永不删）。测试先红后绿新增 4 条：`resumeExisting` 首次 Range + 完整缓存不发 GET；两段式跨实例/跨进程续传（同路径只补后半、成功后清理、不同 URL/版本目录不同）；SHA256 失败后缓存目录立即删除且下一次 `existsSync(dest)===false` 不复用；清理策略（过期/旧式/超量淘汰/保留当前）。`plugin-update.test.mjs` 24/24；`test:plugin` 472 pass / 0 fail / 9 skipped；eslint 通过。 | ✅ 完成 |
-| 8 | 收尾：全套测试 + 四项基准复测 + anti-slop + 改进清单/发版自评 | 待做 | ⏳ |
+| 8 | 收尾：全套测试 + 四项基准复测 + anti-slop + 改进清单/发版自评 | **全套测试（最终）**：`test:lib` **379 pass / 0 fail**；`test:plugin` **472 pass / 0 fail / 9 skipped**；`test:bridge` **459 pass / 0 fail**；`npm run lint`、`vendor:check`、`check:pack`、`check:types`、`verify:standalone`（独立分发包演练全部通过）、`verify:github`（github 直装 + tgz 两种形态全部通过）均通过。**四项基准复测**（`node tools/dev/bench.mjs --runs 3 --out .tmp-bench/round3-after-2026-12-20.json`，与 `.tmp-bench/round2-after-2026-12-20.json` 同条件）：
+
+  | 指标 | 上一轮复测 | 本轮复测 | 变化 |
+  |---|---|---|---|
+  | 桥启动 | 121ms | 127ms | +6ms |
+  | 首 token | 173ms | 174ms | +1ms |
+  | 桥 TTFB 开销 | 6ms | 6ms | 0 |
+  | 流尾部转发 | 2ms | 3ms | +1ms |
+  | 控制台启动 | 255ms | 266ms | +11ms |
+  | 控制台文档 | 20ms | 25ms | +5ms |
+  | 首屏 API 并发批 | 158ms | 163ms | +5ms |
+
+  波动均 ≤11ms，处于同机单次运行噪声范围，未见退化。**anti-slop**：复核新改动无占位符/TODO/调试残留/冲突标记（`git diff --check` 干净）；修正 `dsh-plugin/lib/index.js` 冷积分分支缩进并去掉恒真 `coldQuota && warm` 判断（纯格式/化简，行为不变）；重跑 `dead:code` 更新 `dead-code-report.md`：`deadFiles=0`、`unusedExports=0`、`duplicateFileGroups=0`、allowlist 仅 `tools/dev/bench.mjs` 且无 stale；仅测试/文档引用导出 120 个（原 114 + 本轮新增 6 个）、仅文件内使用导出 64 个、跨文件重复函数组 20 组，均无“可证明完全没人用”的删除目标，按用户要求本轮不动；未新增依赖、未改版本号、未发版、未 push。 | ✅ 完成 |

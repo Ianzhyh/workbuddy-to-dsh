@@ -1,7 +1,7 @@
 # 死代码候选清单（自动扫描，供人工确认）
 
-生成时间：2026-12-20T02:25:19.256Z
-扫描范围：494 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 357 个。
+生成时间：2026-12-20T03:01:30.777Z
+扫描范围：497 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 360 个。
 
 > 限制：文本/标识符级扫描。动态字符串拼接、反射调用、外部运行时按约定消费（非包入口）可能误报。
 > 程序不会自动删除任何东西；请按分节确认后再分批删。
@@ -10,8 +10,8 @@
 
 - deadFiles: 0
 - unusedExports: 0
-- internalOnlyExports: 57
-- testOrDocOnlyExports: 117
+- internalOnlyExports: 64
+- testOrDocOnlyExports: 120
 - duplicateExportNames: 64
 - duplicateFunctionGroups: 20
 - duplicateFileGroups: 0
@@ -42,8 +42,9 @@
 - `bridge/miora-media-core.mjs:477` `inlineInputBytes` — 同文件引用 1 次（same: L488），无外部引用
 - `bridge/miora-video.mjs:30` `VIDEO_SUBMIT_PATH` — 同文件引用 1 次（same: L276），无外部引用
 - `bridge/miora-video.mjs:31` `VIDEO_QUERY_PATH` — 同文件引用 1 次（same: L329），无外部引用
-- `config.mjs:133` `resolveDshRuntime` — 同文件引用 2 次（same: L138, L704），无外部引用
-- `config.mjs:138` `dshDesktopVersion` — 同文件引用 1 次（same: L705），无外部引用
+- `config.mjs:47` `dotEnvReport` — 同文件引用 3 次（same: L55, L56, L57），无外部引用
+- `config.mjs:131` `resolveDshRuntime` — 同文件引用 2 次（same: L136, L702），无外部引用
+- `config.mjs:136` `dshDesktopVersion` — 同文件引用 1 次（same: L703），无外部引用
 - `dsh-plugin/lib/adapter.mjs:44` `EFFORT_NAMES` — 同文件引用 2 次（same: L53, L1288），无外部引用
 - `dsh-plugin/lib/adapter.mjs:95` `ERROR_HINTS` — 同文件引用 3 次（same: L168, L1319, L1393），无外部引用
 - `dsh-plugin/lib/adapter.mjs:607` `toWireTools` — 同文件引用 1 次（same: L1343），无外部引用
@@ -57,7 +58,7 @@
 - `dsh-plugin/lib/models.mjs:133` `modelBusyLabel` — 同文件引用 1 次（same: L176），无外部引用
 - `dsh-plugin/lib/native-import.mjs:141` `warmProjectionCache` — 同文件引用 1 次（same: L366），无外部引用
 - `dsh-plugin/lib/native-import.mjs:192` `createNativeWriter` — 同文件引用 1 次（same: L402），无外部引用
-- `dsh-plugin/lib/plugin-update.mjs:51` `defaultUpdateStateDir` — 同文件引用 1 次（same: L506），无外部引用
+- `dsh-plugin/lib/plugin-update.mjs:53` `defaultUpdateStateDir` — 同文件引用 1 次（same: L599），无外部引用
 - `dsh-plugin/lib/release-update.mjs:167` `fetchReleaseFeed` — 同文件引用 1 次（same: L224），无外部引用
 - `dsh-plugin/lib/web-search-config.mjs:13` `WEB_SEARCH_ENTRY_ID` — 同文件引用 12 次（same: L88, L143, L158），无外部引用
 - `dsh-plugin/lib/web-search-config.mjs:14` `WEB_ENTRY_ID` — 同文件引用 10 次（same: L76, L144, L159），无外部引用
@@ -74,6 +75,8 @@
 - `lib/diagnostics.mjs:737` `isFreshAuthEntry` — 同文件引用 4 次（same: L804, L805, L860），无外部引用
 - `lib/dsh.mjs:47` `patchEntryDisabled` — 同文件引用 1 次（same: L82），无外部引用
 - `lib/dsh.mjs:716` `mergeSettings` — 同文件引用 1 次（same: L840），无外部引用
+- `lib/env-file.mjs:74` `isEnvOnlyKey` — 同文件引用 2 次（same: L99, L182），无外部引用
+- `lib/env-file.mjs:136` `sensitiveEnvSources` — 同文件引用 1 次（same: L160），无外部引用
 - `lib/find-dsh.mjs:153` `scanForDshRuntime` — 同文件引用 1 次（same: L284），无外部引用
 - `lib/find-dsh.mjs:283` `dshRuntimeCandidates` — 同文件引用 1 次（same: L295），无外部引用
 - `lib/find-workbuddy.mjs:358` `scanForWorkBuddyExe` — 同文件引用 2 次（same: L427, L483），无外部引用
@@ -84,6 +87,10 @@
 - `tools/dev/bridge-ports.mjs:122` `isPortFree` — 同文件引用 1 次（same: L110），无外部引用
 - `tools/dev/contrast-scan.mjs:46` `CONTROL_SELECTOR` — 同文件引用 1 次（same: L60），无外部引用
 - `tools/dev/fixtures.mjs:203` `overviewFixture` — 同文件引用 1 次（same: L831），无外部引用
+- `tools/dev/release-checksum.mjs:27` `defaultPluginAsset` — 同文件引用 1 次（same: L77），无外部引用
+- `tools/dev/release-checksum.mjs:33` `sha256File` — 同文件引用 2 次（same: L47, L67），无外部引用
+- `tools/dev/release-checksum.mjs:42` `generateChecksum` — 同文件引用 2 次（same: L92, L116），无外部引用
+- `tools/dev/release-checksum.mjs:56` `verifyChecksum` — 同文件引用 2 次（same: L103, L117），无外部引用
 - `tools/dev/ui-harness.mjs:290` `fetchStubSource` — 同文件引用 1 次（same: L696），无外部引用
 - `web/src/lib/upstream.ts:4` `UPSTREAM_NOTIFY_KEY` — 同文件引用 3 次（same: L9, L17, L41），无外部引用
 
@@ -108,10 +115,10 @@
 - [仅测试引用] `dashboard/upstream-watch.mjs:103` `selectNewCommits` — same: L171; test: lib/upstream-watch.test.mjs:7, lib/upstream-watch.test.mjs:46, lib/upstream-watch.test.mjs:48, lib/upstream-watch.test.mjs:51, lib/upstream-watch.test.mjs:54
 - [仅测试引用] `dsh-plugin/lib/adapter.mjs:119` `errorHint` — same: L1416; test: dsh-plugin/tests/adapter.test.mjs:15, dsh-plugin/tests/adapter.test.mjs:1276, dsh-plugin/tests/adapter.test.mjs:1285, dsh-plugin/tests/adapter.test.mjs:1290, dsh-plugin/tests/adapter.test.mjs:1292
 - [仅测试引用] `dsh-plugin/lib/adapter.mjs:172` `classifyError` — same: L770, L1411; test: dsh-plugin/tests/adapter.test.mjs:15, dsh-plugin/tests/adapter.test.mjs:572, dsh-plugin/tests/adapter.test.mjs:1274
-- [仅测试引用] `dsh-plugin/lib/bridge.mjs:28` `bridgeBuildHash` — same: L494; test: dsh-plugin/tests/plugin.test.mjs:20, dsh-plugin/tests/plugin.test.mjs:742, dsh-plugin/tests/plugin.test.mjs:796, dsh-plugin/tests/plugin.test.mjs:1928, dsh-plugin/tests/plugin.test.mjs:1930
+- [仅测试引用] `dsh-plugin/lib/bridge.mjs:28` `bridgeBuildHash` — same: L494; test: dsh-plugin/tests/plugin.test.mjs:20, dsh-plugin/tests/plugin.test.mjs:789, dsh-plugin/tests/plugin.test.mjs:843, dsh-plugin/tests/plugin.test.mjs:2004, dsh-plugin/tests/plugin.test.mjs:2006
 - [仅测试引用] `dsh-plugin/lib/bridge.mjs:40` `BRIDGE_LOG_MAX_BYTES` — same: L16; test: dsh-plugin/tests/log-rotation.test.mjs:13, dsh-plugin/tests/log-rotation.test.mjs:19, dsh-plugin/tests/log-rotation.test.mjs:24, dsh-plugin/tests/log-rotation.test.mjs:45, dsh-plugin/tests/log-rotation.test.mjs:47
-- [仅测试引用] `dsh-plugin/lib/console.mjs:41` `CONSOLE_READ_CAP` — same: L243, L255; test: dsh-plugin/tests/plugin.test.mjs:1354, dsh-plugin/tests/plugin.test.mjs:1360, dsh-plugin/tests/plugin.test.mjs:1375, dsh-plugin/tests/plugin.test.mjs:1387, dsh-plugin/tests/plugin.test.mjs:1388
-- [仅测试引用] `dsh-plugin/lib/console.mjs:53` `consoleBuildHash` — same: L179; test: dsh-plugin/tests/plugin.test.mjs:1292, dsh-plugin/tests/plugin.test.mjs:1299
+- [仅测试引用] `dsh-plugin/lib/console.mjs:41` `CONSOLE_READ_CAP` — same: L243, L255; test: dsh-plugin/tests/plugin.test.mjs:1435, dsh-plugin/tests/plugin.test.mjs:1441, dsh-plugin/tests/plugin.test.mjs:1456, dsh-plugin/tests/plugin.test.mjs:1468, dsh-plugin/tests/plugin.test.mjs:1469
+- [仅测试引用] `dsh-plugin/lib/console.mjs:53` `consoleBuildHash` — same: L179; test: dsh-plugin/tests/plugin.test.mjs:1373, dsh-plugin/tests/plugin.test.mjs:1380
 - [仅测试引用] `dsh-plugin/lib/import/scan-cache.mjs:53` `persistScanCache` — same: L76; test: dsh-plugin/tests/import-scan-cache.test.mjs:22
 - [仅测试引用] `dsh-plugin/lib/legacy.mjs:45` `locateProviderBlock` — same: L135, L173; test: dsh-plugin/tests/plugin.test.mjs:14, dsh-plugin/tests/plugin.test.mjs:279, dsh-plugin/tests/plugin.test.mjs:280, dsh-plugin/tests/plugin.test.mjs:298, dsh-plugin/tests/plugin.test.mjs:300
 - [仅测试引用] `dsh-plugin/lib/legacy.mjs:167` `detectInFile` — same: L189, L235; test: dsh-plugin/tests/plugin.test.mjs:14, dsh-plugin/tests/plugin.test.mjs:346
@@ -123,16 +130,19 @@
 - [仅测试引用] `dsh-plugin/lib/media-file.mjs:135` `resolveTargetPath` — same: L284; test: dsh-plugin/tests/media-file.test.mjs:19, dsh-plugin/tests/media-file.test.mjs:64, dsh-plugin/tests/media-file.test.mjs:70, dsh-plugin/tests/media-file.test.mjs:75, dsh-plugin/tests/media-file.test.mjs:81
 - [仅测试引用] `dsh-plugin/lib/model-prefs-sync.mjs:25` `stableJson` — same: L27, L28, L33; test: dsh-plugin/tests/model-prefs-sync.test.mjs:7, dsh-plugin/tests/model-prefs-sync.test.mjs:64
 - [仅测试引用] `dsh-plugin/lib/model-prefs-sync.mjs:32` `sameModelMap` — same: L71, L72; test: dsh-plugin/tests/model-prefs-sync.test.mjs:7, dsh-plugin/tests/model-prefs-sync.test.mjs:60, dsh-plugin/tests/model-prefs-sync.test.mjs:61, dsh-plugin/tests/model-prefs-sync.test.mjs:62, dsh-plugin/tests/model-prefs-sync.test.mjs:63
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:65` `detectInstallLayout` — same: L521, L728, L855; test: dsh-plugin/tests/plugin-update.test.mjs:16, dsh-plugin/tests/plugin-update.test.mjs:105, dsh-plugin/tests/plugin-update.test.mjs:110, dsh-plugin/tests/plugin-update.test.mjs:120, dsh-plugin/tests/plugin-update.test.mjs:130
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:111` `releaseDownloadTarget` — same: L637; test: dsh-plugin/tests/plugin-update.test.mjs:22, dsh-plugin/tests/plugin-update.test.mjs:135, dsh-plugin/tests/plugin-update.test.mjs:137, dsh-plugin/tests/plugin-update.test.mjs:139, dsh-plugin/tests/plugin-update.test.mjs:141
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:219` `extractPackageEntries` — same: L695; test: dsh-plugin/tests/plugin-update.test.mjs:18, dsh-plugin/tests/plugin-update.test.mjs:144, dsh-plugin/tests/plugin-update.test.mjs:146, dsh-plugin/tests/plugin-update.test.mjs:155, dsh-plugin/tests/plugin-update.test.mjs:168
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:259` `validatePackageEntries` — same: L696; test: dsh-plugin/tests/plugin-update.test.mjs:24, dsh-plugin/tests/plugin-update.test.mjs:144, dsh-plugin/tests/plugin-update.test.mjs:148, dsh-plugin/tests/plugin-update.test.mjs:149, dsh-plugin/tests/plugin-update.test.mjs:150
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:282` `downloadWithCurl` — same: L499, L511; test: dsh-plugin/tests/plugin-update.test.mjs:17, dsh-plugin/tests/plugin-update.test.mjs:649, dsh-plugin/tests/plugin-update.test.mjs:680, dsh-plugin/tests/plugin-update.test.mjs:687, dsh-plugin/tests/plugin-update.test.mjs:705
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:416` `prepareApply` — same: L707; test: dsh-plugin/tests/plugin-update.test.mjs:20, dsh-plugin/tests/plugin-update.test.mjs:723
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:451` `applyEntries` — same: L712; test: dsh-plugin/tests/plugin-update.test.mjs:14, dsh-plugin/tests/plugin-update.test.mjs:710, dsh-plugin/tests/plugin-update.test.mjs:725
-- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:467` `rollbackManifest` — same: L738, L843; test: dsh-plugin/tests/plugin-update.test.mjs:23, dsh-plugin/tests/plugin-update.test.mjs:710, dsh-plugin/tests/plugin-update.test.mjs:728
-- [仅测试引用] `dsh-plugin/lib/release-update.mjs:47` `compareVersions` — same: L77; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1513, dsh-plugin/tests/plugin.test.mjs:1514, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:18
-- [仅测试引用] `dsh-plugin/lib/release-update.mjs:61` `parseReleaseFeed` — same: L234; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1506, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:25, dsh-plugin/tests/release-update.test.mjs:26
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:45` `DOWNLOAD_CACHE_TTL_MS` — same: L81; test: dsh-plugin/tests/plugin-update.test.mjs:14, dsh-plugin/tests/plugin-update.test.mjs:812, dsh-plugin/tests/plugin-update.test.mjs:813, dsh-plugin/tests/plugin-update.test.mjs:816
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:67` `downloadCacheDir` — same: L121; test: dsh-plugin/tests/plugin-update.test.mjs:18, dsh-plugin/tests/plugin-update.test.mjs:711, dsh-plugin/tests/plugin-update.test.mjs:712, dsh-plugin/tests/plugin-update.test.mjs:713, dsh-plugin/tests/plugin-update.test.mjs:714
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:79` `pruneDownloadCache` — same: L131; test: dsh-plugin/tests/plugin-update.test.mjs:23, dsh-plugin/tests/plugin-update.test.mjs:818
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:141` `detectInstallLayout` — same: L614, L842, L967; test: dsh-plugin/tests/plugin-update.test.mjs:17, dsh-plugin/tests/plugin-update.test.mjs:108, dsh-plugin/tests/plugin-update.test.mjs:113, dsh-plugin/tests/plugin-update.test.mjs:123, dsh-plugin/tests/plugin-update.test.mjs:133
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:187` `releaseDownloadTarget` — same: L735; test: dsh-plugin/tests/plugin-update.test.mjs:25, dsh-plugin/tests/plugin-update.test.mjs:138, dsh-plugin/tests/plugin-update.test.mjs:140, dsh-plugin/tests/plugin-update.test.mjs:142, dsh-plugin/tests/plugin-update.test.mjs:144
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:295` `extractPackageEntries` — same: L803; test: dsh-plugin/tests/plugin-update.test.mjs:20, dsh-plugin/tests/plugin-update.test.mjs:147, dsh-plugin/tests/plugin-update.test.mjs:149, dsh-plugin/tests/plugin-update.test.mjs:158, dsh-plugin/tests/plugin-update.test.mjs:171
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:335` `validatePackageEntries` — same: L804; test: dsh-plugin/tests/plugin-update.test.mjs:27, dsh-plugin/tests/plugin-update.test.mjs:147, dsh-plugin/tests/plugin-update.test.mjs:151, dsh-plugin/tests/plugin-update.test.mjs:152, dsh-plugin/tests/plugin-update.test.mjs:153
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:358` `downloadWithCurl` — same: L592, L604; test: dsh-plugin/tests/plugin-update.test.mjs:19, dsh-plugin/tests/plugin-update.test.mjs:652, dsh-plugin/tests/plugin-update.test.mjs:684, dsh-plugin/tests/plugin-update.test.mjs:695, dsh-plugin/tests/plugin-update.test.mjs:828
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:509` `prepareApply` — same: L820; test: dsh-plugin/tests/plugin-update.test.mjs:22, dsh-plugin/tests/plugin-update.test.mjs:902
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:544` `applyEntries` — same: L825; test: dsh-plugin/tests/plugin-update.test.mjs:15, dsh-plugin/tests/plugin-update.test.mjs:889, dsh-plugin/tests/plugin-update.test.mjs:904
+- [仅测试引用] `dsh-plugin/lib/plugin-update.mjs:560` `rollbackManifest` — same: L852, L955; test: dsh-plugin/tests/plugin-update.test.mjs:26, dsh-plugin/tests/plugin-update.test.mjs:889, dsh-plugin/tests/plugin-update.test.mjs:907
+- [仅测试引用] `dsh-plugin/lib/release-update.mjs:47` `compareVersions` — same: L77; test: dsh-plugin/tests/plugin.test.mjs:1583, dsh-plugin/tests/plugin.test.mjs:1594, dsh-plugin/tests/plugin.test.mjs:1595, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:18
+- [仅测试引用] `dsh-plugin/lib/release-update.mjs:61` `parseReleaseFeed` — same: L234; test: dsh-plugin/tests/plugin.test.mjs:1583, dsh-plugin/tests/plugin.test.mjs:1587, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:25, dsh-plugin/tests/release-update.test.mjs:26
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:213` `resetReleaseCache` — test: dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:45, dsh-plugin/tests/release-update.test.mjs:70
 - [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:15` `SEARCH_KEY_REF` — same: L59, L81, L93; test: dsh-plugin/tests/web-search-auto-apply.test.mjs:19, dsh-plugin/tests/web-search-auto-apply.test.mjs:208, dsh-plugin/tests/web-search-auto-apply.test.mjs:210, dsh-plugin/tests/web-search-auto-apply.test.mjs:238, dsh-plugin/tests/web-search-auto-apply.test.mjs:303
 - [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:32` `SEARCH_CHANNEL_DEEPSEEK` — same: L760; test: dsh-plugin/tests/web-search-switch.test.mjs:35, dsh-plugin/tests/web-search-switch.test.mjs:111, dsh-plugin/tests/web-search-switch.test.mjs:119
@@ -245,12 +255,12 @@
 - `normalizeCwdForDsh`：`dsh-plugin/lib/import/paths.mjs:65`、`dsh-plugin/lib/workbuddy-import.mjs:54`、`tools/dev/workbuddy-import.mjs:26`
 - `normalizeVideoStatus`：`bridge/miora-media-core.mjs:139`、`bridge/miora-video.mjs:342`
 - `parseChecksumFile`：`dsh-plugin/lib/plugin-update.mjs:38`、`dsh-plugin/lib/release-update.mjs:102`
-- `parseResetFromText`：`dsh-plugin/lib/index.js:341`、`lib/limits.mjs:58`
-- `pickAccountFailoverTarget`：`dashboard/server.mjs:1245`、`dsh-plugin/lib/index.js:698`、`lib/failover.mjs:66`
+- `parseResetFromText`：`dsh-plugin/lib/index.js:348`、`lib/limits.mjs:58`
+- `pickAccountFailoverTarget`：`dashboard/server.mjs:1265`、`dsh-plugin/lib/index.js:704`、`lib/failover.mjs:66`
 - `pruneImportScanCache`：`dsh-plugin/lib/import/scan.mjs:103`、`dsh-plugin/lib/workbuddy-import.mjs:93`
-- `readModelPrefs`：`dsh-plugin/lib/index.js:242`、`lib/model-prefs.mjs:128`
-- `readModelPrefsFrom`：`dsh-plugin/lib/index.js:165`、`lib/model-prefs.mjs:108`
-- `readProjectEnv`：`dsh-plugin/lib/index.js:43`、`lib/env-file.mjs:33`
+- `readModelPrefs`：`dsh-plugin/lib/index.js:248`、`lib/model-prefs.mjs:128`
+- `readModelPrefsFrom`：`dsh-plugin/lib/index.js:171`、`lib/model-prefs.mjs:108`
+- `readProjectEnv`：`dsh-plugin/lib/index.js:49`、`lib/env-file.mjs:124`
 - `readSessionIndex`：`dsh-plugin/lib/import/scan.mjs:53`、`dsh-plugin/lib/workbuddy-import.mjs:93`
 - `readWorkBuddySession`：`dsh-plugin/lib/import/readers.mjs:85`、`dsh-plugin/lib/workbuddy-import.mjs:76`、`tools/dev/workbuddy-import.mjs:29`
 - `readZstdFrames`：`dsh-plugin/lib/import/zstd.mjs:143`、`dsh-plugin/lib/workbuddy-import.mjs:72`
@@ -270,8 +280,8 @@
 - `toDshEventsWithReport`：`dsh-plugin/lib/import/events.mjs:150`、`dsh-plugin/lib/workbuddy-import.mjs:78`
 - `WB_DB`：`dsh-plugin/lib/import/paths.mjs:14`、`dsh-plugin/lib/workbuddy-import.mjs:54`
 - `WB_PROJECTS`：`dsh-plugin/lib/import/paths.mjs:13`、`dsh-plugin/lib/workbuddy-import.mjs:54`
-- `writeModelPrefs`：`dsh-plugin/lib/index.js:247`、`lib/model-prefs.mjs:178`
-- `writeModelPrefsTo`：`dsh-plugin/lib/index.js:200`、`lib/model-prefs.mjs:140`
+- `writeModelPrefs`：`dsh-plugin/lib/index.js:253`、`lib/model-prefs.mjs:178`
+- `writeModelPrefsTo`：`dsh-plugin/lib/index.js:206`、`lib/model-prefs.mjs:140`
 - `writeZstdFrames`：`dsh-plugin/lib/import/zstd.mjs:45`、`dsh-plugin/lib/workbuddy-import.mjs:72`、`tools/dev/workbuddy-import.mjs:26`
 
 ## 6. 规范化后完全相同的函数体（跨文件）
