@@ -403,3 +403,48 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 5. **数据/配置回滚**：本轮未改用户 `.env`、凭据与状态格式；如新版本首次启动触发 `.env` 拒绝键警告，按 `node tools/doctor.mjs --env` 给出的迁移命令把值搬到系统环境变量即可，无需回滚数据文件。
 
 **冻结状态声明（待最终验证后复核）**：当前 HEAD 版本号仍为 `1.26.1`，未 push/未发版；冻结所需代码、sidecar 门禁、离线/在线校验策略、doctor 自检、测试与自评记录已具备；唯一公开未闭合的已知测试债是旧 `test:ui` 28 项（改版前 DOM/全局函数过期，详见第 2 节）。 | ✅ 清单完成（未执行） |
+
+### 8. 最终验证数字与冻结自评（2026-12-20）
+
+#### 8.1 最终验证
+
+| 检查 | 结果 |
+|---|---|
+| 开工基线（本轮修改前单独顺序跑） | `test:lib` 381/0；`test:plugin` 476 通过 / 0 失败 / 9 跳过；`test:bridge` 459/0（注：首次三套并行时 `consoleLifecycle` 因临时目录 EPERM 闪失败 1 次，单独重跑与基线一致） |
+| `npm run test:lib`（最终） | **384 通过 / 0 失败 / 0 跳过**（+3 条 doctor --env 测试） |
+| `npm run test:plugin`（最终） | **489 通过 / 0 失败 / 1 跳过**（总 490；新增 24h/卸载/心跳/stopCleanup/相对时间等用例，解除 8 个无效 skip） |
+| `npm run test:bridge`（最终） | **459 通过 / 0 失败 / 0 跳过**（耗时 112s） |
+| `npm run lint` | 通过（exit 0） |
+| `npm run vendor:check` | 通过（60 文件一致，2756 KB） |
+| `npm run check:pack` | 通过（入口 4，递归检查 71 个本地文件，白名单 65 条） |
+| `npm run check:types` | 通过（exit 0） |
+| `npm run verify:standalone` | 通过（exit 0，日志 `.tmp-bench/final-standalone.log`：独立分发包演练全部通过） |
+| `npm run verify:github` | 通过（exit 0，日志 `.tmp-bench/final-github.log`：github 直装 + tgz 两种形态全部通过） |
+| `npm run release:drill` | 通过（exit 0，日志 `.tmp-bench/final-release-drill.log`：真实打包 sidecar 门禁、本地下载校验安装健康检查、1.26.2 失败自动回滚全部通过） |
+| `npm run panel:check` | 通过（exit 0，日志 `.tmp-bench/final-panel-check.log`；顺带把面板/轨道截图刷新到 `docs/plugin-panel*.png`、`docs/review-rail/*.png` 共 14 张，仅截图产物更新） |
+| `npm run test:ui` | **exit 1，通过 14 / 42，失败 28**（日志 `.tmp-bench/final-test-ui.log`，与第 2 节基线完全同一批 28 个改版前过期用例，无新增失败；未通过项见 8.2） |
+| `node tools/doctor.mjs --env`（真实 `.env`） | 干净，exit 0，不打印值、不改文件 |
+| 基准 A/B（`aea0779` vs `4e2f6b8`，7+7 次交错） | 7 项指标全部判定为噪声（详见第 1 节，原始样本 `.tmp-bench/ab-round4-2026-12-20.json`） |
+| 关键页截图验收 | 4 页 × 4 态 16/16 通过，无白屏、page/console 错误均为 0（详见第 2 节，`.tmp-bench/ui-round5-*.png`、`ui-acceptance-round5.json`） |
+| anti-slop | `dead:code`：`deadFiles=0`、`unusedExports=0`、`staleAllowlistEntries=0`（internalOnlyExports 64 / testOrDocOnlyExports 125 为既有候选，无新增可证明死代码，日志 `.tmp-bench/final-dead-code.log`）；`git diff --check` 干净；无新增 TODO/调试残留/冲突标记；未新增依赖；未改版本号（1.26.1）、未 push/发版、未改规则文档与用户 `.env`；工作区原有未跟踪目录 `output/dsh-connect-stats/`、`output/tray-preview/` 未动；用户服务 8790/8792 未被停止。 |
+
+#### 8.2 冻结自评（只回答三件事）
+
+1. **还有什么没验证**
+   - 真实发布链路完全未执行：未改版本号、未 push/tag、未创建 GitHub Release、未 npm publish，因此 `verify-release` 对“新发布版本（>1.26.1）必须有 sidecar”的实际线上资产验证尚未发生（目前只有单测、本地 `release:drill` 与真实老资产 `v1.26.1` 验证）。
+   - 未 push 导致 GitHub Actions CI（Windows 主门禁 + ubuntu/macos 矩阵 + Docker build）未运行。
+   - `test:ui` 未全绿：14/42 通过，28 项为 `b0e0561` React 改版后未迁移的旧 DOM/全局函数测试（含 r11，已逐条定性为测试过期而非行为 bug）；这些旧用例覆盖的其他页面/交互未全部按新 DOM 重新验证（仅以 4 关键页 × 4 态截图 + 新增回归补验）。
+   - `workbuddy-import-flow` 中依赖真实 DSH 安装的原生后端交叉验证仍跳过（缺 `DSH_NODE_EXECUTABLE`、`DSH_INSTALL_DIR` 及 `ELECTRON_RUN_AS_NODE=1` 外部条件）；本地 mock/纯导入测试全通过。
+   - 性能只做了上一轮末尾 commit 与当前 HEAD 的 A/B（判噪声）；未做长时间/其他机器的绝对性能承诺，也未对 A/B 隔离快照与仓库内 `.env` 环境导致绝对数差异做进一步归因（不影响 A/B 同条件结论）。
+
+2. **风险在哪**
+   - 最大风险是 `test:ui` 28 项过期测试债：它们不是“没功能”，而是旧测试测不到当前 React 控制台，意味着后续 UI 改动缺乏这 28 项旧覆盖，也可能让人误以为 UI 回归门禁全绿（实际 CI 并未运行 `test:ui`）。
+   - 旧用户 `.env` 若含 `NODE_OPTIONS`/代理/TLS/上游覆盖等危险键会被静默拒绝并警告，需要用户按 `doctor --env` 的迁移命令搬到系统环境变量；`WORKBUDDY_LAN`/本地令牌等允许来自 `.env` 但明文存放并每次启动警告。
+   - 积分缓存语义：24 小时内仍可能先显示旧值（带相对时间），后台补刷完成后下一轮轮询才更新；`quota-cache.json` 含积分值与账号 id（不含令牌）；超过 24 小时变成加载中并重新取分。
+   - 跨进程下载锁依赖心跳（15s 刷新/60s 失效）与 pid 存活/启动标识判断；极端系统时钟跳变或长于 60s 的事件循环阻塞可能让其他进程误回收锁（最坏重新下载，不会并发写坏已完成的包，但可能重复工作）；仅对同 `stateDir` 同 URL/版本生效。
+   - 发布仍是人工多步骤（5 处版本号 + CHANGELOG + 截图 + `pack:plugin` + tag/push + `gh release create` 上传 tgz 与 `.sha256`），漏传 sidecar 或旧 Release 被删会影响更新/回滚；回滚依赖保留上一版 GitHub Release 资产与插件自动/手动备份记录。
+   - 旧 `docs/plugin-panel*.png` / `docs/review-rail/*.png` 截图由 `panel:check` 重新生成，本次已同步为当前渲染产物；仍存在“截图不在门禁、只靠手动刷新”的维护风险。
+
+3. **冻结状态是否成立**
+   - **按你给出的最终验证条件（所有列出的检查全部通过）严格判定：不成立**——唯一未通过项是 `test:ui`（14/42，28 项改版前过期测试债），其余测试、静态检查、安装/发版演练、doctor、关键页截图、A/B 定性、anti-slop 均通过。
+   - **代码与交付物层面**：7 项冻结前收尾工作已逐项提交、证据落盘、工作区除既有未跟踪目录外干净，产品改动已完成且无已知新 bug；是否接受旧 `test:ui` 测试债并冻结发版，由你决定，我不替你决定。
