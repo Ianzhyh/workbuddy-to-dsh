@@ -290,3 +290,13 @@
   2. 在真实更新器目标缓存目录预置同款“活 pid + 过期心跳”旧锁，运行 `createPluginUpdater` 完成 1.0.0→2.0.0 更新：`status=done`、安装内容一致、无 `.lock` 残留（证明能回收且不写坏缓存）；
   3. 既有「跨进程续传文件锁」仍通过：`maxActiveGets=1、totalGets=2` 不退化；「死进程遗留锁可回收」也通过。
 - 验证：`npm run test:plugin` **489 通过 / 0 失败 / 1 跳过**（总 490）；eslint 通过；零新增依赖。 | ✅ 完成 |
+
+### 6. `.env` 只读迁移自检（doctor --env）
+
+- **实现**：`lib/env-file.mjs` 新增 `checkProjectEnv(projectRoot)`：复用 `readProjectEnvReport` 与 `formatRejectedEnvWarning`，只返回 `{ ok, clean, file, exists, rejected, warning }`，只含被拒绝键名与迁移命令、**不包含任何值**。`tools/doctor.mjs` 新增 `--env`（兼容 `--env-check` / `--env-only`）模式，在 `diagnose()` 之前直接返回，不连桥、不读凭据、不改文件；支持 `--root <dir>` 指定要检查的项目根（默认仓库根）与 `--json`；人类可读输出逐键列出迁移命令（PowerShell 当前会话 / `[Environment]::SetEnvironmentVariable(...,'User')` / bash export），干净时明确打印「干净：.env 中没有会被拒绝的危险键」；退出码 **0=干净、1=有会被拒绝的危险键**。
+- **先红后绿**：新增 `lib/env-doctor.test.mjs` 3 个用例——改前 `node tools/doctor.mjs --env` 被当作普通 doctor 跑完整诊断并连了真实桥，红；改后绿：
+  1. 无危险键（含允许来自 `.env` 的 `WORKBUDDY_LAN` / `WORKBUDDY_LOCAL_TOKEN`）→ JSON `ok:true, clean:true, rejected:[]`、人类输出含「干净」、退出码 0、输出不含令牌值、`.env` 字节未变；
+  2. 危险键 `NODE_OPTIONS` / `HTTP_PROXY` / `WORKBUDDY_BILLING_BASE`（同时混有允许的 `WORKBUDDY_LAN`）→ JSON/人类输出列出这三个键及各自迁移命令、`WORKBUDDY_LAN` 不在拒绝清单、退出码 1、所有值（`--require...` / `http://user:pass@...` / `https://evil-billing...` / `1`）都不出现在输出中、`.env` 字节未变；
+  3. 没有 `.env` 文件 → 明确报干净、退出码 0、JSON `exists:false`。
+- **真实仓库自检**：`node tools/doctor.mjs --env` 对当前 `.env` 输出「干净：.env 中没有会被拒绝的危险键（值不会显示，也不会改文件）。」退出码 0。
+- 验证：`npm run test:lib` **384 通过 / 0 失败**（新增 3 条）；`vendor:check` 通过（`lib/env-file.mjs` 已同步 vendor）；eslint 通过。 | ✅ 完成 |

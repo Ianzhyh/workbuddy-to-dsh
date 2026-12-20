@@ -13,6 +13,7 @@ import config from '../config.mjs';
 import {
   diagnose, bridgeHealth, bridgeRequests, fileBuildHash,
 } from '../lib/diagnostics.mjs';
+import { checkProjectEnv } from '../lib/env-file.mjs';
 
 const asBundle = process.argv.includes('--bundle');
 const asJson = process.argv.includes('--json');
@@ -35,6 +36,38 @@ const MARK = {
   warn: { sym: '[!]', color: C.yellow },
   fail: { sym: '[✗]', color: C.red },
 };
+
+function argValue(name) {
+  const eq = process.argv.find((a) => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
+  const i = process.argv.indexOf(name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : '';
+}
+
+/*
+ * `--env` 只读 .env 迁移自检（不连桥、不读凭据、不改任何文件）：
+ * 列出会被拒绝的危险键与各自迁移命令，绝不打印值；退出码 0=干净，1=有危险键。
+ */
+if (process.argv.includes('--env') || process.argv.includes('--env-check') || process.argv.includes('--env-only')) {
+  const rootDir = argValue('--root') || config.paths.root;
+  const check = checkProjectEnv(rootDir);
+  if (asJson) {
+    console.log(JSON.stringify(check, null, 2));
+    process.exit(check.clean ? 0 : 1);
+  }
+  console.log(paint('WorkBuddy .env 迁移自检（只读）', C.bold));
+  console.log(paint('─'.repeat(64), C.dim));
+  console.log(`${paint('.env', C.dim)}  ${check.file}${check.exists ? '' : '（文件不存在）'}`);
+  console.log('');
+  if (check.clean) {
+    console.log(paint('干净：.env 中没有会被拒绝的危险键（值不会显示，也不会改文件）。', C.green));
+    process.exit(0);
+  }
+  console.log(check.warning);
+  console.log('');
+  console.log(paint(`发现 ${check.rejected.length} 个会被拒绝的危险键：${check.rejected.join('、')}`, C.red));
+  process.exit(1);
+}
 
 const result = await diagnose();
 
