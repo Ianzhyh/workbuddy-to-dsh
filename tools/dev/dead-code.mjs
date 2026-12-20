@@ -5,11 +5,15 @@
  *   node tools/dev/dead-code.mjs                    # 输出 Markdown 到 stdout
  *   node tools/dev/dead-code.mjs --out dead-code-report.md
  *   node tools/dev/dead-code.mjs --json             # 机器可读 JSON
+ *   node tools/dev/dead-code.mjs --allowlist path   # 指定 allowlist（默认 tools/dev/dead-code-allowlist.json）
  *
  * 只做「能拿出证据」的判断，不删任何文件：
- *   1. 无引用文件：没有任何相对 import / 路径提及 / 包入口/脚本/文档引用；
+ *   1. 无引用文件：没有任何相对 import（含模板字符串静态前缀）/ 路径提及 /
+ *      包入口/脚本/文档引用 / 目录扫描 + spawn 动态发现；
  *   2. 无引用导出：完全无人引用、仅本文件使用（可去 export）、仅测试/文档引用；
  *   3. 重复实现：同名导出、规范化后完全相同的函数体、内容完全相同的文件。
+ *   allowlist 用于人工确认后抑制已知的误报/刻意保留项；未命中的 allowlist 条目会
+ *   在报告里标为 stale，防止它悄悄过期。
  *
  * 排除生成物/快照：dsh-plugin/vendor、dashboard/public、web/dist、node_modules。
  * 限制（报告里也会写明）：文本/标识符级扫描，无法证明动态字符串拼接/反射调用；
@@ -43,11 +47,41 @@ const isCodeFile = (rel) => CODE_EXT.has(rel.slice(rel.lastIndexOf('.')).toLower
 const isTextFile = (rel) => TEXT_EXT.has(rel.slice(rel.lastIndexOf('.')).toLowerCase());
 const toPosix = (p) => p.replace(/\\/g, '/');
 const norm = (p) => toPosix(p).replace(/^\.\//, '');
+const ALLOWLIST_DEFAULT = 'tools/dev/dead-code-allowlist.json';
 
 const args = process.argv.slice(2);
 const jsonMode = args.includes('--json');
 const outIdx = args.indexOf('--out');
 const outFile = outIdx >= 0 ? args[outIdx + 1] || '' : '';
+const allowIdx = args.indexOf('--allowlist');
+const allowFile = allowIdx >= 0 ? args[allowIdx + 1] || '' : ALLOWLIST_DEFAULT;
+
+function loadAllowlist() {
+  const out = { source: '', files: new Map(), exports: new Map() };
+  const rel = allowFile ? norm(allowFile) : '';
+  if (!rel) return out;
+  const abs = resolve(ROOT, rel);
+  if (!existsSync(abs)) return out;
+  let data;
+  try {
+    data = JSON.parse(readFileSync(abs, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (e) {
+    throw new Error(`allowlist 解析失败：${rel}：${e.message}`, { cause: e });
+  }
+  out.source = rel;
+  for (const item of Array.isArray(data.files) ? data.files : []) {
+    const p = typeof item === 'string' ? item : item?.path;
+    if (!p || typeof p !== 'string') continue;
+    out.files.set(norm(p), typeof item === 'object' && item?.reason ? String(item.reason) : '');
+  }
+  for (const item of Array.isArray(data.exports) ? data.exports : []) {
+    if (!item || typeof item.file !== 'string' || typeof item.name !== 'string') continue;
+    out.exports.set(`${norm(item.file)}:${item.name}`, item.reason ? String(item.reason) : '');
+  }
+  return out;
+}
+const allowlist = loadAllowlist();
+const allowMatched = { files: new Set(), exports: new Set() };
 
 function trackedFiles() {
   const r = spawnSync('git', ['-C', ROOT, 'ls-files', '-z'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -55,7 +89,8 @@ function trackedFiles() {
   return r.stdout.split('\0').filter(Boolean).map(norm);
 }
 
-const allFiles = trackedFiles().filter((f) => !isExcluded(f) && !ANALYSIS_DOCS.has(f));
+const allFiles = trackedFiles().filter((f) => !isExcluded(f) && !ANALYSIS_DOCS.has(f)
+  && f !== ALLOWLIST_DEFAULT && f !== allowlist.source);
 const codeFiles = allFiles.filter((f) => isCodeFile(f));
 const sourceCodeFiles = codeFiles.filter((f) => !isTestFile(f));
 const textFiles = allFiles.filter((f) => isTextFile(f));
@@ -173,6 +208,13 @@ function resolveRelative(fromFile, spec) {
 
 const IMPORT_RE = /(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s*)['"]([^'"]+)['"]/g;
 const URL_RE = /new\s+URL\s*\(\s*['"]([^'"]+)['"]\s*,\s*import\.meta\.url\s*\)/g;
+/** 模板字符串动态 import：静态前缀能唯一确定目标文件时算引用（如 `../lib/x.mjs?t=${Date.now()}`）。 */
+const TPL_IMPORT_RE = /(?:import\s*\(\s*|require\s*\(\s*)`([^`]*)`/g;
+const dynamicRefs = new Map(); // target -> [{file,line,kind,evidence}]
+const addDynamicRef = (target, importer, line, evidence) => {
+  if (!dynamicRefs.has(target)) dynamicRefs.set(target, []);
+  dynamicRefs.get(target).push({ file: importer, line, kind: 'dynamic', evidence });
+};
 for (const file of codeFiles) {
   const text = readText(file);
   for (const re of [IMPORT_RE, URL_RE]) {
@@ -183,7 +225,44 @@ for (const file of codeFiles) {
       if (target) addImport(target, file);
     }
   }
+  for (const m of text.matchAll(TPL_IMPORT_RE)) {
+    const raw = m[1] || '';
+    const staticPart = raw.includes('${') ? raw.slice(0, raw.indexOf('${')) : raw;
+    const spec = staticPart.split('?')[0].split('#')[0];
+    if (!spec || !(spec.startsWith('.') || spec.startsWith('/'))) continue;
+    const target = resolveRelative(file, spec);
+    if (!target) continue;
+    addImport(target, file);
+    addDynamicRef(target, file, lineOfIndex(text, m.index), `模板 import（${file}:${lineOfIndex(text, m.index)}）`);
+  }
   // 动态拼接路径：new URL('./x', import.meta.url) 已覆盖；文本路径 token 另外统计
+}
+
+// 目录扫描 + spawn 的测试运行器（tools/dev/run-ui-tests.mjs 这类）：
+// 动态发现 `test-*.mjs` + 内容标记（如 './ui-harness.mjs'），再把命中的文件交给子进程执行。
+// 不做这一步会把整批真实在跑的 UI 测试误报成"无引用文件"。
+const SPAWN_RE = /\b(?:spawnSync|spawn|execFileSync|execFile)\s*\(/;
+const CONTENT_MARKER_RE = /\.includes\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/g;
+const DISCOVERY_RE = /(?:^|[=(,:\s])\/(\^[^/\n]+?\.(?:mjs|js|cjs|ts|tsx)[^/\n]*?)\/([a-z]*)/g;
+for (const file of sourceCodeFiles) {
+  const text = readText(file);
+  if (!/\breaddirSync\s*\(/.test(text) || !SPAWN_RE.test(text)) continue;
+  const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '';
+  const prefix = dir ? `${dir}/` : '';
+  const siblings = allFiles.filter((f) => f !== file && f.startsWith(prefix) && !f.slice(prefix.length).includes('/'));
+  if (!siblings.length) continue;
+  const markers = [...text.matchAll(CONTENT_MARKER_RE)].map((m) => m[2]);
+  for (const m of text.matchAll(DISCOVERY_RE)) {
+    let re;
+    try { re = new RegExp(m[1], m[2]); } catch { continue; }
+    const line = lineOfIndex(text, m.index + m[0].indexOf('/'));
+    for (const target of siblings) {
+      const name = target.slice(prefix.length);
+      if (!re.test(name)) continue;
+      if (markers.length && !markers.some((marker) => readText(target).includes(marker))) continue;
+      addDynamicRef(target, file, line, `目录扫描 + spawn（${file}:${line}）`);
+    }
+  }
 }
 
 // 命中某文件路径的证据（去掉自引用与 import 行重复不区分，保留原始证据）
@@ -211,11 +290,12 @@ for (const [tok, hits] of pathTokens) {
 function refsOfFile(rel) {
   const imp = [...(resolvedImports.get(rel) || [])].map((file) => ({ file, line: 0, kind: 'import' }));
   const men = (mentions.get(rel) || []).map((h) => ({ file: h.file, line: h.line, kind: 'path' }));
-  const all = [...imp, ...men];
-  // 去重（同 file 有 import 时只保留 import 证据）
+  const dyn = (dynamicRefs.get(rel) || []).map((x) => ({ file: x.file, line: x.line, kind: 'dynamic', evidence: x.evidence }));
+  const all = [...imp, ...men, ...dyn];
+  // 去重（同 file 有 import / 动态引用时按种类+行去重）
   const seen = new Set();
   return all.filter((x) => {
-    const k = `${x.file}:${x.kind === 'path' ? x.line : 0}`;
+    const k = `${x.file}:${x.kind === 'import' ? 0 : x.line}:${x.kind}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -223,15 +303,19 @@ function refsOfFile(rel) {
 }
 
 // 入口/测试文件不算死文件
-const deadFiles = [];
+const rawDeadFiles = [];
 for (const rel of codeFiles) {
   if (entryReasons.has(rel) || isTestFile(rel)) continue;
   const refs = refsOfFile(rel);
   if (refs.length > 0) continue;
   const abs = join(ROOT, rel);
   const st = existsSync(abs) ? readFileSync(abs) : Buffer.alloc(0);
-  deadFiles.push({ file: rel, bytes: st.length, lines: linesOf(rel).length });
+  rawDeadFiles.push({ file: rel, bytes: st.length, lines: linesOf(rel).length });
 }
+const deadFiles = rawDeadFiles.filter((f) => {
+  if (allowlist.files.has(f.file)) { allowMatched.files.add(f.file); return false; }
+  return true;
+});
 deadFiles.sort((a, b) => a.file.localeCompare(b.file));
 
 // ── 2) 导出引用分析 ─────────────────────────────────────────────────────
@@ -312,9 +396,9 @@ for (const rel of ['package.json', 'dsh-plugin/package.json']) {
   walk(pkg.main); walk(pkg.exports); walk(pkg.bin);
 }
 
-const unusedExports = [];     // 完全无引用
-const internalOnly = [];      // 仅同文件使用（可去 export）
-const testOnlyOrDocOnly = []; // 仅测试/文档引用
+const unusedExportsAll = [];     // 完全无引用
+const internalOnlyAll = [];      // 仅同文件使用（可去 export）
+const testOnlyOrDocOnlyAll = []; // 仅测试/文档引用
 for (const [rel, list] of exportsByFile) {
   const isTest = isTestFile(rel);
   if (isTest) continue;
@@ -335,16 +419,38 @@ for (const [rel, list] of exportsByFile) {
     const item = { file: rel, line: ex.line, name: ex.name, form: ex.form,
       refs: { code: extCode.slice(0, 5), sameFile: sameFile.slice(0, 5), tests: extTest.slice(0, 5), docs: extDoc.slice(0, 5) },
       counts: { code: extCode.length, sameFile: sameFile.length, tests: extTest.length, docs: extDoc.length } };
-    if (!extCode.length && !extTest.length && !extDoc.length && !sameFile.length) unusedExports.push(item);
-    else if (!extCode.length && !extTest.length && !extDoc.length && sameFile.length) internalOnly.push(item);
-    else if (!extCode.length && extTest.length && !extDoc.length) testOnlyOrDocOnly.push({ ...item, kind: '仅测试引用' });
-    else if (!extCode.length && !extTest.length && extDoc.length) testOnlyOrDocOnly.push({ ...item, kind: '仅文档提及' });
+    if (!extCode.length && !extTest.length && !extDoc.length && !sameFile.length) unusedExportsAll.push(item);
+    else if (!extCode.length && !extTest.length && !extDoc.length && sameFile.length) internalOnlyAll.push(item);
+    else if (!extCode.length && extTest.length && !extDoc.length) testOnlyOrDocOnlyAll.push({ ...item, kind: '仅测试引用' });
+    else if (!extCode.length && !extTest.length && extDoc.length) testOnlyOrDocOnlyAll.push({ ...item, kind: '仅文档提及' });
   }
 }
+const applyExportAllowlist = (list) => {
+  const out = [];
+  for (const x of list) {
+    const key = `${x.file}:${x.name}`;
+    if (allowlist.exports.has(key)) { allowMatched.exports.add(key); continue; }
+    out.push(x);
+  }
+  return out;
+};
 const sortByLoc = (a, b) => a.file.localeCompare(b.file) || a.line - b.line;
-unusedExports.sort(sortByLoc);
-internalOnly.sort(sortByLoc);
-testOnlyOrDocOnly.sort((a, b) => (a.kind === b.kind ? sortByLoc(a, b) : a.kind.localeCompare(b.kind)));
+const unusedExports = applyExportAllowlist(unusedExportsAll).sort(sortByLoc);
+const internalOnly = applyExportAllowlist(internalOnlyAll).sort(sortByLoc);
+const testOnlyOrDocOnly = applyExportAllowlist(testOnlyOrDocOnlyAll)
+  .sort((a, b) => (a.kind === b.kind ? sortByLoc(a, b) : a.kind.localeCompare(b.kind)));
+
+const allowlistHit = {
+  files: [...allowlist.files.entries()].filter(([p]) => allowMatched.files.has(p)).map(([path, reason]) => ({ path, reason })),
+  exports: [...allowlist.exports.entries()].filter(([key]) => allowMatched.exports.has(key)).map(([key, reason]) => {
+    const idx = key.lastIndexOf(':');
+    return { file: key.slice(0, idx), name: key.slice(idx + 1), reason };
+  }),
+};
+const allowlistStale = [
+  ...[...allowlist.files.keys()].filter((p) => !allowMatched.files.has(p)).map((path) => ({ type: 'file', path })),
+  ...[...allowlist.exports.keys()].filter((k) => !allowMatched.exports.has(k)).map((key) => ({ type: 'export', key })),
+];
 
 // 同名导出（重复实现线索）
 const byExportName = new Map();
@@ -477,6 +583,15 @@ const report = {
     duplicateExportNames: duplicateExportNames.length,
     duplicateFunctionGroups: duplicateFunctions.length,
     duplicateFileGroups: duplicateFiles.length,
+    allowlistedFiles: allowlistHit.files.length,
+    allowlistedExports: allowlistHit.exports.length,
+    staleAllowlistEntries: allowlistStale.length,
+  },
+  allowlist: {
+    source: allowlist.source || '(未找到 allowlist)',
+    matchedFiles: allowlistHit.files,
+    matchedExports: allowlistHit.exports,
+    stale: allowlistStale,
   },
   deadFiles,
   unusedExports,
@@ -544,6 +659,14 @@ function renderMarkdown() {
   L.push('');
   if (!duplicateFiles.length) L.push('（无）');
   for (const g of duplicateFiles) L.push(`- ${g.map((f) => `\`${f}\``).join(' = ')}`);
+  L.push('');
+  L.push(`## 8. allowlist 命中（来源：${report.allowlist.source}）`);
+  L.push('');
+  const allowedCount = allowlistHit.files.length + allowlistHit.exports.length;
+  if (!allowedCount && !allowlistStale.length) L.push('（无）');
+  for (const x of allowlistHit.files) L.push(`- [file] \`${x.path}\` — ${x.reason || '（未写原因）'}`);
+  for (const x of allowlistHit.exports) L.push(`- [export] \`${x.file}\` \`${x.name}\` — ${x.reason || '（未写原因）'}`);
+  for (const x of allowlistStale) L.push(`- [stale] ${x.type === 'file' ? `\`${x.path}\`` : `\`${x.key}\``} — 已不再是候选，应从 allowlist 移除`);
   L.push('');
   return L.join('\n');
 }

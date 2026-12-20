@@ -134,7 +134,7 @@
 | # | 事项 | 证据 / 结果 | 状态 |
 |---|---|---|---|
 | 1a | 删完全重复实现：`lib/busy.mjs`（与 `bridge/busy.mjs` 逐字节相同，336 行；唯一引用是测试导入）与 `dsh-plugin/lib/index.js` 内联 `readProjectEnv`（与 `lib/env-file.mjs` 同实现，53 行含陈旧注释），改走共享一份 | 证据：两份 busy SHA256 均为 `4D4DFD…D90A6`；`git grep` 仅测试 `bridge/busy.test.mjs:30` 引用 `lib/busy.mjs`，生产只 `workbuddy-bridge.mjs:48` 引 `./busy.mjs`；`readProjectEnv` 共享实现在 `dsh-plugin/vendor/lib/env-file.mjs:33`，插件通过 `../vendor/lib/env-file.mjs` 导入。共删 **726 行**（`lib/busy.mjs` 336 + `dsh-plugin/vendor/lib/busy.mjs` 336 + `index.js` 53 − 3 行新增）。测试：`bridge/busy.test.mjs` 13/13；`test:lib` 375/0、`test:plugin` 466/0/9 skipped、`test:bridge` 459/0；`vendor:check` 60 文件一致；eslint 通过。用户确认过的删除，单独 commit。 | ✅ 完成 |
-| 1b | 死代码扫描器增强：allowlist + 动态 import 解析，再复扫（114 个仅测试/文档引用暂不动） | 待做 | ⏳ |
+| 1b | 死代码扫描器增强：allowlist + 动态 import 解析，再复扫（114 个仅测试/文档引用暂不动） | 增强：①模板字符串动态 `import(\`../x.mjs?t=${...}\`)` 按静态前缀解析；②识别目录扫描 + spawn 的测试发现（`tools/dev/run-ui-tests.mjs` 动态发现含 `'./ui-harness.mjs'` 的 `test-*.mjs`）；③`--allowlist`（默认 `tools/dev/dead-code-allowlist.json`），命中项在报告第 8 节列出来源/原因，过期条目标 stale；allowlist 文件本身排除在扫描外。**复核发现上一轮 27 个"无引用文件"里有 9 个其实是 `npm run test:ui` 动态发现的真实测试**（test-active-requests / test-harness-isolation / test-plugin-accounts / test-r11-checkin-ui / test-r2-catalog / test-r4-chat / test-r6-detail / test-r7-safety / test-r8-details），不删；`tools/dev/bench.mjs` 是四项基准复测脚本，进 allowlist 保留。新增回归 `lib/dead-code.test.mjs`（临时 git 仓库跑真实扫描器：模板 import、目录发现+内容标记、allowlist 命中与 stale），`test:lib` **376 pass / 0 fail**；eslint 通过。复扫候选：无引用文件 **17**（原 27 − 9 动态发现 − 1 allowlist）、完全无引用导出 9、仅文件内使用 57、仅测试/文档引用 115。 | ✅ 完成 |
 | 1c | 分批删除 27 个无引用文件 + 9 个完全无引用导出 | 待做 | ⏳ |
 | 2 | `/api/*` 方案 B：浏览器形态请求强制自定义头 | 待做 | ⏳ |
 | 3 | `.env` 收紧（选项 2+6）+ 修注释优先级问题 | 待做 | ⏳ |

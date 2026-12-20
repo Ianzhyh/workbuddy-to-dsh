@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "tools/dev/bench.mjs",
+      "reason": "四项基准复测脚本（fix_plan.md 验收用，人工运行 node tools/dev/bench.mjs）；不参与运行时分发"
+    }
+  ],
+  "exports": []
+}

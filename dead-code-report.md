@@ -1,26 +1,28 @@
 # 死代码候选清单（自动扫描，供人工确认）
 
-生成时间：2026-12-19T16:56:59.607Z
-扫描范围：515 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 378 个。
+生成时间：2026-12-20T02:22:06.430Z
+扫描范围：514 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 377 个。
 
 > 限制：文本/标识符级扫描。动态字符串拼接、反射调用、外部运行时按约定消费（非包入口）可能误报。
 > 程序不会自动删除任何东西；请按分节确认后再分批删。
 
 ## 汇总
 
-- deadFiles: 27
+- deadFiles: 17
 - unusedExports: 9
-- internalOnlyExports: 54
-- testOrDocOnlyExports: 114
-- duplicateExportNames: 80
-- duplicateFunctionGroups: 38
-- duplicateFileGroups: 1
+- internalOnlyExports: 57
+- testOrDocOnlyExports: 115
+- duplicateExportNames: 64
+- duplicateFunctionGroups: 26
+- duplicateFileGroups: 0
+- allowlistedFiles: 1
+- allowlistedExports: 0
+- staleAllowlistEntries: 0
 
 ## 1. 无引用文件候选
 
 - `tools/cua-bridge.mjs`（539 行 / 17569 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/audit-ux.mjs`（229 行 / 11937 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/bench.mjs`（328 行 / 13585 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/codex-mcp-tools-probe/probe.mjs`（427 行 / 24481 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/probe-arrow-shot.mjs`（53 行 / 2211 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/probe-codex-standalone-websearch.mjs`（98 行 / 4228 B）— 无相对 import、无路径提及、非入口/脚本/测试
@@ -29,21 +31,12 @@
 - `tools/dev/probe-sub-clamp.mjs`（96 行 / 4417 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/probe-token-perm.mjs`（39 行 / 1668 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/shot-bridge-down.mjs`（79 行 / 4361 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-active-requests.mjs`（84 行 / 3842 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-auto-checkin.mjs`（150 行 / 6759 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-bridge-catalog.mjs`（202 行 / 8202 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-bridge-usage.mjs`（304 行 / 14172 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-harness-isolation.mjs`（55 行 / 2658 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-no-redundant-checkin.mjs`（141 行 / 5530 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-plugin-accounts.mjs`（171 行 / 8226 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-probe-lastrun.mjs`（184 行 / 7470 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-r11-checkin-console.mjs`（257 行 / 10927 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r11-checkin-ui.mjs`（206 行 / 11205 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r2-catalog.mjs`（149 行 / 8264 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r4-chat.mjs`（232 行 / 12965 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r6-detail.mjs`（196 行 / 10628 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r7-safety.mjs`（249 行 / 12906 B）— 无相对 import、无路径提及、非入口/脚本/测试
-- `tools/dev/test-r8-details.mjs`（172 行 / 8257 B）— 无相对 import、无路径提及、非入口/脚本/测试
 - `tools/dev/test-sync.mjs`（44 行 / 1717 B）— 无相对 import、无路径提及、非入口/脚本/测试
 
 ## 2. 完全无引用导出
@@ -60,6 +53,9 @@
 
 ## 3. 仅文件内使用的导出（可去掉 export 关键字，不能直接删实现）
 
+- `bridge/busy.mjs:38` `BUSY_LEVELS` — 同文件引用 1 次（same: L118），无外部引用
+- `bridge/busy.mjs:51` `BUSY_BATCH_SIZE` — 同文件引用 2 次（same: L150, L152），无外部引用
+- `bridge/busy.mjs:197` `busySymbol` — 同文件引用 1 次（same: L222），无外部引用
 - `bridge/miora-image.mjs:32` `IMAGE_GENERATE_PATH` — 同文件引用 1 次（same: L192），无外部引用
 - `bridge/miora-image.mjs:33` `IMAGE_EDIT_PATH` — 同文件引用 1 次（same: L192），无外部引用
 - `bridge/miora-image.mjs:34` `IMAGE_QUERY_PATH` — 同文件引用 1 次（same: L254），无外部引用
@@ -117,6 +113,9 @@
 
 ## 4. 仅测试/仅文档引用的导出
 
+- [仅测试引用] `bridge/busy.mjs:117` `normalizeBusyLevel` — same: L136; test: bridge/busy.test.mjs:35, bridge/busy.test.mjs:36, bridge/busy.test.mjs:39, bridge/busy.test.mjs:41
+- [仅测试引用] `bridge/busy.mjs:130` `parseBusyLevels` — same: L322; test: bridge/busy.test.mjs:46, bridge/busy.test.mjs:59, bridge/busy.test.mjs:60
+- [仅测试引用] `bridge/busy.mjs:150` `batchModelIds` — same: L286; test: bridge/busy.test.mjs:66, bridge/busy.test.mjs:74, bridge/busy.test.mjs:76, bridge/busy.test.mjs:77
 - [仅测试引用] `bridge/busy.mjs:220` `busyDisplaySuffix` — test: bridge/busy.test.mjs:95, bridge/busy.test.mjs:96, bridge/busy.test.mjs:97, bridge/busy.test.mjs:98
 - [仅测试引用] `bridge/busy.mjs:247` `attachBusyLevels` — test: bridge/busy.test.mjs:109, bridge/busy.test.mjs:112
 - [仅测试引用] `bridge/miora-image.mjs:117` `buildImageSubmitBody` — same: L187; test: bridge/miora-image.test.mjs:9, bridge/miora-image.test.mjs:63, bridge/miora-image.test.mjs:77, bridge/miora-image.test.mjs:90, bridge/miora-image.test.mjs:97
@@ -176,8 +175,6 @@
 - [仅测试引用] `lib/autostart.mjs:19` `AUTOSTART_VALUE_NAME` — same: L40, L40, L45; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:32, lib/autostart.test.mjs:95, lib/autostart.test.mjs:100
 - [仅测试引用] `lib/autostart.mjs:24` `autostartCommand` — same: L184; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:7, lib/autostart.test.mjs:8, lib/autostart.test.mjs:52, lib/autostart.test.mjs:53
 - [仅测试引用] `lib/autostart.mjs:114` `parseAutostartRegOutput` — same: L148; test: lib/autostart.test.mjs:3, lib/autostart.test.mjs:90, lib/autostart.test.mjs:92, lib/autostart.test.mjs:99, lib/autostart.test.mjs:100
-- [仅测试引用] `lib/busy.mjs:220` `busyDisplaySuffix` — test: bridge/busy.test.mjs:95, bridge/busy.test.mjs:96, bridge/busy.test.mjs:97, bridge/busy.test.mjs:98
-- [仅测试引用] `lib/busy.mjs:247` `attachBusyLevels` — test: bridge/busy.test.mjs:109, bridge/busy.test.mjs:112
 - [仅测试引用] `lib/client-connect.mjs:462` `tomlTopLevel` — same: L590, L630; test: lib/client-connect.test.mjs:37, lib/client-connect.test.mjs:412, lib/client-connect.test.mjs:429, lib/client-connect.test.mjs:440
 - [仅测试引用] `lib/client-connect.mjs:521` `tomlUpsertSection` — same: L612, L634; test: lib/client-connect.test.mjs:37, lib/client-connect.test.mjs:470
 - [仅测试引用] `lib/client-connect.mjs:541` `tomlRemoveSection` — same: L633; test: lib/client-connect.test.mjs:37, lib/client-connect.test.mjs:479
@@ -235,20 +232,10 @@
 ## 5. 同名导出（可能重复实现）
 
 - `accountRegionOf`：`lib/account-health.mjs:65`、`lib/failover.mjs:42`
-- `attachBusyLevels`：`bridge/busy.mjs:247`、`lib/busy.mjs:247`
 - `attachSessionToWorkspaceFileSync`：`dsh-plugin/lib/import/workspace.mjs:27`、`dsh-plugin/lib/workbuddy-import.mjs:80`
 - `BACKUP_ARCHIVE_LIMIT`：`dsh-plugin/lib/import/backup.mjs:135`、`dsh-plugin/lib/workbuddy-import.mjs:82`
 - `backupSessionFile`：`dsh-plugin/lib/import/backup.mjs:216`、`dsh-plugin/lib/workbuddy-import.mjs:82`
 - `backupSessionIndex`：`dsh-plugin/lib/import/backup.mjs:242`、`dsh-plugin/lib/workbuddy-import.mjs:82`
-- `batchModelIds`：`bridge/busy.mjs:150`、`lib/busy.mjs:150`
-- `BUSY_BATCH_SIZE`：`bridge/busy.mjs:51`、`lib/busy.mjs:51`
-- `BUSY_LEVELS`：`bridge/busy.mjs:38`、`lib/busy.mjs:38`
-- `BUSY_TIMEOUT_MS`：`bridge/busy.mjs:59`、`lib/busy.mjs:59`
-- `BUSY_TTL_MS`：`bridge/busy.mjs:71`、`lib/busy.mjs:71`
-- `busyDisplaySuffix`：`bridge/busy.mjs:220`、`lib/busy.mjs:220`
-- `busyFreshness`：`bridge/busy.mjs:86`、`lib/busy.mjs:86`
-- `busyLabel`：`bridge/busy.mjs:183`、`lib/busy.mjs:183`
-- `busySymbol`：`bridge/busy.mjs:197`、`lib/busy.mjs:197`
 - `canonicalSessionId`：`dsh-plugin/lib/import/paths.mjs:107`、`dsh-plugin/lib/workbuddy-import.mjs:54`、`tools/dev/workbuddy-import.mjs:26`
 - `clearImportScanCache`：`dsh-plugin/lib/import/scan.mjs:99`、`dsh-plugin/lib/workbuddy-import.mjs:93`
 - `CLIENT_SOURCES`：`dsh-plugin/lib/import/sources.mjs:24`、`dsh-plugin/lib/workbuddy-import.mjs:74`、`tools/dev/workbuddy-import.mjs:26`
@@ -261,8 +248,6 @@
 - `dshBackupDir`：`dsh-plugin/lib/import/paths.mjs:26`、`dsh-plugin/lib/workbuddy-import.mjs:54`
 - `dshSessionsDir`：`dsh-plugin/lib/import/paths.mjs:23`、`dsh-plugin/lib/workbuddy-import.mjs:54`
 - `encodeSegment`：`dsh-plugin/lib/import/paths.mjs:85`、`dsh-plugin/lib/workbuddy-import.mjs:54`、`tools/dev/workbuddy-import.mjs:26`
-- `fetchBusyLevels`：`bridge/busy.mjs:285`、`lib/busy.mjs:285`
-- `gatedBusyLevels`：`bridge/busy.mjs:106`、`lib/busy.mjs:106`
 - `groupByClientAndUser`：`dsh-plugin/lib/import/scan.mjs:536`、`dsh-plugin/lib/workbuddy-import.mjs:93`
 - `humanDuration`：`dsh-plugin/lib/models.mjs:346`、`lib/diagnostics.mjs:62`
 - `importScanCacheSize`：`dsh-plugin/lib/import/scan.mjs:116`、`dsh-plugin/lib/workbuddy-import.mjs:93`
@@ -270,7 +255,6 @@
 - `importSessionsAsync`：`dsh-plugin/lib/import/import-run.mjs:383`、`dsh-plugin/lib/workbuddy-import.mjs:105`
 - `importSessionsWithWriter`：`dsh-plugin/lib/import/import-run.mjs:405`、`dsh-plugin/lib/workbuddy-import.mjs:105`
 - `isAbsoluteCwd`：`dsh-plugin/lib/import/paths.mjs:53`、`dsh-plugin/lib/workbuddy-import.mjs:54`
-- `isBusyLevel`：`bridge/busy.mjs:233`、`lib/busy.mjs:233`
 - `listSessionBackups`：`dsh-plugin/lib/import/backup.mjs:94`、`dsh-plugin/lib/workbuddy-import.mjs:82`
 - `listWorkBuddySessions`：`dsh-plugin/lib/import/scan.mjs:465`、`dsh-plugin/lib/workbuddy-import.mjs:93`
 - `listWorkBuddySessionsAsync`：`dsh-plugin/lib/import/scan.mjs:492`、`dsh-plugin/lib/workbuddy-import.mjs:93`
@@ -280,18 +264,15 @@
 - `MAX_TEXT_CHARS`：`dsh-plugin/lib/import/limits.mjs:6`、`dsh-plugin/lib/workbuddy-import.mjs:70`
 - `mergeDuplicateSessionDirs`：`dsh-plugin/lib/import/merge.mjs:97`、`dsh-plugin/lib/workbuddy-import.mjs:103`
 - `MioraVideoError`：`bridge/miora-media-core.mjs:74`、`bridge/miora-video.mjs:342`
-- `normalizeBusyLevel`：`bridge/busy.mjs:117`、`lib/busy.mjs:117`
 - `normalizeCwdForDsh`：`dsh-plugin/lib/import/paths.mjs:65`、`dsh-plugin/lib/workbuddy-import.mjs:54`、`tools/dev/workbuddy-import.mjs:26`
 - `normalizeVideoStatus`：`bridge/miora-media-core.mjs:139`、`bridge/miora-video.mjs:342`
-- `parseBusyLevels`：`bridge/busy.mjs:130`、`lib/busy.mjs:130`
 - `parseChecksumFile`：`dsh-plugin/lib/plugin-update.mjs:38`、`dsh-plugin/lib/release-update.mjs:102`
-- `parseResetFromText`：`dsh-plugin/lib/index.js:340`、`lib/limits.mjs:58`
-- `pickAccountFailoverTarget`：`dashboard/server.mjs:1245`、`dsh-plugin/lib/index.js:697`、`lib/failover.mjs:66`
-- `probeableModelIds`：`bridge/busy.mjs:262`、`lib/busy.mjs:262`
+- `parseResetFromText`：`dsh-plugin/lib/index.js:341`、`lib/limits.mjs:58`
+- `pickAccountFailoverTarget`：`dashboard/server.mjs:1245`、`dsh-plugin/lib/index.js:698`、`lib/failover.mjs:66`
 - `pruneImportScanCache`：`dsh-plugin/lib/import/scan.mjs:103`、`dsh-plugin/lib/workbuddy-import.mjs:93`
-- `readModelPrefs`：`dsh-plugin/lib/index.js:241`、`lib/model-prefs.mjs:128`
-- `readModelPrefsFrom`：`dsh-plugin/lib/index.js:164`、`lib/model-prefs.mjs:108`
-- `readProjectEnv`：`dsh-plugin/lib/index.js:888`、`lib/env-file.mjs:33`
+- `readModelPrefs`：`dsh-plugin/lib/index.js:242`、`lib/model-prefs.mjs:128`
+- `readModelPrefsFrom`：`dsh-plugin/lib/index.js:165`、`lib/model-prefs.mjs:108`
+- `readProjectEnv`：`dsh-plugin/lib/index.js:43`、`lib/env-file.mjs:33`
 - `readSessionIndex`：`dsh-plugin/lib/import/scan.mjs:53`、`dsh-plugin/lib/workbuddy-import.mjs:93`
 - `readWorkBuddySession`：`dsh-plugin/lib/import/readers.mjs:85`、`dsh-plugin/lib/workbuddy-import.mjs:76`、`tools/dev/workbuddy-import.mjs:29`
 - `readZstdFrames`：`dsh-plugin/lib/import/zstd.mjs:143`、`dsh-plugin/lib/workbuddy-import.mjs:72`
@@ -311,44 +292,32 @@
 - `toDshEventsWithReport`：`dsh-plugin/lib/import/events.mjs:150`、`dsh-plugin/lib/workbuddy-import.mjs:78`
 - `WB_DB`：`dsh-plugin/lib/import/paths.mjs:14`、`dsh-plugin/lib/workbuddy-import.mjs:54`
 - `WB_PROJECTS`：`dsh-plugin/lib/import/paths.mjs:13`、`dsh-plugin/lib/workbuddy-import.mjs:54`
-- `writeModelPrefs`：`dsh-plugin/lib/index.js:246`、`lib/model-prefs.mjs:178`
-- `writeModelPrefsTo`：`dsh-plugin/lib/index.js:199`、`lib/model-prefs.mjs:140`
+- `writeModelPrefs`：`dsh-plugin/lib/index.js:247`、`lib/model-prefs.mjs:178`
+- `writeModelPrefsTo`：`dsh-plugin/lib/index.js:200`、`lib/model-prefs.mjs:140`
 - `writeZstdFrames`：`dsh-plugin/lib/import/zstd.mjs:45`、`dsh-plugin/lib/workbuddy-import.mjs:72`、`tools/dev/workbuddy-import.mjs:26`
 
 ## 6. 规范化后完全相同的函数体（跨文件）
 
-- (~24 行，hash 3f1c19e8e404e462)：`dsh-plugin/lib/index.js:888` `readProjectEnv`、`lib/env-file.mjs:33` `readProjectEnv`
 - (~13 行，hash a8bcecb460bee4a8)：`tools/dev/test-console-ui.mjs:40` `findChrome`、`tools/dev/ui-harness.mjs:50` `findChrome`
 - (~12 行，hash 3c6f487c7b23c769)：`lib/find-dsh.mjs:104` `windowsDrives`、`lib/find-workbuddy.mjs:256` `windowsDrives`
 - (~11 行，hash ac7d960f98d0df12)：`bridge/workbuddy-bridge.mjs:1437` `wbListDirs`、`lib/find-dsh.mjs:82` `listDirs`、`lib/find-workbuddy.mjs:232` `listDirs`
-- (~10 行，hash ffea008e9ac5d204)：`bridge/busy.mjs:130` `parseBusyLevels`、`lib/busy.mjs:130` `parseBusyLevels`
-- (~10 行，hash ad3f8d7a761e51d2)：`bridge/busy.mjs:197` `busySymbol`、`lib/busy.mjs:197` `busySymbol`
-- (~10 行，hash d5711c68b313b939)：`bridge/busy.mjs:262` `probeableModelIds`、`lib/busy.mjs:262` `probeableModelIds`
 - (~10 行，hash 5795f0df899ab71f)：`dashboard/upstream-watch.mjs:60` `decodeXml`、`dsh-plugin/lib/release-update.mjs:22` `decodeXml`
 - (~10 行，hash c70eb50748731074)：`dsh-plugin/scripts/verify-standalone.mjs:56` `copyTree`、`tools/backup.mjs:42` `copyTree`
 - (~9 行，hash 00e46783fb9b2d13)：`tools/dev/probe-codex-ctxlen-mapping.mjs:17` `readBridgeToken`、`tools/dev/probe-codex-standalone-websearch.mjs:45` `readBridgeToken`
 - (~9 行，hash 48c73d6af96a9bbe)：`tools/dev/probe-codex-image-crash-repro.mjs:19` `readBridgeToken`、`tools/dev/probe-codex-responses-image.mjs:25` `readBridgeToken`、`tools/dev/probe-codex-tool-image-cost.mjs:25` `readBridgeToken`
 - (~9 行，hash 4c8906e345833d4a)：`web/src/context/ConsoleContext.tsx:144` `withViewTransition`、`web/src/lib/i18n.tsx:102` `withViewTransition`
-- (~7 行，hash 205f06c714201b9a)：`bridge/busy.mjs:150` `batchModelIds`、`lib/busy.mjs:150` `batchModelIds`
-- (~7 行，hash dd9d770ca30764a4)：`bridge/busy.mjs:247` `attachBusyLevels`、`lib/busy.mjs:247` `attachBusyLevels`
 - (~7 行，hash 462b0b750c571405)：`bridge/workbuddy-bridge.mjs:3689` `archiveFileHash`、`dsh-plugin/lib/bridge.mjs:28` `bridgeBuildHash`
 - (~7 行，hash 0c1b6e9c587bcb8e)：`dsh-plugin/lib/import/scan.mjs:171` `abortReason`、`dsh-plugin/lib/import/worker-client.mjs:27` `abortError`
-- (~6 行，hash d8737d53abcfc4fb)：`bridge/busy.mjs:86` `busyFreshness`、`lib/busy.mjs:86` `busyFreshness`
 - (~6 行，hash 3c45ddd7d56754ba)：`tools/dev/test-probe-lastrun.mjs:28` `restore`、`tools/dev/test-r11-checkin-console.mjs:28` `restore`
-- (~5 行，hash b7b28b39da044c37)：`bridge/busy.mjs:117` `normalizeBusyLevel`、`lib/busy.mjs:117` `normalizeBusyLevel`
-- (~5 行，hash fc780d3a75839e0d)：`bridge/busy.mjs:220` `busyDisplaySuffix`、`lib/busy.mjs:220` `busyDisplaySuffix`
 - (~5 行，hash de137d4f6818c340)：`tools/dev/probe-bridge-edges.mjs:86` `cleanup`、`tools/dev/test-auto-checkin.mjs:99` `cleanup`
 - (~5 行，hash 269ffa4c24458c5b)：`tools/dev/test-auto-checkin.mjs:35` `send`、`tools/dev/test-no-redundant-checkin.mjs:40` `send`
 - (~5 行，hash 925d365355ec009c)：`tools/dev/test-bridge-catalog.mjs:77` `cleanup`、`tools/dev/test-bridge-checkin.mjs:66` `cleanup`、`tools/dev/test-bridge-usage.mjs:55` `cleanup`
-- (~4 行，hash c7598e0c2aaac1af)：`bridge/busy.mjs:106` `gatedBusyLevels`、`lib/busy.mjs:106` `gatedBusyLevels`
-- (~4 行，hash c6448c97c1ad2236)：`bridge/busy.mjs:183` `busyLabel`、`lib/busy.mjs:183` `busyLabel`
 - (~4 行，hash 8ee387ee9586599d)：`bridge/workbuddy-bridge.mjs:1936` `wbPowershellPath`、`lib/desktop-safe-switch.mjs:62` `powershellExe`、`lib/find-dsh.mjs:197` `powershellPath`、`lib/find-workbuddy.mjs:554` `powershellPath`
 - (~4 行，hash 4ed7b60e8d8b3f4b)：`dsh-plugin/lib/client.js:4193` `localDayStart`、`web/src/lib/api.ts:288` `localDayStart`
 - (~4 行，hash 0f161a5a5de56f1d)：`dsh-plugin/scripts/verify-github-install.mjs:35` `check`、`dsh-plugin/scripts/verify-standalone.mjs:31` `check`
 - (~4 行，hash eac6fff79cc8ef80)：`tools/dev/bench-overhead.mjs:41` `median`、`tools/dev/bench.mjs:256` `median`
 - (~4 行，hash 27ba401fac258aa7)：`tools/dev/test-clients-panel.mjs:20` `eq`、`tools/dev/test-connect-panel.mjs:28` `eq`
 - (~4 行，hash a2431a192aee12e0)：`tools/dev/test-console-ui.mjs:119` `on`、`tools/dev/ui-harness.mjs:215` `on`
-- (~3 行，hash 79e1162a5000f402)：`bridge/busy.mjs:233` `isBusyLevel`、`lib/busy.mjs:233` `isBusyLevel`
 - (~3 行，hash 0349d86fc332193d)：`tools/dev/contrast-scan.mjs:50` `parse`、`tools/dev/test-solid-contrast.mjs:47` `parse`、`tools/dev/test-status-not-color-only.mjs:55` `parse`
 - (~2 行，hash 1ca94b70957ce8f5)：`tools/dev/contrast-scan.mjs:53` `lum`、`tools/dev/test-solid-contrast.mjs:50` `lum`、`tools/dev/test-status-not-color-only.mjs:58` `lum`
 - (~2 行，hash 834e0c6ed47979b9)：`tools/dev/contrast-scan.mjs:55` `ratio`、`tools/dev/test-solid-contrast.mjs:52` `ratio`、`tools/dev/test-status-not-color-only.mjs:60` `ratio`
@@ -358,4 +327,8 @@
 
 ## 7. 内容完全相同的文件
 
-- `bridge/busy.mjs` = `lib/busy.mjs`
+（无）
+
+## 8. allowlist 命中（来源：tools/dev/dead-code-allowlist.json）
+
+- [file] `tools/dev/bench.mjs` — 四项基准复测脚本（fix_plan.md 验收用，人工运行 node tools/dev/bench.mjs）；不参与运行时分发
