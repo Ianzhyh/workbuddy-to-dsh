@@ -116,10 +116,10 @@
     "release:checksum:verify": "node tools/dev/release-checksum.mjs verify",
     "verify:standalone": "node dsh-plugin/scripts/verify-standalone.mjs",
     "verify:github": "node dsh-plugin/scripts/verify-github-install.mjs",
-    "pack:plugin": "node dsh-plugin/scripts/vendor.mjs && cd dsh-plugin && npm pack && cd .. && node tools/dev/release-checksum.mjs",
+    "pack:plugin": "node tools/dev/pack-release.mjs",
     "check:types": "tsc --noEmit -p jsconfig.json",
     "lint": "eslint .",
-    "release:check": "npm run vendor:check && npm run check:pack && npm run check:types && npm run lint && npm run test:lib && npm run test:bridge && npm run test:plugin && npm run verify:standalone && npm run verify:github",
+    "release:check": "npm run vendor:check && npm run check:pack && npm run check:types && npm run lint && npm run test:lib && npm run test:bridge && npm run test:plugin && npm run verify:standalone && npm run verify:github && npm run release:drill",
     "test:ui": "node tools/dev/run-ui-tests.mjs",
     "check:parity": "node tools/dev/check-parity.mjs && node tools/dev/test-parity-console.mjs && node tools/dev/test-chat-params.mjs",
     "probe:live": "node tools/dev/probe-console-live.mjs",
@@ -132,7 +132,8 @@
     "check:ports": "node --test tools/dev/test-port-bands.test.mjs",
     "check:opencode": "node tools/check-opencode-config.mjs",
     "import:workbuddy": "node tools/dev/workbuddy-import.mjs",
-    "import:workbuddy:write": "node tools/dev/workbuddy-import.mjs --write"
+    "import:workbuddy:write": "node tools/dev/workbuddy-import.mjs --write",
+    "release:drill": "node tools/dev/release-drill.mjs"
   },
   "keywords": [
     "deepseek-harness",
