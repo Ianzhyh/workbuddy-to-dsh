@@ -475,3 +475,14 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - `lib/self-update.test.mjs` 新增「本地领先…分叉时仍列出上游领先提交」：改前 `upToDate` 为 false 红；改后 8/8 通过。
   - 新增 UI 回归 `tools/dev/test-upstream-commit-list.mjs`：改前等待“标题显示 12 个提交”超时红；改后全通过——标题 `发现 12 个新提交`、弹窗内 10 条 `data-upstream-commit`、提示 `还有 2 个未显示`、本地已包含时显示 `本地已包含上游最新提交` 且不误报、设置页显示 `12 个提交（落后 12 个）`。
   - `tools/dev/test-settings-check-persistent.mjs` 仍通过；`npm run web:build` 同步 `dashboard/public/index.html` 与 vendor。 | ✅ 完成 |
+
+## 12. “profile bundles 缺失 3 个”红条：DSH Desktop 0.3 打包布局识别修复
+
+- **这是什么/复现**：截图里诊断报 `profile bundles 9 个，缺失 3 个（其中 1 个是可选实验 bundle）· DSH 0.1.0-rc.6`，列了 `@deepseek-ai/dsh-desktop-host`、`@deepseek-ai/dsh-client-ui-connectors` 和实验包 `@deepseek-ai/dsh-experimental-plugin-market-bundle`。实际核对本机：
+  - 真正的 DSH Desktop 是 `E:\harness`（`resources/app.asar` 根包 `@deepseek-ai/dsh-desktop` 版本 **0.3.0-rc.4**，内置 `dsh/package.json` 版本 **0.3.0-rc.4**），其 `resources/runtime` 在磁盘上是**空目录**，真正的运行时与 `app.asar` 里的 `dsh/node_modules/@deepseek-ai/` 下，逐项搜索确认 `dsh-desktop-host`、`dsh-client-ui-connectors`、`dsh-experimental-plugin-market-bundle` 都在（不是真缺）。
+  - 旧便携安装 `C:\Users\Ian\DeepSeek-Harness\runtime` 是 0.1.0-rc.6；`lib/find-dsh.mjs` 的 `looksLikeDshRuntime()` 只认 `primary-runtime/runtime.json` 或 `runtime/node_modules/@deepseek-ai/dsh/package.json`，把 `E:\harness\resources\runtime`（空目录）判为假，于是回退选中了旧的 0.1.0-rc.6，诊断拿旧运行时对照新 profile 声明的 bundles，得出 3 个“缺失”误报（全绿应为 9/9）。
+- **修复**：
+  - `lib/find-dsh.mjs`：`looksLikeDshRuntime()` 增加 DSH Desktop 0.3+ 打包布局识别——若候选目录同级的 `resources/app.asar` 头部索引里有 `dsh/node_modules` 或 `dsh/package.json`，即判定为有效 runtime（只读 8+headerSize 字节索引头，带 mtime+size 缓存，不引入依赖，不解包）；新增导出 `readPackedDshVersion()` 从 `app.asar/dsh/package.json` 读版本。普通不含 dsh 的 Electron `app.asar` 不误判。
+  - `config.mjs` `dshDesktopVersion()`：磁盘清单/独立包读不到时，回退读打包 asar 里的版本，避免继续显示旧的 0.1.0-rc.6。
+- **先红后绿**：`lib/find-dsh.test.mjs` 新增「DSH Desktop 0.3 打包布局…」用例（构造空 `resources/runtime` + 含 `dsh/package.json`、`dsh/node_modules` 的最小 asar）——改前导入新函数/识别均失败红；改后 `lib/find-dsh.test.mjs` 7/7 通过（同时断言不含 dsh 的 app.asar 不认、版本读出 0.3.0-rc.4）。
+- **本机复核**（`readDshStatus()` + `config.dsh`）：runtime 变为 `E:\harness\resources\runtime`，版本 `0.3.0-rc.4`，layout `packed`，9 个 bundle 全部 `installed:true`（`dsh-desktop-host` / `dsh-client-ui-connectors` / 实验市场包均从 `asar` 命中），`bundlesOk:true` —— 截图红条消除；不需要去 profile 里 `pnpm add`，也没有改动用户 DSH 安装。运行中的旧控制台进程（21:54 启动）需重启后才会用新探测逻辑。 | ✅ 完成 |

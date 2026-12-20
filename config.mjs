@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findWorkBuddyExe } from './lib/find-workbuddy.mjs';
-import { findDshRuntime } from './lib/find-dsh.mjs';
+import { findDshRuntime, readPackedDshVersion } from './lib/find-dsh.mjs';
 import {
   readEnvFile,
   formatRejectedEnvWarning,
@@ -167,6 +167,9 @@ export function dshDesktopVersion(runtime = resolveDshRuntime()) {
       /* 同上 */
     }
   }
+  // DSH Desktop 0.3+：resources/runtime 为空，版本在 resources/app.asar/dsh/package.json
+  const packed = readPackedDshVersion(runtime);
+  if (packed) return packed;
   return '';
 }
 
