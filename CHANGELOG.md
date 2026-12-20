@@ -21,7 +21,11 @@
 
 ### Fixed
 
-- **CI 回归修复**：插件冷启动快照的有界等待定时器不再 `unref()`，修复 Node 22 下纯等待进程事件循环提前退出导致首个快照悬空（整文件后续用例被取消）；`find-workbuddy` 注册表信号路径解析接受 POSIX 绝对路径与 UNC，修复 Linux/macOS 上两条 `versions\` 布局用例失败。
+- **CI 回归修复**：
+  - 插件冷启动快照的有界等待定时器不再 `unref()`，修复 Node 22 下纯等待进程事件循环提前退出导致首个快照悬空（整文件后续用例被取消）；
+  - `find-workbuddy` 注册表信号路径解析接受 POSIX 绝对路径与 UNC，修复 Linux/macOS 上两条 `versions\` 布局用例失败；
+  - `tools/dev/release-checksum.mjs` / `pack-release.mjs` 入口判断两侧取 realpath，修复 macOS 符号链接临时目录下脚本静默不执行（退出码 0、无输出）；
+  - `lib/self-update.test.mjs` 临时仓库配置本地 git 身份（CI runner 无全局身份时 merge 报 `Committer identity unknown`）；`lib/env-doctor.test.mjs` 敏感值改用可辨识字符串，避免随机临时路径含 `1` 触发误报。
 
 ## [1.27.0] - 2026-12-20
 
