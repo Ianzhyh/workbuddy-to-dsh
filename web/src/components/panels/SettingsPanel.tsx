@@ -17,12 +17,14 @@ import { api } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import {
   UPDATE_STAGE_LABELS,
+  UPSTREAM_COMMIT_LIMIT,
   applyUpstreamRollback,
   applyUpstreamUpdate,
   fetchUpdateStatus,
   fetchUpstreamPreview,
   formatUpstreamDate,
   getUpstreamNotify,
+  previewCommitsAsUpstream,
   setUpstreamNotify,
   syncUpstreamNotifyFromServer,
   type UpdateHistoryEntry,
@@ -66,7 +68,10 @@ export const SettingsPanel: React.FC = () => {
     try {
       const p = await fetchUpstreamPreview();
       setPreview(p);
-    } catch { /* 预览失败不影响检查/更新 */ }
+      return p;
+    } catch { /* 预览失败不影响检查/更新 */
+      return null;
+    }
   }, []);
 
   const loadUpdateState = useCallback(async () => {
@@ -86,6 +91,8 @@ export const SettingsPanel: React.FC = () => {
         checkedAt: r.checkedAt || null,
         error: r.error || null,
         commit: r.commit || null,
+        commits: Array.isArray(r.commits) ? r.commits : [],
+        commitsTruncated: r.commitsTruncated === true,
         disclaimer: r.disclaimer || '',
         autoUpdate: r.autoUpdate,
       });
@@ -134,13 +141,15 @@ export const SettingsPanel: React.FC = () => {
           checkedAt: r.checkedAt || null,
           error: null,
           commit: r.commit || null,
+          commits: Array.isArray(r.commits) ? r.commits : [],
+          commitsTruncated: r.commitsTruncated === true,
           disclaimer: r.disclaimer || '',
           autoUpdate: r.autoUpdate,
         });
-        if (r.hasUpdate) void loadPreview();
-        else setPreview(null);
+        const rawCount = Array.isArray(r.commits) && r.commits.length ? r.commits.length : 1;
+        const rawLabel = r.commitsTruncated ? `至少 ${rawCount}` : `${rawCount}`;
         const okText = r.hasUpdate
-          ? t('检查完成：发现上游新提交，可按需一键更新。', 'Check finished: new upstream commit(s) found.')
+          ? t(`检查完成：上游比本地多 ${rawLabel} 个提交，可按需一键更新。`, `Check finished: upstream is ahead by ${r.commitsTruncated ? 'at least ' : ''}${rawCount} commit(s).`)
           : t('检查完成：当前已是最新版本。', 'Check finished: already up to date.');
         setMsg(
           r.hasUpdate
@@ -150,6 +159,20 @@ export const SettingsPanel: React.FC = () => {
         );
         // 页面里保留一份持久结果，不随 3.2 秒的轻提示一起消失
         setUpdateNote({ tone: 'good', text: okText });
+        if (r.hasUpdate) {
+          // 预览拿到本地与上游的精确差异后再把持久结果改成更准确的数字
+          void loadPreview().then((p) => {
+            if (!p?.ok) return;
+            if (p.upToDate) {
+              setUpdateNote({ tone: 'good', text: t('检查完成：本地已包含上游最新提交（落后 0 个）。', 'Check finished: local already includes the latest upstream commits (0 behind).') });
+            } else {
+              const n = p.commits?.length || 0;
+              setUpdateNote({ tone: 'good', text: t(`检查完成：上游比本地多 ${n} 个提交。`, `Check finished: upstream is ahead by ${n} commit(s).`) });
+            }
+          });
+        } else {
+          setPreview(null);
+        }
       } else {
         const errText = t('检查更新失败：', 'Update check failed: ') + (r.error || '');
         setMsg(errText, 'err');
@@ -260,6 +283,17 @@ export const SettingsPanel: React.FC = () => {
   const canUpdate = status?.autoUpdate ? status.autoUpdate.supported !== false : false;
   const autoUpdateReason = status?.autoUpdate?.reason || '';
   const lastHistory = history[0] || null;
+  const localContainsUpstream = status?.hasUpdate === true && preview?.ok === true && preview.upToDate === true;
+  const previewList = previewCommitsAsUpstream(preview);
+  const usingPreview = !localContainsUpstream && previewList.length > 0;
+  const statusCommits = status?.commits?.length ? status.commits : (status?.commit ? [status.commit] : []);
+  const behindCommits = localContainsUpstream ? [] : (usingPreview ? previewList : statusCommits);
+  const behindCount = behindCommits.length;
+  const behindAtLeast = !localContainsUpstream && !usingPreview && status?.commitsTruncated === true;
+  const behindCountZh = behindAtLeast ? `至少 ${behindCount}` : `${behindCount}`;
+  const behindCountEn = behindAtLeast ? `at least ${behindCount}` : `${behindCount}`;
+  const visibleBehind = behindCommits.slice(0, UPSTREAM_COMMIT_LIMIT);
+  const hiddenBehind = Math.max(0, behindCount - visibleBehind.length);
   const canRollback = Boolean(
     lastHistory && lastHistory.status === 'ok' && lastHistory.action !== 'rollback' && lastHistory.from,
   );
@@ -297,7 +331,9 @@ export const SettingsPanel: React.FC = () => {
                 <div className="mono flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]" style={{ color: 'var(--muted)' }}>
                   <span style={{ color: 'var(--text-secondary)' }}>{(commit.sha || '').slice(0, 8)}</span>
                   {commit.date && <span>{formatUpstreamDate(commit.date, en)}</span>}
-                  {status?.hasUpdate ? (
+                  {localContainsUpstream ? (
+                    <span>{t('本地已包含上游', 'Upstream included')}</span>
+                  ) : status?.hasUpdate ? (
                     <span
                       className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                       style={{ background: 'var(--primary-soft)', color: 'var(--primary-text)', border: '1px solid var(--primary-border)' }}
@@ -308,9 +344,62 @@ export const SettingsPanel: React.FC = () => {
                     <span>{t('已是最新', 'Up to date')}</span>
                   )}
                 </div>
-                <div className="mt-1.5 break-words text-[13px] leading-relaxed" style={{ color: 'var(--text)' }}>
-                  {commit.message}
-                </div>
+                {status?.hasUpdate ? (
+                  localContainsUpstream ? (
+                    <div className="mt-1.5 break-words text-[13px] leading-relaxed" style={{ color: 'var(--text)' }}>
+                      {t(
+                        `本地已包含上游最新提交（落后 0 个）；上游最新 ${(commit.sha || '').slice(0, 8)}。`,
+                        `Local already includes the latest upstream commit (0 behind): ${(commit.sha || '').slice(0, 8)}.`,
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="mt-1.5 break-words text-[13px] font-medium leading-relaxed" style={{ color: 'var(--text)' }}>
+                        {t(`上游比本地多 ${behindCountZh} 个提交（落后 ${behindCountZh} 个）`, `Upstream is ahead by ${behindCountEn} commit(s) (${behindCountEn} behind)`)}
+                      </div>
+                      {visibleBehind.length > 0 && (
+                        <ul className="mt-2 space-y-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                          {visibleBehind.map((item) => {
+                            const short = (item.sha || '').slice(0, 7);
+                            const row = (
+                              <>
+                                <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{short}</span>
+                                {item.date && <span className="mono shrink-0 text-[10.5px]" style={{ color: 'var(--muted)' }}>{formatUpstreamDate(item.date, en) || item.date}</span>}
+                                <span className="min-w-0 break-words">{item.message || '（无提交说明）'}</span>
+                              </>
+                            );
+                            return (
+                              <li key={item.sha || `${short}-${item.message}`} data-upstream-commit className="flex items-start gap-2 leading-snug">
+                                {item.url ? (
+                                  <a href={item.url} target="_blank" rel="noopener noreferrer" className="flex min-w-0 flex-1 items-start gap-2 hover:underline">{row}</a>
+                                ) : (
+                                  <div className="flex min-w-0 flex-1 items-start gap-2">{row}</div>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                      {hiddenBehind > 0 && (
+                        <div className="mt-2 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                          {t(
+                            `仅显示最近 ${UPSTREAM_COMMIT_LIMIT} 个，还有 ${hiddenBehind} 个未显示（全部差 ${behindCountZh} 个）`,
+                            `Showing latest ${UPSTREAM_COMMIT_LIMIT}; ${hiddenBehind} more not listed (${behindCountEn} behind total)`,
+                          )}
+                        </div>
+                      )}
+                      {behindAtLeast && hiddenBehind === 0 && (
+                        <div className="mt-2 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                          {t('上游只返回最近一页，可能还有更早的新提交。', 'Upstream only returns the latest page; older new commits may exist.')}
+                        </div>
+                      )}
+                    </>
+                  )
+                ) : (
+                  <div className="mt-1.5 break-words text-[13px] leading-relaxed" style={{ color: 'var(--text)' }}>
+                    {commit.message}
+                  </div>
+                )}
                 {status?.checkedAt && (
                   <div className="mt-1.5 text-[11px]" style={{ color: 'var(--faint)' }}>
                     {t(`上次检查：${formatUpstreamDate(status.checkedAt, false)}`, `Last checked: ${formatUpstreamDate(status.checkedAt, true)}`)}
@@ -326,12 +415,12 @@ export const SettingsPanel: React.FC = () => {
             )}
           </div>
 
-          {preview?.ok && !preview.upToDate && ((preview.commits?.length || 0) > 0 || preview.shortstat) && (
+          {preview?.ok && !preview.upToDate && (preview.shortstat || preview.dirty || preview.canFastForward === false) && (
             <div className="wb-inset rounded-xl p-3">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
                 <GitCommitHorizontal className="h-3.5 w-3.5" />
                 <span className="font-medium">
-                  {t(`本次将更新 ${preview.commits?.length || 0} 个提交`, `${preview.commits?.length || 0} commit(s) will be applied`)}
+                  {t(`本次将更新 ${preview.commits?.length || behindCount} 个提交`, `${preview.commits?.length || behindCount} commit(s) will be applied`)}
                 </span>
                 {preview.shortstat && <span style={{ color: 'var(--muted)' }}>{preview.shortstat}</span>}
                 {preview.dirty && (
@@ -341,21 +430,6 @@ export const SettingsPanel: React.FC = () => {
                   <span style={{ color: 'var(--fail)' }}>{t('本地分支与上游分叉，无法快进', 'Local branch diverged; fast-forward unavailable')}</span>
                 )}
               </div>
-              {(preview.commits || []).length > 0 && (
-                <ul className="mt-2 space-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  {(preview.commits || []).slice(0, 5).map((item) => (
-                    <li key={item.short} className="flex items-start gap-2 leading-snug">
-                      <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{item.short}</span>
-                      <span className="min-w-0 break-words">{item.subject}</span>
-                    </li>
-                  ))}
-                  {(preview.commits || []).length > 5 && (
-                    <li className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
-                      {t(`… 还有 ${(preview.commits || []).length - 5} 个提交`, `… and ${(preview.commits || []).length - 5} more`)}
-                    </li>
-                  )}
-                </ul>
-              )}
             </div>
           )}
 

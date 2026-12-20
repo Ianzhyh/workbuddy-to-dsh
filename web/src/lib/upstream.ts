@@ -68,8 +68,25 @@ export interface UpstreamStatus {
   checkedAt: string | null;
   error: string | null;
   commit: UpstreamCommit | null;
+  /** 相对上次基准检测到的全部新提交（最新在前，上游 feed 一页最多 20 条）。 */
+  commits?: UpstreamCommit[];
+  commitsTruncated?: boolean;
   disclaimer: string;
   autoUpdate?: UpstreamAutoUpdate;
+}
+
+/** 弹窗/设置页最多逐条列出多少个提交，超出后只显示总数与剩余数量。 */
+export const UPSTREAM_COMMIT_LIMIT = 10;
+
+/** 把 git 预览结果（short/date/subject）归一成和 UpstreamCommit 同形，便于统一渲染。 */
+export function previewCommitsAsUpstream(preview: UpstreamPreview | null | undefined): UpstreamCommit[] {
+  if (!preview?.ok || preview.upToDate !== false || !Array.isArray(preview.commits)) return [];
+  return preview.commits.map((c) => ({
+    sha: c.short || '',
+    date: c.date || '',
+    message: c.subject || '',
+    url: '',
+  }));
 }
 
 export interface UpstreamPreviewCommit {

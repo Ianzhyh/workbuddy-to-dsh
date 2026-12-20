@@ -161,11 +161,19 @@ export async function previewSelfUpdate(root, { run = spawn, exists = existsSync
   if (!fetched.ok) return { ok: false, supported: true, error: `拉取上游失败：${trim(fetched.stderr || fetched.error) || 'git fetch 失败'}` };
   const remote = await runGit(root, ['rev-parse', 'FETCH_HEAD'], { run });
   if (!remote.ok) return { ok: false, supported: true, error: '无法解析拉取到的上游提交' };
-  const upToDate = remote.stdout === before.stdout;
-  const ancestor = upToDate ? { ok: true } : await runGit(root, ['merge-base', '--is-ancestor', before.stdout, remote.stdout], { run });
+  const same = remote.stdout === before.stdout;
+  // 本地已包含上游（相同，或上游是本地 HEAD 的祖先）：没有落后的提交，无需更新
+  const remoteInLocal = same
+    ? { ok: true }
+    : await runGit(root, ['merge-base', '--is-ancestor', remote.stdout, before.stdout], { run });
+  const upToDate = same || remoteInLocal.ok;
+  const ancestor = upToDate
+    ? { ok: true }
+    : await runGit(root, ['merge-base', '--is-ancestor', before.stdout, remote.stdout], { run });
   let commits = [];
   let shortstat = '';
-  if (!upToDate && ancestor.ok) {
+  if (!upToDate) {
+    // 即使本地分叉（不能快进），也如实列出上游有而本地没有的提交与改动规模
     const log = await runGit(root, ['log', '--format=%h%x09%ad%x09%s', '--date=short', `${before.stdout}..${remote.stdout}`], { run });
     commits = log.ok && log.stdout
       ? log.stdout.split('\n').filter(Boolean).map((line) => {
@@ -181,7 +189,7 @@ export async function previewSelfUpdate(root, { run = spawn, exists = existsSync
     supported: true,
     dirty: Boolean(dirty.stdout),
     upToDate,
-    canFastForward: ancestor.ok,
+    canFastForward: upToDate ? true : ancestor.ok,
     from: before.stdout,
     to: remote.stdout,
     commits,

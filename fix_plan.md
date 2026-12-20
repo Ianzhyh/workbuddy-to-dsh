@@ -461,3 +461,17 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - 新增 UI 回归 `tools/dev/test-settings-check-persistent.mjs`（设置页点击立即检查，等待 3.8 秒后持久提示仍在）：修复前 `等待超时：检查结果显示在持久提示区` 红；`npm run web:build` 后绿（输出 `✓ 3.8 秒后检查结果仍在页面保留：检查完成：当前已是最新版本。`、`✓ 页面无未捕获错误`）。
   - 实测 `node tools/check-upstream.mjs`：1 次请求成功（998ms，exit 2 提示发现 8 个上游新提交，中文说明正常）；网络不可用时超时提示已收敛为「检查更新超时：多次尝试仍连不上 GitHub…稍后重试；本地功能不受影响」。
 - **验证**：`npm run test:lib` **387 通过 / 0 失败**；`npm run test:plugin` **489 通过 / 0 失败 / 1 跳过**；`npm run lint`、`vendor:check`、`check:types` 通过；`dashboard/public/index.html` 与 `dsh-plugin/vendor/dashboard/{public/index.html,upstream-watch.mjs}` 已同步。运行中的旧托盘/控制台进程需重启后才会加载本次修复（本轮未停止用户服务）。 | ✅ 完成 |
+
+## 11. 上游新提交弹窗/设置页：显示真实差额与完整列表（超过上限截断）
+
+- **问题复现**：截图弹窗只显示 1 条提交（`UpstreamUpdateModal` 只渲染 `info.commit`，完全没用 `/api/upstream-commits` 已返回的 `commits` 数组）；设置页 `SettingsPanel` 同样只映射/展示 `commit` 单条。另核对本机：`HEAD=8af0f7e`，`origin/main=d7194317`，`git merge-base --is-ancestor origin/main HEAD` 为真、`git rev-list --count HEAD..origin/main = 0`（本地 49 个提交领先，0 落后），但 `.upstream-state.json` 基准是旧的 `6b990e54`，导致仍误报 8 个「新提交」；`previewSelfUpdate` 对“本地领先”也返回 `upToDate:false` 且 `commits:[]`，所以预览不显示、只剩单条弹窗。
+- **修复**：
+  1. `lib/self-update.mjs` `previewSelfUpdate()`：本地 HEAD 已包含远端（相同或远端是 HEAD 祖先）→ `upToDate:true`、无落后提交；本地与上游分叉仍如实用 `HEAD..FETCH_HEAD` 列出上游领先提交与 `shortstat`，只把 `canFastForward` 标 false（不再因分叉把列表吞成空）。
+  2. `web/src/lib/upstream.ts`：`UpstreamStatus` 增加 `commits` / `commitsTruncated`；新增 `UPSTREAM_COMMIT_LIMIT = 10` 与预览提交归一化函数。
+  3. `UpstreamUpdateModal.tsx`：标题/正文显示「发现 N 个新提交」（上游只返回一页时显示「至少 N 个」）；逐条列出提交（最多 10 条，超出显示「仅显示最近 10 个，还有 X 个未显示（共 N 个）」）；若预览确认本地已包含上游最新提交，标题改为「已包含上游最新提交」、说明落后 0 个、不再展示一键更新，并自动 POST `/api/upstream-commits/ack` 推进检测基准（弹窗仍留在屏幕上等点「知道了」，不自动消失）。
+  4. `SettingsPanel.tsx`：保存/展示 `commits` 与 `commitsTruncated`；状态卡明确显示「上游比本地多 N 个提交（落后 N 个）」（本地已包含时显示落后 0 个）并列出提交（同样上限 10 条，超出显示未显示数量与总差额）；检查成功的持久 `settingsUpdateNote` 在预览返回后更新为精确差额（不随 3.2s 轻提示消失）。
+- **补充说明（“怎么没几秒就消失了”）**：上一轮 22:05 提交 `8af0f7e` 已把托盘进度/更新结果改为持久弹窗、设置页结果改为持久 `settingsUpdateNote`；但本机仍在运行 21:54 启动的旧控制台/托盘进程（`dashboard server.mjs` PID 17168、`tray-manager.ps1` PID 30644，早于修复提交），旧进程内存里仍是旧逻辑，需要重启后生效。本轮新弹窗/新结果本身都不自动关闭，只有点关闭/知道了/稍后再说才消失。
+- **先红后绿**：
+  - `lib/self-update.test.mjs` 新增「本地领先…分叉时仍列出上游领先提交」：改前 `upToDate` 为 false 红；改后 8/8 通过。
+  - 新增 UI 回归 `tools/dev/test-upstream-commit-list.mjs`：改前等待“标题显示 12 个提交”超时红；改后全通过——标题 `发现 12 个新提交`、弹窗内 10 条 `data-upstream-commit`、提示 `还有 2 个未显示`、本地已包含时显示 `本地已包含上游最新提交` 且不误报、设置页显示 `12 个提交（落后 12 个）`。
+  - `tools/dev/test-settings-check-persistent.mjs` 仍通过；`npm run web:build` 同步 `dashboard/public/index.html` 与 vendor。 | ✅ 完成 |

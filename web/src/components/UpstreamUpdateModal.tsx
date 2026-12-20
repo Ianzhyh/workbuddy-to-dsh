@@ -4,11 +4,13 @@ import { api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import {
   UPDATE_STAGE_LABELS,
+  UPSTREAM_COMMIT_LIMIT,
   UPSTREAM_NOTIFY_EVENT,
   applyUpstreamUpdate,
   fetchUpstreamPreview,
   formatUpstreamDate,
   getUpstreamNotify,
+  previewCommitsAsUpstream,
   syncUpstreamNotifyFromServer,
   type UpdateJob,
   type UpstreamPreview,
@@ -68,6 +70,8 @@ export const UpstreamUpdateModal: React.FC = () => {
       checkedAt: r.checkedAt || null,
       error: null,
       commit: r.commit,
+      commits: Array.isArray(r.commits) ? r.commits : [],
+      commitsTruncated: r.commitsTruncated === true,
       disclaimer: r.disclaimer || '',
       autoUpdate: r.autoUpdate,
     });
@@ -112,6 +116,16 @@ export const UpstreamUpdateModal: React.FC = () => {
     return () => { alive = false; };
   }, [infoSha]);
 
+  /*
+   * 本地 HEAD 已经包含上游最新提交（例如本地做过提交、或上次更新后基准没刷新）：
+   * 静默把服务端检测基准推进到最新，避免下次自动检查又误报「发现新提交」。
+   */
+  const localContainsUpstream = preview?.ok === true && preview.upToDate === true;
+  useEffect(() => {
+    if (!localContainsUpstream || !info?.commit) return;
+    void api('/api/upstream-commits/ack', { method: 'POST', timeoutMs: 5000 }).catch(() => {});
+  }, [localContainsUpstream, infoSha]);
+
   // Esc 关闭（更新进行中不允许误关）
   useEffect(() => {
     if (!info) return undefined;
@@ -129,6 +143,25 @@ export const UpstreamUpdateModal: React.FC = () => {
   const c = info.commit;
   const sha = (c.sha || '').slice(0, 8);
   const canUpdate = info.autoUpdate ? info.autoUpdate.supported !== false : false;
+  const statusCommits = Array.isArray(info.commits) && info.commits.length > 0 ? info.commits : [c];
+  const previewList = previewCommitsAsUpstream(preview);
+  const usingPreview = previewList.length > 0;
+  const allCommits = usingPreview ? previewList : statusCommits;
+  const totalCommits = allCommits.length;
+  const atLeast = !usingPreview && info.commitsTruncated === true;
+  const countZh = atLeast ? `至少 ${totalCommits}` : `${totalCommits}`;
+  const countEn = atLeast ? `at least ${totalCommits}` : `${totalCommits}`;
+  const visibleCommits = (localContainsUpstream ? [c] : allCommits).slice(0, UPSTREAM_COMMIT_LIMIT);
+  const hiddenCommits = Math.max(0, totalCommits - UPSTREAM_COMMIT_LIMIT);
+  const titleText = localContainsUpstream
+    ? t('已包含上游最新提交', 'Latest upstream already included')
+    : t(`发现 ${countZh} 个新提交`, `${countEn} new upstream commit(s)`);
+  const introText = localContainsUpstream
+    ? t('本地已包含上游最新提交：本地版本已经包含仓库 main 的最新提交，无需更新；已把提醒基准推进到最新，之后不再重复提醒。', 'Local already includes the latest upstream commit on main. No update is needed; the update baseline was advanced so this will not be reported again.')
+    : t(
+      `仓库 main 比本地多 ${countZh} 个提交，可一键在后台更新并自动重启，也可以先看提交内容。`,
+      `main is ahead by ${countEn} commit(s). Update in the background with auto-restart, or review the commits first.`,
+    );
 
   const dismiss = () => {
     writeDismissed(c.sha || '');
@@ -201,7 +234,7 @@ export const UpstreamUpdateModal: React.FC = () => {
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="wb-upstream-title" className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text)' }}>
-                {t('发现新的提交', 'New upstream commits')}
+                {titleText}
               </h2>
               <span
                 className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
@@ -211,7 +244,7 @@ export const UpstreamUpdateModal: React.FC = () => {
               </span>
             </div>
             <p className="mt-0.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
-              {t('仓库 main 有新提交，可一键在后台更新并自动重启，也可以先看提交内容。', 'main has new commits. Update in the background with auto-restart, or review the commit first.')}
+              {introText}
             </p>
           </div>
           <button
@@ -230,19 +263,60 @@ export const UpstreamUpdateModal: React.FC = () => {
         <div className="wb-inset mt-4 rounded-xl p-3.5">
           <div className="mono flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]" style={{ color: 'var(--muted)' }}>
             <GitCommitHorizontal className="h-3.5 w-3.5" />
-            {sha && <span style={{ color: 'var(--text-secondary)' }}>{sha}</span>}
-            {c.date && <span>{formatUpstreamDate(c.date, en)}</span>}
+            {localContainsUpstream ? (
+              <>
+                {sha && <span style={{ color: 'var(--text-secondary)' }}>{sha}</span>}
+                {c.date && <span>{formatUpstreamDate(c.date, en)}</span>}
+              </>
+            ) : (
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {t(`共 ${countZh} 个新提交`, `${countEn} new commit(s)`)}
+              </span>
+            )}
           </div>
-          <div className="mt-1.5 break-words text-[13px] leading-relaxed" style={{ color: 'var(--text)' }}>
-            {c.message}
-          </div>
+          <ul className="mt-2.5 space-y-2 text-[12.5px] leading-snug" style={{ color: 'var(--text)' }}>
+            {visibleCommits.map((item) => {
+              const short = (item.sha || '').slice(0, 7);
+              const body = (
+                <>
+                  <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{short}</span>
+                  {item.date && <span className="mono shrink-0 text-[10.5px]" style={{ color: 'var(--muted)' }}>{formatUpstreamDate(item.date, en) || item.date}</span>}
+                  <span className="min-w-0 break-words">{item.message || '（无提交说明）'}</span>
+                </>
+              );
+              return (
+                <li key={item.sha || `${short}-${item.message}`} data-upstream-commit className="flex items-start gap-2">
+                  {item.url ? (
+                    <a href={item.url} target="_blank" rel="noopener noreferrer" className="flex min-w-0 flex-1 items-start gap-2 hover:underline">
+                      {body}
+                    </a>
+                  ) : (
+                    <div className="flex min-w-0 flex-1 items-start gap-2">{body}</div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {!localContainsUpstream && hiddenCommits > 0 && (
+            <div className="mt-2.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              {t(
+                `仅显示最近 ${UPSTREAM_COMMIT_LIMIT} 个，还有 ${hiddenCommits} 个未显示（共 ${countZh} 个）`,
+                `Showing latest ${UPSTREAM_COMMIT_LIMIT}; ${hiddenCommits} more not listed (${countEn} total)`,
+              )}
+            </div>
+          )}
+          {!localContainsUpstream && atLeast && hiddenCommits === 0 && (
+            <div className="mt-2.5 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              {t('上游只返回最近一页，可能还有更早的新提交。', 'Upstream only returns the latest page; older new commits may exist.')}
+            </div>
+          )}
         </div>
 
-        {preview?.ok && !preview.upToDate && ((preview.commits?.length || 0) > 0 || preview.shortstat) && (
+        {preview?.ok && !preview.upToDate && (preview.shortstat || preview.dirty || preview.canFastForward === false) && (
           <div className="wb-inset mt-3 rounded-xl p-3">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
               <span className="font-medium">
-                {t(`本次将更新 ${preview.commits?.length || 0} 个提交`, `${preview.commits?.length || 0} commit(s) will be applied`)}
+                {t(`本次将更新 ${preview.commits?.length || totalCommits} 个提交`, `${preview.commits?.length || totalCommits} commit(s) will be applied`)}
               </span>
               {preview.shortstat && <span style={{ color: 'var(--muted)' }}>{preview.shortstat}</span>}
               {preview.dirty && (
@@ -252,21 +326,6 @@ export const UpstreamUpdateModal: React.FC = () => {
                 <span style={{ color: 'var(--fail)' }}>{t('本地分支与上游分叉，无法快进', 'Local branch diverged; fast-forward unavailable')}</span>
               )}
             </div>
-            {(preview.commits || []).length > 0 && (
-              <ul className="mt-2 space-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                {(preview.commits || []).slice(0, 5).map((item) => (
-                  <li key={item.short} className="flex items-start gap-2 leading-snug">
-                    <span className="mono shrink-0 text-[11px]" style={{ color: 'var(--primary-text)' }}>{item.short}</span>
-                    <span className="min-w-0 break-words">{item.subject}</span>
-                  </li>
-                ))}
-                {(preview.commits || []).length > 5 && (
-                  <li className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
-                    {t(`… 还有 ${(preview.commits || []).length - 5} 个提交`, `… and ${(preview.commits || []).length - 5} more`)}
-                  </li>
-                )}
-              </ul>
-            )}
           </div>
         )}
 
@@ -302,23 +361,31 @@ export const UpstreamUpdateModal: React.FC = () => {
         )}
 
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-          <button type="button" className="wb-btn wb-btn-ghost wb-btn-sm" disabled={updating} onClick={dismiss}>
-            {t('稍后再说', 'Later')}
-          </button>
-          <button type="button" className="wb-btn wb-btn-sm" disabled={updating} onClick={openCommit}>
-            <ExternalLink className="h-3.5 w-3.5" />
-            {t('查看提交', 'View commit')}
-          </button>
-          <button
-            type="button"
-            className="wb-btn wb-btn-primary wb-btn-sm"
-            disabled={updating || !canUpdate}
-            title={!canUpdate ? info.autoUpdate?.reason : undefined}
-            onClick={() => void doUpdate()}
-          >
-            {updating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowDownToLine className="h-3.5 w-3.5" />}
-            {updating ? t('正在后台更新…', 'Updating…') : t('一键更新', 'Update now')}
-          </button>
+          {localContainsUpstream ? (
+            <button type="button" className="wb-btn wb-btn-primary wb-btn-sm" onClick={dismiss}>
+              {t('知道了', 'Got it')}
+            </button>
+          ) : (
+            <>
+              <button type="button" className="wb-btn wb-btn-ghost wb-btn-sm" disabled={updating} onClick={dismiss}>
+                {t('稍后再说', 'Later')}
+              </button>
+              <button type="button" className="wb-btn wb-btn-sm" disabled={updating} onClick={openCommit}>
+                <ExternalLink className="h-3.5 w-3.5" />
+                {t('查看提交', 'View commit')}
+              </button>
+              <button
+                type="button"
+                className="wb-btn wb-btn-primary wb-btn-sm"
+                disabled={updating || !canUpdate}
+                title={!canUpdate ? info.autoUpdate?.reason : undefined}
+                onClick={() => void doUpdate()}
+              >
+                {updating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowDownToLine className="h-3.5 w-3.5" />}
+                {updating ? t('正在后台更新…', 'Updating…') : t('一键更新', 'Update now')}
+              </button>
+            </>
+          )}
         </div>
         {updating && (
           <div className="mt-3">
