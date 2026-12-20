@@ -33,10 +33,6 @@ export const SEARCH_CHANNEL_DEEPSEEK = 'deepseek-official';
 export const SEARCH_CHANNEL_EXTERNAL = 'external';
 export const SEARCH_CHANNEL_UNKNOWN = 'unknown';
 
-/** 面板「切到 X」用的稳定值（与上面的通道一一对应，只有一个方向是 external 之外）。 */
-export const SEARCH_SWITCH_TARGET_BRIDGE = 'bridge';
-export const SEARCH_SWITCH_TARGET_DEEPSEEK = 'deepseek-official';
-
 /**
  * @param {object} deps
  * @param {{ update: (ns: string, patch: object) => Promise<void>, get?: (ns: string) => unknown }} deps.settings
@@ -569,27 +565,6 @@ export async function switchWorkBuddyWebSearchToDeepSeek({
     endpoint: '',
     previousEndpoint: endpointBefore,
   };
-}
-
-/**
- * 把网页搜索切到本地桥（面板「切到 WorkBuddy」的**手动**入口）。
- *
- * `configureWorkBuddyWebSearch` 只负责写配置；它不知道桥是否在跑、令牌对不对，
- * 也不负责自检。面板按钮需要"点一下就成"的语义，所以把**前置检查**放在这里：
- * 桥没在跑就明确说"先启动桥"，而不是写一份注定 401 的配置再让用户猜。
- *
- * 之所以不把这段塞进 `configureWorkBuddyWebSearch`：自动接入那条路已经在
- * `enableWebSearch()` 里做过同样的检查，且它的错误文案要按"自动/手动"区分。
- *
- * @returns {Promise<{ baseURL: string, provider: string, apiKeyRef: string }>}
- */
-export async function switchWorkBuddyWebSearchToBridge({
-  settings,
-  credentials,
-  baseURL,
-  token,
-} = {}) {
-  return configureWorkBuddyWebSearch({ settings, credentials, baseURL, token });
 }
 
 /**

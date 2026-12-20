@@ -10,7 +10,6 @@
  * 提交是计费动作：本地校验宁可 400，也不把「图片没带上」的请求当文生图提交。
  */
 import {
-  MAX_MEDIA_WAIT_MS,
   MioraMediaError,
   SUBMIT_TIMEOUT_MS,
   assertInlineInputBudget,
@@ -32,9 +31,6 @@ import {
 export const IMAGE_GENERATE_PATH = '/api/ai/workbuddy-proxy/image/generate/submit';
 export const IMAGE_EDIT_PATH = '/api/ai/workbuddy-proxy/image/edit/submit';
 export const IMAGE_QUERY_PATH = '/api/ai/workbuddy-proxy/image/query-task';
-
-/** 图片查询的长轮询上限（与视频一致：60 秒 / 2 秒间隔）。 */
-export const MAX_IMAGE_WAIT_MS = MAX_MEDIA_WAIT_MS;
 
 // 官方 miora MCP 的 MAX_IMAGE_BYTES：图片输入单张 20 MB（视频帧是 10 MB）。
 const IMAGE_INPUT_MAX_BYTES = 20 * 1024 * 1024;

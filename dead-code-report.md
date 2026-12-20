@@ -1,6 +1,6 @@
 # 死代码候选清单（自动扫描，供人工确认）
 
-生成时间：2026-12-20T02:24:38.083Z
+生成时间：2026-12-20T02:25:19.256Z
 扫描范围：494 个受版本控制文件（排除 dsh-plugin/vendor/、dashboard/public/、web/dist/、web/node_modules/、node_modules/、.git/）；代码文件 357 个。
 
 > 限制：文本/标识符级扫描。动态字符串拼接、反射调用、外部运行时按约定消费（非包入口）可能误报。
@@ -9,7 +9,7 @@
 ## 汇总
 
 - deadFiles: 0
-- unusedExports: 9
+- unusedExports: 0
 - internalOnlyExports: 57
 - testOrDocOnlyExports: 117
 - duplicateExportNames: 64
@@ -25,24 +25,16 @@
 
 ## 2. 完全无引用导出
 
-- `bridge/miora-image.mjs:37` `MAX_IMAGE_WAIT_MS`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/consoleApi.mjs:187` `summarizeProbeResults`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/consoleApi.mjs:198` `probeRowsFor`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/import/scan-cache.mjs:29` `scanCacheFile`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/web-search-config.mjs:37` `SEARCH_SWITCH_TARGET_BRIDGE`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/web-search-config.mjs:38` `SEARCH_SWITCH_TARGET_DEEPSEEK`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/web-search-config.mjs:586` `switchWorkBuddyWebSearchToBridge`（decl）— 声明外 0 次引用
-- `dsh-plugin/lib/workbuddy-accounts.mjs:96` `attachNicknames`（decl）— 声明外 0 次引用
-- `lib/client-connect.mjs:2570` `fileSize`（decl）— 声明外 0 次引用
+（无）
 
 ## 3. 仅文件内使用的导出（可去掉 export 关键字，不能直接删实现）
 
 - `bridge/busy.mjs:38` `BUSY_LEVELS` — 同文件引用 1 次（same: L118），无外部引用
 - `bridge/busy.mjs:51` `BUSY_BATCH_SIZE` — 同文件引用 2 次（same: L150, L152），无外部引用
 - `bridge/busy.mjs:197` `busySymbol` — 同文件引用 1 次（same: L222），无外部引用
-- `bridge/miora-image.mjs:32` `IMAGE_GENERATE_PATH` — 同文件引用 1 次（same: L192），无外部引用
-- `bridge/miora-image.mjs:33` `IMAGE_EDIT_PATH` — 同文件引用 1 次（same: L192），无外部引用
-- `bridge/miora-image.mjs:34` `IMAGE_QUERY_PATH` — 同文件引用 1 次（same: L254），无外部引用
+- `bridge/miora-image.mjs:31` `IMAGE_GENERATE_PATH` — 同文件引用 1 次（same: L188），无外部引用
+- `bridge/miora-image.mjs:32` `IMAGE_EDIT_PATH` — 同文件引用 1 次（same: L188），无外部引用
+- `bridge/miora-image.mjs:33` `IMAGE_QUERY_PATH` — 同文件引用 1 次（same: L250），无外部引用
 - `bridge/miora-media-core.mjs:30` `DEFAULT_INPUT_MAX_BYTES` — 同文件引用 1 次（same: L508），无外部引用
 - `bridge/miora-media-core.mjs:35` `QUERY_TIMEOUT_MS` — 同文件引用 1 次（same: L848），无外部引用
 - `bridge/miora-media-core.mjs:414` `publicHttpsUrl` — 同文件引用 4 次（same: L165, L362, L421），无外部引用
@@ -67,8 +59,8 @@
 - `dsh-plugin/lib/native-import.mjs:192` `createNativeWriter` — 同文件引用 1 次（same: L402），无外部引用
 - `dsh-plugin/lib/plugin-update.mjs:51` `defaultUpdateStateDir` — 同文件引用 1 次（same: L506），无外部引用
 - `dsh-plugin/lib/release-update.mjs:167` `fetchReleaseFeed` — 同文件引用 1 次（same: L224），无外部引用
-- `dsh-plugin/lib/web-search-config.mjs:13` `WEB_SEARCH_ENTRY_ID` — 同文件引用 12 次（same: L92, L147, L162），无外部引用
-- `dsh-plugin/lib/web-search-config.mjs:14` `WEB_ENTRY_ID` — 同文件引用 10 次（same: L80, L148, L163），无外部引用
+- `dsh-plugin/lib/web-search-config.mjs:13` `WEB_SEARCH_ENTRY_ID` — 同文件引用 12 次（same: L88, L143, L158），无外部引用
+- `dsh-plugin/lib/web-search-config.mjs:14` `WEB_ENTRY_ID` — 同文件引用 10 次（same: L76, L144, L159），无外部引用
 - `lib/autostart.mjs:18` `AUTOSTART_RUN_KEY` — 同文件引用 3 次（same: L40, L45, L50），无外部引用
 - `lib/client-connect.mjs:250` `clientPathSource` — 同文件引用 2 次（same: L1623, L1649），无外部引用
 - `lib/client-connect.mjs:262` `clientInstalled` — 同文件引用 2 次（same: L1600, L1648），无外部引用
@@ -102,7 +94,7 @@
 - [仅测试引用] `bridge/busy.mjs:150` `batchModelIds` — same: L286; test: bridge/busy.test.mjs:66, bridge/busy.test.mjs:74, bridge/busy.test.mjs:76, bridge/busy.test.mjs:77
 - [仅测试引用] `bridge/busy.mjs:220` `busyDisplaySuffix` — test: bridge/busy.test.mjs:95, bridge/busy.test.mjs:96, bridge/busy.test.mjs:97, bridge/busy.test.mjs:98
 - [仅测试引用] `bridge/busy.mjs:247` `attachBusyLevels` — test: bridge/busy.test.mjs:109, bridge/busy.test.mjs:112
-- [仅测试引用] `bridge/miora-image.mjs:117` `buildImageSubmitBody` — same: L187; test: bridge/miora-image.test.mjs:9, bridge/miora-image.test.mjs:63, bridge/miora-image.test.mjs:77, bridge/miora-image.test.mjs:90, bridge/miora-image.test.mjs:97
+- [仅测试引用] `bridge/miora-image.mjs:113` `buildImageSubmitBody` — same: L183; test: bridge/miora-image.test.mjs:9, bridge/miora-image.test.mjs:63, bridge/miora-image.test.mjs:77, bridge/miora-image.test.mjs:90, bridge/miora-image.test.mjs:97
 - [仅测试引用] `bridge/miora-media-core.mjs:109` `normalizeMediaStatus` — same: L139, L143, L149; test: bridge/miora-video.test.mjs:623
 - [仅测试引用] `bridge/miora-video.mjs:165` `buildVideoSubmitBody` — same: L269; test: bridge/miora-video.test.mjs:9, bridge/miora-video.test.mjs:34, bridge/miora-video.test.mjs:50, bridge/miora-video.test.mjs:62, bridge/miora-video.test.mjs:68
 - [仅测试引用] `bridge/miora-video.mjs:342` `normalizeVideoStatus` — same: L345; test: bridge/miora-video.test.mjs:10, bridge/miora-video.test.mjs:112, bridge/miora-video.test.mjs:113, bridge/miora-video.test.mjs:114, bridge/miora-video.test.mjs:115
@@ -120,7 +112,7 @@
 - [仅测试引用] `dsh-plugin/lib/bridge.mjs:40` `BRIDGE_LOG_MAX_BYTES` — same: L16; test: dsh-plugin/tests/log-rotation.test.mjs:13, dsh-plugin/tests/log-rotation.test.mjs:19, dsh-plugin/tests/log-rotation.test.mjs:24, dsh-plugin/tests/log-rotation.test.mjs:45, dsh-plugin/tests/log-rotation.test.mjs:47
 - [仅测试引用] `dsh-plugin/lib/console.mjs:41` `CONSOLE_READ_CAP` — same: L243, L255; test: dsh-plugin/tests/plugin.test.mjs:1354, dsh-plugin/tests/plugin.test.mjs:1360, dsh-plugin/tests/plugin.test.mjs:1375, dsh-plugin/tests/plugin.test.mjs:1387, dsh-plugin/tests/plugin.test.mjs:1388
 - [仅测试引用] `dsh-plugin/lib/console.mjs:53` `consoleBuildHash` — same: L179; test: dsh-plugin/tests/plugin.test.mjs:1292, dsh-plugin/tests/plugin.test.mjs:1299
-- [仅测试引用] `dsh-plugin/lib/import/scan-cache.mjs:58` `persistScanCache` — same: L81; test: dsh-plugin/tests/import-scan-cache.test.mjs:22
+- [仅测试引用] `dsh-plugin/lib/import/scan-cache.mjs:53` `persistScanCache` — same: L76; test: dsh-plugin/tests/import-scan-cache.test.mjs:22
 - [仅测试引用] `dsh-plugin/lib/legacy.mjs:45` `locateProviderBlock` — same: L135, L173; test: dsh-plugin/tests/plugin.test.mjs:14, dsh-plugin/tests/plugin.test.mjs:279, dsh-plugin/tests/plugin.test.mjs:280, dsh-plugin/tests/plugin.test.mjs:298, dsh-plugin/tests/plugin.test.mjs:300
 - [仅测试引用] `dsh-plugin/lib/legacy.mjs:167` `detectInFile` — same: L189, L235; test: dsh-plugin/tests/plugin.test.mjs:14, dsh-plugin/tests/plugin.test.mjs:346
 - [仅测试引用] `dsh-plugin/lib/media-file.mjs:34` `DEFAULT_MAX_DOWNLOAD_BYTES` — same: L272; test: dsh-plugin/tests/media-file.test.mjs:15, dsh-plugin/tests/media-file.test.mjs:148, dsh-plugin/tests/media-file.test.mjs:475
@@ -142,12 +134,12 @@
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:47` `compareVersions` — same: L77; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1513, dsh-plugin/tests/plugin.test.mjs:1514, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:18
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:61` `parseReleaseFeed` — same: L234; test: dsh-plugin/tests/plugin.test.mjs:1502, dsh-plugin/tests/plugin.test.mjs:1506, dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:25, dsh-plugin/tests/release-update.test.mjs:26
 - [仅测试引用] `dsh-plugin/lib/release-update.mjs:213` `resetReleaseCache` — test: dsh-plugin/tests/release-update.test.mjs:4, dsh-plugin/tests/release-update.test.mjs:45, dsh-plugin/tests/release-update.test.mjs:70
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:15` `SEARCH_KEY_REF` — same: L63, L85, L97; test: dsh-plugin/tests/web-search-auto-apply.test.mjs:19, dsh-plugin/tests/web-search-auto-apply.test.mjs:208, dsh-plugin/tests/web-search-auto-apply.test.mjs:210, dsh-plugin/tests/web-search-auto-apply.test.mjs:238, dsh-plugin/tests/web-search-auto-apply.test.mjs:303
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:32` `SEARCH_CHANNEL_DEEPSEEK` — same: L785; test: dsh-plugin/tests/web-search-switch.test.mjs:35, dsh-plugin/tests/web-search-switch.test.mjs:111, dsh-plugin/tests/web-search-switch.test.mjs:119
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:33` `SEARCH_CHANNEL_EXTERNAL` — same: L767, L778; test: dsh-plugin/tests/web-search-switch.test.mjs:36, dsh-plugin/tests/web-search-switch.test.mjs:127, dsh-plugin/tests/web-search-switch.test.mjs:136, dsh-plugin/tests/web-search-switch.test.mjs:416
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:34` `SEARCH_CHANNEL_UNKNOWN` — same: L746; test: dsh-plugin/tests/web-search-switch.test.mjs:37, dsh-plugin/tests/web-search-switch.test.mjs:141
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:248` `isBridgeSearchEndpoint` — same: L276, L301, L497; test: dsh-plugin/tests/web-search-auto.test.mjs:6, dsh-plugin/tests/web-search-auto.test.mjs:17, dsh-plugin/tests/web-search-auto.test.mjs:18, dsh-plugin/tests/web-search-auto.test.mjs:19, dsh-plugin/tests/web-search-auto.test.mjs:21
-- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:437` `readWebSearchUserLayers` — same: L668; test: dsh-plugin/tests/web-search-auto.test.mjs:9, dsh-plugin/tests/web-search-auto.test.mjs:212, dsh-plugin/tests/web-search-auto.test.mjs:213, dsh-plugin/tests/web-search-auto.test.mjs:214, dsh-plugin/tests/web-search-config.test.mjs:12
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:15` `SEARCH_KEY_REF` — same: L59, L81, L93; test: dsh-plugin/tests/web-search-auto-apply.test.mjs:19, dsh-plugin/tests/web-search-auto-apply.test.mjs:208, dsh-plugin/tests/web-search-auto-apply.test.mjs:210, dsh-plugin/tests/web-search-auto-apply.test.mjs:238, dsh-plugin/tests/web-search-auto-apply.test.mjs:303
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:32` `SEARCH_CHANNEL_DEEPSEEK` — same: L760; test: dsh-plugin/tests/web-search-switch.test.mjs:35, dsh-plugin/tests/web-search-switch.test.mjs:111, dsh-plugin/tests/web-search-switch.test.mjs:119
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:33` `SEARCH_CHANNEL_EXTERNAL` — same: L742, L753; test: dsh-plugin/tests/web-search-switch.test.mjs:36, dsh-plugin/tests/web-search-switch.test.mjs:127, dsh-plugin/tests/web-search-switch.test.mjs:136, dsh-plugin/tests/web-search-switch.test.mjs:416
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:34` `SEARCH_CHANNEL_UNKNOWN` — same: L721; test: dsh-plugin/tests/web-search-switch.test.mjs:37, dsh-plugin/tests/web-search-switch.test.mjs:141
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:244` `isBridgeSearchEndpoint` — same: L272, L297, L493; test: dsh-plugin/tests/web-search-auto.test.mjs:6, dsh-plugin/tests/web-search-auto.test.mjs:17, dsh-plugin/tests/web-search-auto.test.mjs:18, dsh-plugin/tests/web-search-auto.test.mjs:19, dsh-plugin/tests/web-search-auto.test.mjs:21
+- [仅测试引用] `dsh-plugin/lib/web-search-config.mjs:433` `readWebSearchUserLayers` — same: L643; test: dsh-plugin/tests/web-search-auto.test.mjs:9, dsh-plugin/tests/web-search-auto.test.mjs:212, dsh-plugin/tests/web-search-auto.test.mjs:213, dsh-plugin/tests/web-search-auto.test.mjs:214, dsh-plugin/tests/web-search-config.test.mjs:12
 - [仅测试引用] `lib/account-health.mjs:16` `MODEL_BUSY_COOLDOWN_MS` — same: L100, L161, L176; test: lib/account-health.test.mjs:9, lib/account-health.test.mjs:36, lib/account-health.test.mjs:64, lib/account-health.test.mjs:65
 - [仅测试引用] `lib/account-health.mjs:17` `TRANSPORT_COOLDOWN_MS` — same: L108, L109, L111; test: lib/account-health.test.mjs:9, lib/account-health.test.mjs:66, lib/account-health.test.mjs:67, lib/account-health.test.mjs:68, lib/account-health.test.mjs:69
 - [仅测试引用] `lib/account-health.mjs:19` `CONCLUSIVE` — same: L140, L142, L173; test: lib/account-health.test.mjs:9, lib/account-health.test.mjs:135, lib/account-health.test.mjs:137
@@ -165,9 +157,9 @@
 - [仅测试引用] `lib/client-connect.mjs:1645` `listClients` — test: lib/client-connect.test.mjs:40
 - [仅测试引用] `lib/client-connect.mjs:1675` `catalogCachePath` — same: L1681, L1688; test: lib/client-connect.test.mjs:41, lib/client-connect.test.mjs:2128
 - [仅测试引用] `lib/client-connect.mjs:1857` `defaultModelFor` — same: L1927; test: lib/client-connect.test.mjs:38, lib/client-connect.test.mjs:1080, lib/client-connect.test.mjs:1082, lib/client-connect.test.mjs:1083, lib/client-connect.test.mjs:1084
-- [仅测试引用] `lib/client-connect.mjs:2661` `clientMode` — same: L1594, L2364, L2385; test: lib/client-connect.test.mjs:42, lib/client-connect.test.mjs:1918, lib/client-connect.test.mjs:1922, lib/client-connect.test.mjs:1931, lib/client-connect.test.mjs:1949
-- [仅测试引用] `lib/client-connect.mjs:2697` `currentModelFor` — same: L2232, L2730; test: lib/client-connect.test.mjs:39, lib/client-connect.test.mjs:1117, lib/client-connect.test.mjs:1126, lib/client-connect.test.mjs:1127, lib/client-connect.test.mjs:1129
-- [仅测试引用] `lib/client-connect.mjs:2743` `currentModelsFor` — same: L2778; test: lib/client-connect.test.mjs:39, lib/client-connect.test.mjs:2243, lib/client-connect.test.mjs:2250, lib/client-connect.test.mjs:2261, lib/client-connect.test.mjs:2262
+- [仅测试引用] `lib/client-connect.mjs:2652` `clientMode` — same: L1594, L2364, L2385; test: lib/client-connect.test.mjs:42, lib/client-connect.test.mjs:1918, lib/client-connect.test.mjs:1922, lib/client-connect.test.mjs:1931, lib/client-connect.test.mjs:1949
+- [仅测试引用] `lib/client-connect.mjs:2688` `currentModelFor` — same: L2232, L2721; test: lib/client-connect.test.mjs:39, lib/client-connect.test.mjs:1117, lib/client-connect.test.mjs:1126, lib/client-connect.test.mjs:1127, lib/client-connect.test.mjs:1129
+- [仅测试引用] `lib/client-connect.mjs:2734` `currentModelsFor` — same: L2769; test: lib/client-connect.test.mjs:39, lib/client-connect.test.mjs:2243, lib/client-connect.test.mjs:2250, lib/client-connect.test.mjs:2261, lib/client-connect.test.mjs:2262
 - [仅测试引用] `lib/desktop-safe-switch.mjs:68` `normalizeEdition` — same: L77, L139, L158; test: lib/desktop-safe-switch.test.mjs:11, lib/desktop-safe-switch.test.mjs:25, lib/desktop-safe-switch.test.mjs:26, lib/desktop-safe-switch.test.mjs:27, lib/desktop-safe-switch.test.mjs:28
 - [仅测试引用] `lib/desktop-safe-switch.mjs:76` `resolveEditionActiveAuthFile` — same: L320, L320, L390; test: lib/desktop-safe-switch.test.mjs:49, lib/desktop-safe-switch.test.mjs:91, lib/desktop-safe-switch.test.mjs:126, lib/desktop-safe-switch.test.mjs:146
 - [仅测试引用] `lib/desktop-safe-switch.mjs:138` `resolveEditionLauncherExe` — same: L321, L321, L391; test: lib/desktop-safe-switch.test.mjs:50, lib/desktop-safe-switch.test.mjs:92, lib/desktop-safe-switch.test.mjs:127

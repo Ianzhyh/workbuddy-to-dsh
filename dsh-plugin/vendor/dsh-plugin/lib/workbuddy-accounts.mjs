@@ -86,14 +86,3 @@ export function readAccountNicknames() {
   }
   return out;
 }
-
-/**
- * 把昵称挂到会话列表上。
- *
- * @param {Array<object>} list listWorkBuddySessions 的结果
- * @returns {Array<object>} 每项多一个 `nickname` 字段
- */
-export function attachNicknames(list) {
-  const names = readAccountNicknames();
-  return list.map((s) => ({ ...s, nickname: names.get(s.userId) || '' }));
-}

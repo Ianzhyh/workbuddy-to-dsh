@@ -25,11 +25,6 @@ const CACHE_FILE = (() => {
 let persistTimer = null;
 let pendingMap = null;
 
-/** 当前进程使用的缓存文件路径（'' = 不落盘）。 */
-export function scanCacheFile() {
-  return CACHE_FILE;
-}
-
 /**
  * 首次盘点前把上次进程的摘要缓存读回内存（损坏/缺文件一律当空）。
  * 只保留仍然存在的文件，按上限截断。

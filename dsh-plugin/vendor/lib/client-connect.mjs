@@ -2566,15 +2566,6 @@ function undoClientLocked(client, opts = {}) {
   };
 }
 
-/** 文件大小（给界面显示"原来多大"），失败返回 null。 */
-export function fileSize(path) {
-  try {
-    return statSync(path).size;
-  } catch {
-    return null;
-  }
-}
-
 /** 从**配置文件里**把模型读回来（用于验证时发真实模型，而不是一个硬编码别名）。 */
 function readModelFromConfig(client) {
   const text = readText(clientPath(client));

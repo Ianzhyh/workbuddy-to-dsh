@@ -19,8 +19,6 @@
  * 透传只对**白名单**开放：不做任意路径代理，免得把控制台的静态资源、调试接口
  * 一起暴露出去。
  */
-import { toDirectory } from './models.mjs';
-
 /** 允许透传的控制台接口 → 允许的方法。 */
 export const CONSOLE_API_ALLOWLIST = {
   '/overview': ['GET'],
@@ -181,20 +179,4 @@ export function createConsoleApiHandler({ consoleSupervisor, log = () => {}, onU
       res.off('close', onClose);
     }
   };
-}
-
-/** 控制台体检结果（.state.json 的 probe）→ 页面用的形状。仅供测试与文档参考。 */
-export function summarizeProbeResults(probe) {
-  const results = probe && typeof probe === 'object' && probe.results && typeof probe.results === 'object' ? probe.results : {};
-  return {
-    updatedAt: Number(probe?.updatedAt) || null,
-    lastRun: probe?.lastRun || null,
-    results,
-    count: Object.keys(results).length,
-  };
-}
-
-/** 模型目录 → 体检面板要用的行（与 /workbuddy/models 同形）。 */
-export function probeRowsFor(catalog) {
-  return toDirectory(catalog);
 }
