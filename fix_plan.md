@@ -300,3 +300,106 @@
   3. 没有 `.env` 文件 → 明确报干净、退出码 0、JSON `exists:false`。
 - **真实仓库自检**：`node tools/doctor.mjs --env` 对当前 `.env` 输出「干净：.env 中没有会被拒绝的危险键（值不会显示，也不会改文件）。」退出码 0。
 - 验证：`npm run test:lib` **384 通过 / 0 失败**（新增 3 条）；`vendor:check` 通过（`lib/env-file.mjs` 已同步 vendor）；eslint 通过。 | ✅ 完成 |
+
+### 7. 冻结清单（只写清单，本轮不执行其中任何发版动作）
+
+#### 7.1 自 `v1.26.1` 以来的规模
+
+- 基准：`v1.26.1` = commit `149c6c8`（annotated tag 对象 `475598c`，2026-12-19 13:15:42 +0800）。
+- `git rev-list --count v1.26.1..HEAD`：**48 个提交**（截至本节写入时的 HEAD `75d8747`；包含本次冻结验收的 7 个提交；不含本节自身提交）。
+- `git diff --shortstat v1.26.1..HEAD`：**188 files changed, 17257 insertions(+), 6005 deletions(-)**（含本轮新增测试、文档、截图与 `fix_plan.md`；实际发版前以当时 `git diff --shortstat v1.26.1..HEAD` 复核为准）。
+
+#### 7.2 面向用户的更新说明草稿（按用户能感知的变化分组，非内部术语版）
+
+> **更新亮点（v1.26.1 之后）**
+>
+> **更安全、配置更透明**
+> - `.env` 中会执行代码或劫持网络流量的配置项（如 `NODE_OPTIONS`、代理/TLS、上游地址覆盖）不再生效，启动时会指出涉及哪些键并给出迁移到系统环境变量的命令（不显示具体值）；`WORKBUDDY_LAN`、本地令牌等正常配置仍可从 `.env` 生效，但会明确提醒来源。
+> - 新增只读自检：`node tools/doctor.mjs --env` 可随时检查 `.env` 是否有会被拒绝的项及迁移命令，无危险项时明确提示“干净”，不改文件、不显示值。
+> - 阻止浏览器跨站页面借用本地控制台接口触发上游操作；控制台遇到上游/桥返回错误对象时不再整页白屏，而是显示可读错误。
+>
+> **更新与发布更稳**
+> - 插件更新下载支持断点续传与按 URL/版本隔离缓存，坏包不再被复用；两个更新进程同时下载同一版本会串行等待，不会互相踩坏文件；过期的下载缓存会定期清理。
+> - 更新安装带 SHA256 校验与失败自动回滚（旧版 1.26.1 缺少校验文件时按历史兼容警告放行；后续版本缺校验文件会直接拒绝）。
+> - 发布产物新增 `.sha256` 校验文件，打包阶段强制校验；发布后可用 `verify-release` 一键核对线上资产。
+>
+> **面板与积分体验**
+> - 面板首屏积分先用上次缓存值并标注“几分钟前/几小时前”，后台自动补刷；超过 24 小时的旧积分不再显示旧数字，改为“加载中”；切换账号不会显示上一账号的积分。
+> - 积分卡与右栏的限流倒计时更直观（2 分钟内按秒显示、到点自动消失）；签到说明与触发路径、每日自动签到状态如实展示；普通刷新签到不再反复打上游，只有显式刷新/手动签到才请求最新状态。
+> - 模型上下文/输出预算可共享设置，多个页面/账号体验更一致；对话导入、账号排序/隐藏/别名、健康检查与自动切号等交互细节补齐。
+>
+> **启动与加载更快**
+> - 桥/控制台/导入/模型页多项冷启动与重复读取优化；插件冷启动积分改为后台预热，首屏不再等慢上游；`/api/checkin` 普通读取走缓存减少上游调用。
+>
+> **兼容性修复**
+> - 识别新版 WorkBuddy 的 `WorkBuddy-app.exe` 与 `versions` 目录布局，修复密钥获取失败；账号归档/恢复与凭据续期在换号、文件被改写时更稳。
+
+#### 7.3 发版时要执行的确切命令序列（在仓库根 `e:\workbuddy-to-dsh`，PowerShell）
+
+> 说明：把 `<X.Y.Z>` 换成要发布的版本号（如 `1.26.2` 或 `1.27.0`，由发布者决定）；本轮不改版本号、不执行。`test:ui` 当前有 28 项改版前过期用例（见第 2 节），发版前必须由维护者决定修复/迁移或明确豁免，不能假装全绿。
+
+```powershell
+# 1) 冻结门禁（必须全绿；release:check 已含 vendor:check/check:pack/check:types/lint/三套测试/verify:standalone/verify:github/release:drill）
+npm run release:check
+npm run panel:check
+node --test lib/env-doctor.test.mjs
+node tools/doctor.mjs --env
+# 旧 test:ui 仅在 28 项过期测试债处理完后才可要求 exit 0；当前为 14/42，勿把失败当通过
+# npm run test:ui
+
+# 2) 版本与文档落盘（5 处版本号 + CHANGELOG [Unreleased] 转版本条目；UI 变更重出截图）
+#    5 处：package.json、dsh-plugin/package.json、docs/openapi.yaml(info.version)、
+#         README.md 的 tgz 文件名、package-lock.json 的 version 与 packages[""].version
+#    以及 CHANGELOG.md；截图：docs/screenshot*.png / docs/plugin-panel*.png / docs/review-rail/*.png
+git status --short
+git diff --check
+git add package.json dsh-plugin/package.json docs/openapi.yaml README.md package-lock.json CHANGELOG.md docs/
+git commit -m "release: v<X.Y.Z>"
+
+# 3) 真实打包（同步 vendor → npm pack → 生成 .sha256 → 门禁校验；缺 sidecar 自动失败）
+npm run pack:plugin
+# 产物：dsh-plugin/dsh-plugin-workbuddy-<X.Y.Z>.tgz 与同名 .tgz.sha256
+Get-FileHash "dsh-plugin/dsh-plugin-workbuddy-<X.Y.Z>.tgz" -Algorithm SHA256
+
+# 4) 打 tag、推送并创建 GitHub Release（同时上传 tgz 与 sidecar 两个资产）
+git tag v<X.Y.Z>
+git push origin main
+git push origin v<X.Y.Z>
+gh release create v<X.Y.Z> "dsh-plugin/dsh-plugin-workbuddy-<X.Y.Z>.tgz" "dsh-plugin/dsh-plugin-workbuddy-<X.Y.Z>.tgz.sha256" --repo Ianzhyh/workbuddy-to-dsh --title "v<X.Y.Z>" --notes-file ".tmp-release-notes-v<X.Y.Z>.md"
+# 若还要发 npm 根包（仅维护者决定时执行；内部会先跑 release:check）：
+# npm run publish:npm
+```
+
+#### 7.4 发布后对线上资产跑 verify-release 的步骤
+
+```powershell
+# 先确认 GitHub Release 不是 draft/prerelease（verify-release 会先读 isDraft/isPrerelease）
+gh release view v<X.Y.Z> --repo Ianzhyh/workbuddy-to-dsh --json tagName,isDraft,isPrerelease,assets
+
+# 本机有中间证书时带上合并 CA（与 git push 同一份）；强制重下加 --refresh
+$env:NODE_EXTRA_CA_CERTS = 'E:/tmp/combined-ca.pem'
+node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
+# 或 npm run verify:release -- v<X.Y.Z> --refresh
+```
+
+- 必须验证通过的内容：Release 存在且非 draft/prerelease、资产 `dsh-plugin-workbuddy-<X.Y.Z>.tgz` 与 `.sha256` 都能下载、sidecar 哈希与下载的 tgz 一致（新版本 >1.26.1 缺 sidecar 会报错，不会按老版本放行）、包内 README/client.js/vendor 与仓库当前版本逐字节一致（若预期不一致说明 tag 打错或仓库没推送干净，应停下排查）。
+- 同时建议循环验证最近两个 minor 版本：`node tools/dev/verify-release.mjs v<上一个版本>`（老版本缺 sidecar 只警告，其余仍按 fail-closed）。
+
+#### 7.5 出问题时的回滚路径
+
+1. **还没推送/只打了 tag 但发现门禁失败**：本地 `git tag -d v<X.Y.Z>`，修复后重新跑 7.3；未推送前不要推。
+2. **GitHub Release 已创建但发现严重问题（阻断更新渠道）**：保留旧版 `v1.26.1` Release 资产不动；把有问题的 Release 下架或删除并清理 tag，使 `releases/latest` 回到上一个可用版本（仅维护者确认后执行）：
+   ```powershell
+   gh release edit v<X.Y.Z> --repo Ianzhyh/workbuddy-to-dsh --draft
+   # 或彻底删除（会同时删远端 tag，本地 tag 另行删除）：
+   # gh release delete v<X.Y.Z> --repo Ianzhyh/workbuddy-to-dsh --cleanup-tag --yes
+   # git tag -d v<X.Y.Z>
+   ```
+3. **已经安装新版本的客户端**：
+   - 插件更新安装失败会自动回滚（`rollbackManifest`，历史记录如实写 `rolled-back`）；手动回滚走 dsh「WorkBuddy 面板 → 更新记录 → 回滚到上一版本」（备份在 `<WORKBUDDY_DATA_DIR>/plugin-updates/backups/<jobId>/manifest.json`，成功更新后也保留可手动回滚记录；版本不匹配/工作区有未提交改动会被拒绝，不会硬回滚）。
+   - 若插件已经无法加载：从 GitHub Release 下载上一个可用 `dsh-plugin-workbuddy-1.26.1.tgz`（`gh release download v1.26.1 --repo Ianzhyh/workbuddy-to-dsh --pattern "dsh-plugin-workbuddy-1.26.1.tgz"`）重新安装，或让用户安装 `v1.26.1` 标签的 GitHub 直装。
+   - 控制台/源码自更新失败：设置页「更新记录 → 回滚到上一版本」或 `tools/restart-console.mjs` 的回滚路径；不要在有本地未提交改动时强制回滚。
+4. **npm 根包已发布且有问题**：优先 `npm deprecate workbuddy-to-dsh@<X.Y.Z> "<原因>"` 提示用户回退；必要时按 npm 政策在 72 小时内 `npm unpublish workbuddy-to-dsh@<X.Y.Z> --force`（仅维护者决定执行），并把 GitHub Release 回退到上一个可用版本。
+5. **数据/配置回滚**：本轮未改用户 `.env`、凭据与状态格式；如新版本首次启动触发 `.env` 拒绝键警告，按 `node tools/doctor.mjs --env` 给出的迁移命令把值搬到系统环境变量即可，无需回滚数据文件。
+
+**冻结状态声明（待最终验证后复核）**：当前 HEAD 版本号仍为 `1.26.1`，未 push/未发版；冻结所需代码、sidecar 门禁、离线/在线校验策略、doctor 自检、测试与自评记录已具备；唯一公开未闭合的已知测试债是旧 `test:ui` 28 项（改版前 DOM/全局函数过期，详见第 2 节）。 | ✅ 清单完成（未执行） |
