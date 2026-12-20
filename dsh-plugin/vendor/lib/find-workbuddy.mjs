@@ -621,7 +621,12 @@ export function extractExePathsFromSignals(signal) {
     //   uninst "…\Uninstall WorkBuddy.exe" /currentuser
     //   cmd    "…\WorkBuddy.exe" "%1"
     for (const raw of [rec.icon, rec.uninst, rec.cmd]) {
-      const m = /([A-Za-z]:\\[^"]*?\.exe)/i.exec(String(raw || ''));
+      /*
+       * 接受盘符路径（C:\…）、UNC（\\server\…）与 POSIX 绝对路径（/opt/…）：
+       * 注册表信号只出现在 Windows，但测试/跨平台调用会传临时目录的绝对路径，
+       * 只认盘符会让同一段逻辑在非 Windows 上静默返回空数组。
+       */
+      const m = /((?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*?\.exe)/i.exec(String(raw || ''));
       if (!m) continue;
       const exe = m[1];
       if (EXE_NAME_RE.test(basename(exe))) {
