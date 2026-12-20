@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { cleanInheritedBridgeEnv, readFileStable, removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, 'workbuddy-bridge.mjs');
@@ -60,8 +61,7 @@ test('跨目录：同号还活在旧登录目录时不被误判消失；真正�
     key: subGone, uid: subGone, uin: '330101979253', expiresAt: Date.now() + 86_400_000, latest: 'gone0001.info', verified: true,
   }));
 
-  const inherited = { ...process.env };
-  for (const k of ['WORKBUDDY_AUTH_DIR', 'WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AUTH_FILE_FOLLOW', 'WORKBUDDY_ACCOUNT_ARCHIVE_DIR', 'WORKBUDDY_DATA_DIR']) delete inherited[k];
+  const inherited = cleanInheritedBridgeEnv();
   const port = await reserveBridgePort();
   const child = spawn(process.execPath, [BRIDGE], {
     cwd: newDir,
@@ -71,10 +71,16 @@ test('跨目录：同号还活在旧登录目录时不被误判消失；真正�
       WORKBUDDY_HOST: '127.0.0.1', WORKBUDDY_PORT: String(port), WORKBUDDY_LOCAL_TOKEN: TOKEN,
       USERPROFILE: homeDir, HOME: homeDir, LOCALAPPDATA: join(homeDir, 'AppData', 'Local'),
       WORKBUDDY_DATA_DIR: join(home, 'data'),
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '0',
+      WORKBUDDY_BILLING_BASE: 'http://127.0.0.1:1', CODEBUDDY_ENDPOINT: 'http://127.0.0.1:1',
+      WORKBUDDY_MIORA_BASE: 'http://127.0.0.1:1', DSH_HOME: join(home, 'dsh'),
       WORKBUDDY_ACCOUNT_ARCHIVE_DIR: archiveDir, WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0',
       WORKBUDDY_CREDENTIAL_DIR: credDir, WORKBUDDY_CREDENTIAL_STORE: 'file', WORKBUDDY_CREDENTIAL_KEY: randomBytes(32).toString('hex'),
       WORKBUDDY_USAGE_FILE: join(home, 'usage.jsonl'), WORKBUDDY_MEDIA_STORE_FILE: join(home, 'media.json'),
-      WORKBUDDY_MODELS_DEFAULT_FILE: join(home, 'models-default.json'), WORKBUDDY_AUTO_CHECKIN: '0', WORKBUDDY_LOG: '0',
+      WORKBUDDY_MODELS_DEFAULT_FILE: join(home, 'models-default.json'),
+      WORKBUDDY_ACCOUNT_HEALTH_FILE: join(home, 'account-health.json'),
+      WORKBUDDY_AUTO_CHECKIN: '0', WORKBUDDY_LOG: '0',
     },
   });
   const out = [];
@@ -103,22 +109,17 @@ test('跨目录：同号还活在旧登录目录时不被误判消失；真正�
       await new Promise((r) => setTimeout(r, 150));
     }
     assert.equal(restored.length, 1, `只应恢复真正消失的那个号，实际：${restored.join(',')}`);
-    assert.equal(readFileSync(join(newDir, 'workbuddy-desktop.info'), 'utf8'), curDoc, '活动登录文件一个字节都不能变');
+    assert.equal(await readFileStable(join(newDir, 'workbuddy-desktop.info')), curDoc, '活动登录文件一个字节都不能变');
     const restoredPath = existsSync(join(newDir, restored[0])) ? join(newDir, restored[0]) : join(legacyDir, restored[0]);
-    assert.equal(readFileSync(restoredPath, 'utf8'), goneDoc, '恢复的必须是真正消失的那个号的原始存档字节');
+    assert.equal(await readFileStable(restoredPath), goneDoc, '恢复的必须是真正消失的那个号的原始存档字节');
     // 新目录里只应有：活动文件 + 恢复的 subGone（旧目录里活着的 subLegacy 绝不能出现在新目录）
     const newNames = readdirSync(newDir).filter((f) => f.endsWith('.info'));
     assert.equal(newNames.length, 2, `新目录应只有活动文件 + 恢复的 subGone，实际：${newNames.join(',')}`);
     // 旧目录保持不变（只有原来那一个）
     assert.deepEqual(readdirSync(legacyDir).filter((f) => f.endsWith('.info')), [legacyName], '旧目录不该被改动');
   } finally {
-    child.kill();
-    await new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode) { resolve(); return; }
-      child.once('exit', resolve);
-      setTimeout(resolve, 2500);
-    });
-    try { rmSync(home, { recursive: true, force: true }); } catch { /* Windows 句柄 */ }
+    await stopChild(child);
+    await removeDir(home, { quiet: true });
   }
 });
 

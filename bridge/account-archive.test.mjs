@@ -1143,7 +1143,9 @@ test('自动恢复：登录文件被写坏（非 JSON）时，下一次请求自
     extraEnv: { WORKBUDDY_ACCOUNT_ARCHIVE_POLL_MS: '0', WORKBUDDY_ACCOUNT_ARCHIVE_WATCH: '0' },
   });
   try {
-    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub));
+    // 等启动那一轮扫描（含自动恢复检查）彻底收尾再写坏文件：只等 accounts 出现时，
+    // 扫描可能还在跑，会与“坏文件触发强制恢复”竞争。
+    await waitArchive(bridge, (b) => (b.accounts || []).some((a) => a.key === sub) && Boolean(b.lastSweepAt));
     // 客户端写到一半 / 被别的程序截断
     writeFileSync(activePath, '{"auth":{"accessToken":');
     const idRes = await fetch(`${bridge.baseUrl}/v1/identity`, { headers: auth, signal: AbortSignal.timeout(15000) });

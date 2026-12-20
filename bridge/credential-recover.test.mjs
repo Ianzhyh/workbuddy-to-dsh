@@ -20,7 +20,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { cleanInheritedBridgeEnv, removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, 'workbuddy-bridge.mjs');
@@ -36,67 +37,48 @@ function spawnTracked(command, args, options) {
 }
 
 test.after(async () => {
-  for (const child of liveChildren) {
-    try { child.kill('SIGTERM'); } catch { /* 已退出 */ }
-  }
-  await new Promise((resolve) => {
-    if (!liveChildren.size) { resolve(); return; }
-    const timer = setTimeout(resolve, 3000);
-    for (const child of liveChildren) child.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
-  for (const child of liveChildren) {
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
-    }
-  }
-  await new Promise((r) => setTimeout(r, 300));
+  for (const child of [...liveChildren]) await stopChild(child);
   liveChildren.clear();
 });
 
 async function stopBridge(child) {
-  child.kill('SIGTERM');
-  const deadline = Date.now() + 4000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  await new Promise((resolve) => {
-    let settled = false;
-    const done = () => { if (!settled) { settled = true; resolve(); } };
-    try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      killer.on('error', done); killer.on('exit', done);
-      setTimeout(done, 5000).unref?.();
-    } catch { done(); }
-  });
+  await stopChild(child);
 }
 
 async function startBridge(env) {
-  const port = await reserveBridgePort();
-  const child = spawnTracked(process.execPath, [BRIDGE], {
-    env: {
-      ...process.env,
-      WORKBUDDY_LOCAL_TOKEN: TOKEN,
-      WORKBUDDY_HOST: '127.0.0.1',
-      WORKBUDDY_PORT: String(port),
-      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
-      ...env,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let out = '';
-  child.stdout.on('data', (c) => { out += c; });
-  child.stderr.on('data', (c) => { out += c; });
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: auth, signal: AbortSignal.timeout(1500) });
-      if (res.status === 200 || res.status === 503) return { port, baseUrl: `http://127.0.0.1:${port}`, child, output: () => out };
-    } catch { /* 还没起来 */ }
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const port = await reserveBridgePort();
+    const child = spawnTracked(process.execPath, [BRIDGE], {
+      env: {
+        ...cleanInheritedBridgeEnv(),
+        WORKBUDDY_LOCAL_TOKEN: TOKEN,
+        WORKBUDDY_HOST: '127.0.0.1',
+        WORKBUDDY_PORT: String(port),
+        WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+        WORKBUDDY_AUTO_CHECKIN: '0',
+        ...env,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { out += c; });
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) break;
+      await new Promise((r) => setTimeout(r, 200));
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: auth, signal: AbortSignal.timeout(1500) });
+        if (res.status === 200 || res.status === 503) return { port, baseUrl: `http://127.0.0.1:${port}`, child, output: () => out };
+      } catch { /* 还没起来 */ }
+    }
+    await stopChild(child);
+    lastError = new Error(`桥没有在 15 秒内起来：\n${out.slice(-1200)}`);
+    if (attempt < 3 && (child.exitCode !== null || isPortInUseError(out))) continue;
+    throw lastError;
   }
-  child.kill('SIGKILL');
-  throw new Error(`桥没有在 20 秒内起来：\n${out.slice(-1200)}`);
+  throw lastError || new Error('桥没有起来');
 }
 
 function fakeJwt(sub) {
@@ -174,6 +156,15 @@ test('设备码登录时目录不可写 → 降级；目录恢复 + 自愈窗口
     WORKBUDDY_CREDENTIAL_STORE: 'file',
     WORKBUDDY_CREDENTIAL_DIR: credDir,
     CODEBUDDY_ENDPOINT: stub.base,
+    WORKBUDDY_BILLING_BASE: stub.base,
+    WORKBUDDY_MIORA_BASE: stub.base,
+    WORKBUDDY_USAGE_FILE: join(dataDir, 'usage.jsonl'),
+    WORKBUDDY_MEDIA_STORE_FILE: join(dataDir, 'media-tasks.json'),
+    WORKBUDDY_MODELS_DEFAULT_FILE: join(dataDir, 'models-default.json'),
+    WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dataDir, 'account-health.json'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(dataDir, 'archive'),
+    DSH_HOME: join(dataDir, 'dsh'),
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '0',
     // 登录域名指到桩上：设备码的三个端点都走 LOGIN_BASE_OVERRIDE
     WORKBUDDY_LOGIN_BASE: stub.base,
     WORKBUDDY_LOGIN_ORIGIN: stub.base,
@@ -196,17 +187,21 @@ test('设备码登录时目录不可写 → 降级；目录恢复 + 自愈窗口
     writeFileSync(credDir, 'not a directory', 'utf8');
 
     /* ② 发起设备码登录 → 轮询 → 触发 savePluginCredential（会失败并降级） */
-    const started = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
-      method: 'POST',
-      headers: { ...auth, 'content-type': 'application/json' },
-      body: JSON.stringify({ region: 'cn' }),
-    })).json();
+    let started = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      started = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ region: 'cn' }),
+      })).json();
+      if (started.ok || started.error !== 'fetch failed') break;
+      await new Promise((r) => setTimeout(r, 200 * attempt));
+    }
     assert.equal(started.ok, true, `设备码登录应发起成功：${JSON.stringify(started)}`);
 
     const polled = await (await fetch(`${bridge.baseUrl}/v1/auth/device?state=${encodeURIComponent(started.state)}`, {
       headers: auth,
     })).json();
-    console.log('轮询结果:', JSON.stringify(polled).slice(0, 220));
     assert.equal(polled.status, 'ready', `轮询应完成登录：${JSON.stringify(polled)}`);
     /*
      * `stored` 的形状是 { stored, degraded?, reason? } —— 它是 savePluginCredential
@@ -218,7 +213,6 @@ test('设备码登录时目录不可写 → 降级；目录恢复 + 自愈窗口
 
     /* ③ /health 必须如实报降级 */
     const degraded = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth })).json();
-    console.log('降级后 storeMode =', degraded?.credential?.storeMode, '| reason =', JSON.stringify(degraded?.credential?.fallbackReason));
     assert.equal(degraded?.credential?.storeMode, 'memory', '降级后 storeMode 应为 memory');
     assert.ok(String(degraded?.credential?.fallbackReason || '').length > 0,
       '必须带上降级原因，否则用户不知道发生了什么');
@@ -229,20 +223,19 @@ test('设备码登录时目录不可写 → 降级；目录恢复 + 自愈窗口
     await new Promise((r) => setTimeout(r, 700));
 
     const recovered = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth })).json();
-    console.log('恢复后 storeMode =', recovered?.credential?.storeMode, '| reason =', JSON.stringify(recovered?.credential?.fallbackReason));
     assert.equal(recovered?.credential?.storeMode, 'file',
       '磁盘恢复 + 窗口过后应自动回到 file（用户不用重启就能恢复持久化）');
     assert.equal(recovered?.credential?.fallbackReason || '', '', '恢复后不该再报降级原因');
 
     /* ⑤ 降级期间只在内存的那份凭据，必须在恢复时补写落盘 */
     const files = existsSync(credDir) ? readdirSync(credDir).filter((f) => f.endsWith('.cred')) : [];
-    console.log('恢复后凭据文件:', JSON.stringify(files));
     assert.ok(files.length >= 1,
       '降级期间登录的账号必须被补写落盘 —— 否则"恢复了"对重启仍然无效');
   } finally {
     if (bridge) await stopBridge(bridge.child);
-    stub.server.close();
-    rmSync(dataDir, { recursive: true, force: true });
-    rmSync(authDir, { recursive: true, force: true });
+    try { stub.server.closeAllConnections?.(); } catch { /* 忽略 */ }
+    try { stub.server.close(); } catch { /* 忽略 */ }
+    await removeDir(dataDir, { quiet: true });
+    await removeDir(authDir, { quiet: true });
   }
 });

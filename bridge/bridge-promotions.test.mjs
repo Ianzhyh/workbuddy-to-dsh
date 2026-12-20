@@ -13,11 +13,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -157,13 +158,8 @@ test('桥：促销按生效时间输出倍率/free/badge，过期活动被隐藏
 });
 
 test.after(async () => {
-  try { child.kill(); } catch { /* 忽略 */ }
-  if (child.exitCode === null) {
-    await new Promise((resolve) => {
-      child.once('exit', resolve);
-      setTimeout(resolve, 1200);
-    });
-  }
+  await stopChild(child);
+  try { stub.closeAllConnections?.(); } catch { /* 忽略 */ }
   try { stub.close(); } catch { /* 忽略 */ }
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  await removeDir(dir);
 });

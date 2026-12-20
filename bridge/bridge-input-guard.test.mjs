@@ -20,11 +20,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -224,13 +225,8 @@ test('Responses 的 input_tokens 按 Responses 形状估算，不恒为 1', asyn
 });
 
 test.after(async () => {
-  try { child.kill(); } catch { /* 忽略 */ }
-  if (child.exitCode === null) {
-    await new Promise((resolve) => {
-      child.once('exit', resolve);
-      setTimeout(resolve, 1500);
-    });
-  }
+  await stopChild(child);
+  try { stub.closeAllConnections?.(); } catch { /* 忽略 */ }
   try { stub.close(); } catch { /* 忽略 */ }
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  await removeDir(dir);
 });

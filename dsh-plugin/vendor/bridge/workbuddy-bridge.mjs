@@ -2679,8 +2679,10 @@ async function readStoredAuth() {
     return authFileCache.auth;
   }
   let raw;
+  let rawText = '';
   try {
-    raw = JSON.parse(readFileSync(readPath, 'utf8'));
+    rawText = readFileSync(readPath, 'utf8');
+    raw = JSON.parse(rawText);
   } catch (e) {
     // 文件内容坏了（写到一半 / 被截断 / 被别的程序覆盖成非 JSON）→ 尝试自动恢复再重读。
     const recovered = await autoRestoreMissingCredentials('auth-unreadable', { forceSwitch: true });
@@ -2739,7 +2741,7 @@ async function readStoredAuth() {
         nickname,
         expiresAt: result.expiresAt,
         verified: true,
-      });
+      }, Buffer.from(rawText, 'utf8'));
     }
   } catch { /* 存档失败不影响鉴权 */ }
   /*
@@ -3686,14 +3688,6 @@ const archiveKeyOf = (uid, uin, name) => safeArchiveSegment(uid)
   || safeArchiveSegment(name)
   || '';
 
-function archiveFileHash(path) {
-  try {
-    return createHash('sha256').update(readFileSync(path)).digest('hex').slice(0, 16);
-  } catch {
-    return '';
-  }
-}
-
 /**
  * 读 JSON 文件并容忍 UTF-8 BOM（Windows 记事本 / 脚本另存常带 BOM，
  * JSON.parse 遇到 BOM 直接抛错）。存档 meta.json 可能被用户/脚本改过，读取侧统一走这里。
@@ -3818,13 +3812,22 @@ function consolidateArchiveDirs() {
  * @param {{path: string, name: string, uid?: string, uin?: string, domain?: string, nickname?: string, expiresAt?: number, verified?: boolean}} entry
  * @returns {{stored: boolean, file?: string, key?: string, reason?: string}}
  */
-function archiveOneLoginFile(entry) {
+function archiveOneLoginFile(entry, rawBytes = null) {
   const path = String(entry?.path || '');
   const key = archiveKeyOf(entry?.uid, entry?.uin, entry?.name);
   if (!path || !key || !existsSync(path)) return { stored: false, reason: 'missing' };
   // 临时目录里的登录文件是测试夹具：不许进真实存档（见 ARCHIVE_DISABLED_REASON）
   if (ARCHIVE_DISABLED_REASON) return { stored: false, reason: ARCHIVE_DISABLED_REASON, key };
-  const hash = archiveFileHash(path);
+  /*
+   * 内容只读一次：调用方若已把文件读进内存（sweep / readStoredAuth），必须把同一份
+   * 字节传进来。否则“先解析出 uid、稍后再 copy 文件”之间若客户端正好原地换号/截断，
+   * 会把新内容存到旧账号目录下（或用坏字节覆盖好快照）。
+   */
+  let bytes = rawBytes;
+  if (!bytes) {
+    try { bytes = readFileSync(path); } catch { return { stored: false, reason: 'unreadable' }; }
+  }
+  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
   if (!hash) return { stored: false, reason: 'unreadable' };
   const file = `${hash}.info`;
   const keyDir = join(ACCOUNT_ARCHIVE_DIR, key);
@@ -3891,7 +3894,7 @@ function archiveOneLoginFile(entry) {
     mkdirSync(keyDir, { recursive: true, mode: 0o700 });
     const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     try {
-      copyFileSync(path, tmp);
+      writeFileSync(tmp, bytes);
       renameSync(tmp, target);
     } catch (error) {
       try { unlinkSync(tmp); } catch { /* 无残留 */ }
@@ -4007,7 +4010,12 @@ async function sweepLoginArchive(force = false) {
       for (const name of names) {
         const path = join(dir, name);
         let raw;
-        try { raw = JSON.parse(readFileSync(path, 'utf8')); } catch { continue; }
+        let rawText = '';
+        try {
+          rawText = readFileSync(path, 'utf8');
+          raw = JSON.parse(rawText);
+        } catch { continue; }
+        const rawBytes = Buffer.from(rawText, 'utf8');
         const field = raw?.auth?.accessToken;
         if (!field) continue;
         let access = '';
@@ -4023,7 +4031,7 @@ async function sweepLoginArchive(force = false) {
           scanned += 1;
           const res = archiveOneLoginFile({
             path, name, uid: sub, uin, domain, nickname, expiresAt, verified: true,
-          });
+          }, rawBytes);
           if (res.stored) stored += 1;
           continue;
         }
@@ -4037,7 +4045,7 @@ async function sweepLoginArchive(force = false) {
         degraded += 1;
         const res = archiveOneLoginFile({
           path, name, uid: rawUid, uin, domain, nickname, expiresAt, verified: false,
-        });
+        }, rawBytes);
         if (res.stored) stored += 1;
       }
     }

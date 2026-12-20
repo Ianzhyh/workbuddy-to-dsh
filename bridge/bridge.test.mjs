@@ -24,7 +24,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -147,7 +148,7 @@ async function startBridge(env = {}, opts = {}) {
   ]) delete inherited[key];
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     lastError = null;
-    const port = pickBridgePort();
+    const port = await reserveBridgePort();
     const child = spawn(process.execPath, [BRIDGE], {
       cwd: dir, // 工作目录放在临时目录：账本/日志都落在里面
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -222,11 +223,10 @@ async function startBridge(env = {}, opts = {}) {
             baseUrl,
             dir,
             out: () => output,
-            stop: () => new Promise((resolve) => {
-              child.once('exit', resolve);
-              child.kill();
-              setTimeout(resolve, 3000);
-            }),
+            stop: async () => {
+              await stopChild(child);
+              await removeDir(dir, { quiet: true });
+            },
           };
         }
       } catch { /* 还没起来 */ }
@@ -234,21 +234,15 @@ async function startBridge(env = {}, opts = {}) {
     }
 
     if (!lastError) lastError = new Error(`桥未在 20 秒内就绪：\n${output}`);
-    child.kill();
-    await new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode) { resolve(); return; }
-      child.once('exit', resolve);
-      setTimeout(resolve, 3000);
-    });
+    await stopChild(child);
     if (!isPortInUseError(output)) break;
   }
 
   /*
-   * 收尾要**尽力而为**：这里已经在失败路径上了，再让 `rmSync` 抛一个
-   * （Windows 上桥刚被 kill、句柄还没释放就是 EPERM）会把真正的病因盖掉 ——
+   * 收尾要**尽力而为**：这里已经在失败路径上了，再让清理抛错会把真正的病因盖掉 ——
    * 用户看到的是"临时目录删不掉"，而不是"端口撞了 / 桥起不来"。
    */
-  try { rmSync(dir, { recursive: true, force: true }); } catch { /* 留给系统清理 */ }
+  await removeDir(dir, { quiet: true });
   throw lastError;
 }
 
@@ -3525,8 +3519,10 @@ test('桥：点名清单里的模型被上游下架时，/health 要说出少了
      */
     let catalogReady = false;
     for (let i = 0; i < 50; i += 1) {
-      const m = await (await fetch(bridge.baseUrl + '/v1/models', { headers: auth })).json();
-      if ((m.data || []).length > 0) { catalogReady = true; break; }
+      const m = await (await fetch(bridge.baseUrl + '/v1/models?all=1', { headers: auth })).json();
+      const ids = (m.data || []).map((x) => x.id);
+      // 不能只看 length > 0：上游目录未就绪时桥会回兜底条目，会被误当就绪。
+      if (ids.includes('present-model') && ids.includes('another-model')) { catalogReady = true; break; }
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(catalogReady, '目录必须能在 5 秒内就绪，否则这条用例测不到东西');
@@ -3575,8 +3571,10 @@ test('桥：清单全部命中时 /health 不出现恒为空的 dropped 字段',
      */
     let catalogReady = false;
     for (let i = 0; i < 50; i += 1) {
-      const m = await (await fetch(bridge.baseUrl + '/v1/models', { headers: auth })).json();
-      if ((m.data || []).length > 0) { catalogReady = true; break; }
+      const m = await (await fetch(bridge.baseUrl + '/v1/models?all=1', { headers: auth })).json();
+      const ids = (m.data || []).map((x) => x.id);
+      // 不能只看 length > 0：上游目录未就绪时桥会回兜底条目，会被误当就绪。
+      if (ids.includes('only-model')) { catalogReady = true; break; }
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(catalogReady, '目录必须能在 5 秒内就绪，否则这条用例测不到东西');

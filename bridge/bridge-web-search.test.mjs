@@ -10,11 +10,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -260,10 +261,10 @@ test('workbuddy search：15001 映射成 429，非法 query 本地 400', async (
 });
 
 test.after(async () => {
-  child.kill();
-  await new Promise((r) => { child.once('exit', r); setTimeout(r, 2000); });
-  await new Promise((r) => stub.close(r));
-  rmSync(dir, { recursive: true, force: true });
+  await stopChild(child);
+  try { stub.closeAllConnections?.(); } catch { /* 忽略 */ }
+  await new Promise((r) => { try { stub.close(r); } catch { r(); } });
+  await removeDir(dir);
 });
 
 test('workbuddy search：5xx 原样重试一次，429 透出 Retry-After', async () => {

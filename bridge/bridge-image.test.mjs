@@ -7,11 +7,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickBridgePort, reserveBridgePort } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -222,10 +223,10 @@ const get = (path, options = {}) => fetch(base + path, {
 });
 
 test.after(async () => {
-  child.kill();
-  await new Promise((resolve) => { child.once('exit', resolve); setTimeout(resolve, 2000); });
-  await new Promise((resolve) => stub.close(resolve));
-  rmSync(dir, { recursive: true, force: true });
+  await stopChild(child);
+  try { stub.closeAllConnections?.(); } catch { /* 忽略 */ }
+  await new Promise((resolve) => { try { stub.close(resolve); } catch { resolve(); } });
+  await removeDir(dir);
 });
 
 test('文生图：POST /v1/images 返回 202，查询补回元数据，下载 302', async () => {

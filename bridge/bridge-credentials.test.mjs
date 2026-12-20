@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pickBridgePort, reserveBridgePort, isPortInUseError } from '../tools/dev/bridge-ports.mjs';
+import { removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
@@ -29,7 +30,7 @@ const auth = { authorization: `Bearer ${TOKEN}` };
 const openBridges = new Set();
 test.after(async () => {
   for (const bridge of [...openBridges]) {
-    try { await bridge.stop(); } catch { /* 已退出 */ }
+    try { await bridge.stop(); await removeDir(bridge.dir, { quiet: true }); } catch { /* 已退出 */ }
   }
 });
 
@@ -146,26 +147,18 @@ async function startWithCredentials(setup) {
         dir,
         credDir,
         out: () => output,
-        stop: () => new Promise((resolve) => {
+        stop: async () => {
           openBridges.delete(handle);
-          if (child.exitCode !== null) return resolve();
-          child.once('exit', resolve);
-          child.kill();
-          setTimeout(resolve, 2000);
-        }),
+          await stopChild(child);
+        },
       };
       openBridges.add(handle);
       return handle;
     }
-    child.kill();
-    await new Promise((resolve) => {
-      if (child.exitCode !== null || child.signalCode) { resolve(); return; }
-      child.once('exit', resolve);
-      setTimeout(resolve, 3000);
-    });
+    await stopChild(child);
     if (!isPortInUseError(output)) break;
   }
-  try { rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  await removeDir(dir, { quiet: true });
   throw lastError || new Error('桥未就绪');
 }
 
@@ -193,7 +186,7 @@ test('active 凭据解不开：回退到最近可读凭据并修好 active.json'
     assert.equal(health.body.auth?.userId, uidA, 'active 坏了要回退到可读凭据，而不是直接报错');
     const active = JSON.parse(readFileSync(join(bridge.credDir, 'active.json'), 'utf8'));
     assert.equal(active.uid, uidA, '回退后必须把 active.json 指针修好');
-  } finally { await bridge.stop(); rmSync(bridge.dir, { recursive: true, force: true }); }
+  } finally { await bridge.stop(); await removeDir(bridge.dir); }
 });
 
 test('source=plugin 且凭据暂时解不开：不得静默降级到桌面账号', { timeout: 60_000 }, async () => {
@@ -211,7 +204,7 @@ test('source=plugin 且凭据暂时解不开：不得静默降级到桌面账号
       '凭据存在但读不出时不能把已保存的 source=plugin 改成 auto');
     assert.notEqual(src.body.effective?.source, 'desktop',
       '不得悄悄改用桌面账号（那是另一个钱包）');
-  } finally { await bridge.stop(); rmSync(bridge.dir, { recursive: true, force: true }); }
+  } finally { await bridge.stop(); await removeDir(bridge.dir); }
 });
 
 test('store.key 轮换：桥必须重新读取密钥，不能一直用进程里的旧钥', { timeout: 60_000 }, async () => {
@@ -236,7 +229,7 @@ test('store.key 轮换：桥必须重新读取密钥，不能一直用进程里�
     assert.deepEqual(after.body.credentials, [],
       '轮换后旧钥必须作废；仍列出凭据说明桥一直用着缓存的旧密钥');
     assert.match(String(after.body.error || ''), /credential|decrypt|unable|错误|unreadable/i);
-  } finally { await bridge.stop(); rmSync(bridge.dir, { recursive: true, force: true }); }
+  } finally { await bridge.stop(); await removeDir(bridge.dir); }
 });
 
 test('store.key 丢失但已有 .cred：拒绝静默生成新钥（否则旧凭据永久解不开）', { timeout: 60_000 }, async () => {
@@ -254,5 +247,5 @@ test('store.key 丢失但已有 .cred：拒绝静默生成新钥（否则旧凭�
     assert.match(String(res.body.error || ''), /missing|refusing/i);
     assert.equal(existsSync(join(bridge.credDir, 'store.key')), false,
       '不能静默创建新密钥（那会让已有 .cred 永久无法解密）');
-  } finally { await bridge.stop(); rmSync(bridge.dir, { recursive: true, force: true }); }
+  } finally { await bridge.stop(); await removeDir(bridge.dir); }
 });

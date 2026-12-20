@@ -212,7 +212,6 @@ test('账号触顶记录跨进程保留（退出应用再进来仍然看得到�
       signal: AbortSignal.timeout(15000),
     }).catch((e) => ({ error: String(e?.message || e) }));
     const respText = typeof resp?.text === 'function' ? await resp.text().catch(() => '') : JSON.stringify(resp);
-    console.log('第一次请求：', resp?.status ?? '(fetch error)', String(respText).slice(0, 300));
 
     // 等落盘（saveRateStateSoon 有 2s 合并窗口）
     await new Promise((r) => setTimeout(r, 3000));

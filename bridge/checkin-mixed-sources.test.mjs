@@ -126,7 +126,6 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
   );
 
   const keys = accounts.map((a) => a.userId);
-  console.log('checkinAccountList =', JSON.stringify(keys));
 
   assert.ok(keys.includes('uid-cn-plugin'),
     '插件 OAuth 账号必须出现在签到清单里（issue #34）。实际：' + JSON.stringify(keys));

@@ -1,4 +1,7 @@
 import { createServer } from 'node:http';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 /**
  * 测试里起桥时用的端口范围 —— **唯一的端口来源**。
@@ -107,11 +110,72 @@ export async function reserveBridgePort({ exclude, tries = 20 } = {}) {
   for (let i = 0; i < tries; i += 1) {
     const port = pickBridgePort({ exclude: tried });
     tried.add(port);
+    if (!acquirePortLease(port)) continue;
     if (await isPortFree(port)) return port;
+    releasePortLease(port);
   }
   /* 全被占（极端情况）：退回纯随机，让调用方的重试逻辑兜底 */
   return pickBridgePort({ exclude });
 }
+
+const LEASE_DIR = join(tmpdir(), 'workbuddy-test-port-leases');
+const leasedPorts = new Set();
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+}
+
+function releasePortLease(port) {
+  leasedPorts.delete(port);
+  try { unlinkSync(join(LEASE_DIR, `${port}.lock`)); } catch { /* 已被清理 */ }
+}
+
+/**
+ * 跨进程端口租约：`reserveBridgePort` 不再只靠“bind 一下马上关”，而是先用
+ * 原子创建锁文件（O_EXCL）占住端口，10 个并行测试进程不会同时挑中同一个端口。
+ * 持有进程已退出的锁视为过期，可回收。
+ */
+function acquirePortLease(port, depth = 0) {
+  try {
+    mkdirSync(LEASE_DIR, { recursive: true });
+    const file = join(LEASE_DIR, `${port}.lock`);
+    try {
+      const fd = openSync(file, 'wx');
+      try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); } finally { closeSync(fd); }
+      leasedPorts.add(port);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      let holder = null;
+      try { holder = JSON.parse(readFileSync(file, 'utf8')); } catch { /* 空/损坏锁 */ }
+      const stale = !holder || !isPidAlive(holder.pid)
+        || (existsSync(file) && Date.now() - statSync(file).mtimeMs > 10 * 60 * 1000);
+      if (!stale || depth >= 2) return false;
+      try { unlinkSync(file); } catch { /* 竞争清理 */ }
+      return acquirePortLease(port, depth + 1);
+    }
+  } catch { return false; }
+}
+
+// 进程退出时释放本进程持有的锁；被强杀留下的死锁由下次 acquirePortLease 回收。
+process.once('exit', () => {
+  for (const port of [...leasedPorts]) {
+    try { unlinkSync(join(LEASE_DIR, `${port}.lock`)); } catch { /* ignore */ }
+  }
+});
+
+// 模块加载时做一次轻量清理，避免多次并行跑测试后死进程锁越积越多。
+try {
+  for (const name of readdirSync(LEASE_DIR)) {
+    if (!name.endsWith('.lock')) continue;
+    const file = join(LEASE_DIR, name);
+    try {
+      const holder = JSON.parse(readFileSync(file, 'utf8'));
+      if (!isPidAlive(holder?.pid)) unlinkSync(file);
+    } catch { /* 忽略无法解析的锁 */ }
+  }
+} catch { /* 锁目录尚不存在 */ }
 
 /**
  * 探一个端口能否 bind（在 127.0.0.1 上）。
@@ -196,7 +260,7 @@ export async function withBridgePortRetry(attempt, { retries = 5, onRetry } = {}
   const tried = new Set();
   let lastError = null;
   for (let i = 0; i < retries; i += 1) {
-    const port = pickBridgePort({ exclude: tried });
+    const port = await reserveBridgePort({ exclude: tried, tries: 8 });
     tried.add(port);
     try {
       const result = await attempt(port);

@@ -15,11 +15,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pickBridgePort, isPortInUseError, BRIDGE_PORT_MIN, BRIDGE_PORT_MAX } from '../tools/dev/bridge-ports.mjs';
+import { pickBridgePort, reserveBridgePort, isPortInUseError, BRIDGE_PORT_MIN, BRIDGE_PORT_MAX } from '../tools/dev/bridge-ports.mjs';
+import { cleanInheritedBridgeEnv, removeDir, stopChild } from '../tools/dev/test-cleanup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = join(HERE, '..', 'bridge', 'workbuddy-bridge.mjs');
@@ -46,14 +47,7 @@ function spawnTracked(command, args, options) {
 }
 
 test.after(async () => {
-  for (const child of liveChildren) {
-    try { child.kill(); } catch { /* 已经退出 */ }
-  }
-  await new Promise((resolve) => {
-    if (!liveChildren.size) { resolve(); return; }
-    const timer = setTimeout(resolve, 3000);
-    for (const child of liveChildren) child.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
+  for (const child of [...liveChildren]) await stopChild(child);
   liveChildren.clear();
 });
 
@@ -218,12 +212,8 @@ test('桥 smoke：端口写成非数值时不再抛 ERR_SOCKET_BAD_PORT', { time
       );
     }
   } finally {
-    await new Promise((resolve) => {
-      child.once('exit', resolve);
-      child.kill();
-      setTimeout(resolve, 3000);
-    });
-    rmSync(dir, { recursive: true, force: true });
+    await stopChild(child);
+    await removeDir(dir, { quiet: true });
   }
 });
 
@@ -241,12 +231,17 @@ test('桥 smoke：端口写成非数值时不再抛 ERR_SOCKET_BAD_PORT', { time
  * （同一份实现在 config.mjs 里有 `USERPROFILE` 兜底，桥这边漏了 —— 两套实现必然漂移。）
  */
 test('登录文件目录：LOCALAPPDATA / HOME 都缺时也必须给出绝对路径', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'wb-startup-authpath-'));
   const child = spawnTracked(process.execPath, [BRIDGE], {
     cwd: HERE,
     env: {
-      ...process.env,
-      WORKBUDDY_PORT: String(pickBridgePort()),
+      ...cleanInheritedBridgeEnv(),
+      WORKBUDDY_PORT: String(await reserveBridgePort()),
       WORKBUDDY_LOCAL_TOKEN: TOKEN,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_AUTO_CHECKIN: '0',
+      WORKBUDDY_DATA_DIR: join(tmp, 'data'),
+      WORKBUDDY_USAGE_FILE: join(tmp, 'usage.jsonl'),
       // 模拟"精简过 / 非交互式"的 Windows 环境：三者全空，只剩 USERPROFILE
       LOCALAPPDATA: '', HOME: '', XDG_DATA_HOME: '',
     },
@@ -270,11 +265,8 @@ test('登录文件目录：LOCALAPPDATA / HOME 都缺时也必须给出绝对路
       + '于是"桥找不到登录文件"会表现成"用户没登录"，而真凶是环境变量缺失。',
     );
   } finally {
-    await new Promise((resolve) => {
-      child.once('exit', resolve);
-      child.kill();
-      setTimeout(resolve, 3000);
-    });
+    await stopChild(child);
+    await removeDir(tmp, { quiet: true });
   }
 });
 
@@ -294,11 +286,14 @@ test('登录文件选择：两个客户端的活动文件按最近写入选，�
   utimesSync(intl, new Date(now - 30_000), new Date(now - 30_000));
   utimesSync(snapshot, new Date(now), new Date(now));
   const env = {
-    ...process.env,
-    WORKBUDDY_PORT: String(pickBridgePort()),
+    ...cleanInheritedBridgeEnv(),
+    WORKBUDDY_PORT: String(await reserveBridgePort()),
     WORKBUDDY_LOCAL_TOKEN: TOKEN,
     WORKBUDDY_AUTH_DIR: dir,
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
     WORKBUDDY_AUTO_CHECKIN: '0',
+    WORKBUDDY_DATA_DIR: join(dir, 'data'),
+    WORKBUDDY_USAGE_FILE: join(dir, 'usage.jsonl'),
   };
   delete env.WORKBUDDY_AUTH_FILE;
   const child = spawnTracked(process.execPath, [BRIDGE], { cwd: HERE, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -314,12 +309,8 @@ test('登录文件选择：两个客户端的活动文件按最近写入选，�
     assert.ok(m, `桥没打印 auth file 行，输出：\n${output.slice(-500)}`);
     assert.equal(m[1].trim(), intl, '应选最近写入的国际版活动文件，而不是国内版或快照');
   } finally {
-    await new Promise((resolve) => {
-      child.once('exit', resolve);
-      child.kill();
-      setTimeout(resolve, 3000);
-    });
-    rmSync(dir, { recursive: true, force: true });
+    await stopChild(child);
+    await removeDir(dir, { quiet: true });
   }
 });
 
@@ -451,8 +442,8 @@ test('起桥的测试必须用 bridge-ports.mjs 取端口（不能落在临时�
      *
      * 所以查两件事：引了 pickBridgePort；且没有「数字 + Math.random()」这种算式。
      */
-    if (!/pickBridgePort/u.test(src)) {
-      offenders.push(`${f}（没引用 pickBridgePort）`);
+    if (!/\b(?:pickBridgePort|reserveBridgePort)\b/u.test(src)) {
+      offenders.push(`${f}（没引用 pickBridgePort / reserveBridgePort）`);
       continue;
     }
     /*
