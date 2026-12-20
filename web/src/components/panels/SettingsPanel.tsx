@@ -126,7 +126,7 @@ export const SettingsPanel: React.FC = () => {
     setChecking(true);
     setUpdateNote(null);
     try {
-      const r = await api<UpstreamStatus>('/api/upstream-commits/check', { method: 'POST', timeoutMs: 35_000 });
+      const r = await api<UpstreamStatus>('/api/upstream-commits/check', { method: 'POST', timeoutMs: 45_000 });
       if (r._httpOk && r.ok !== false) {
         setStatus({
           ok: true,
@@ -139,14 +139,21 @@ export const SettingsPanel: React.FC = () => {
         });
         if (r.hasUpdate) void loadPreview();
         else setPreview(null);
+        const okText = r.hasUpdate
+          ? t('检查完成：发现上游新提交，可按需一键更新。', 'Check finished: new upstream commit(s) found.')
+          : t('检查完成：当前已是最新版本。', 'Check finished: already up to date.');
         setMsg(
           r.hasUpdate
             ? t('发现上游新提交。', 'New upstream commit found.')
             : t('当前已是最新版本。', 'Already up to date.'),
           'good',
         );
+        // 页面里保留一份持久结果，不随 3.2 秒的轻提示一起消失
+        setUpdateNote({ tone: 'good', text: okText });
       } else {
-        setMsg(t('检查更新失败：', 'Update check failed: ') + (r.error || ''), 'err');
+        const errText = t('检查更新失败：', 'Update check failed: ') + (r.error || '');
+        setMsg(errText, 'err');
+        setUpdateNote({ tone: 'err', text: errText });
       }
     } finally {
       setChecking(false);
@@ -388,6 +395,7 @@ export const SettingsPanel: React.FC = () => {
 
           {updateNote && (
             <div
+              id="settingsUpdateNote"
               className="flex items-start gap-1.5 text-[12px] leading-snug"
               style={{ color: updateNote.tone === 'err' ? 'var(--fail)' : 'var(--primary-text)' }}
             >

@@ -19,10 +19,15 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = dirname(HERE);
 const STATE_FILE = join(HERE, '.upstream-state.json');
 const ATOM_FEED = 'https://github.com/Ianzhyh/workbuddy-to-dsh/commits/main.atom';
 const REPO_URL = 'https://github.com/Ianzhyh/workbuddy-to-dsh';
 const CURL = process.platform === 'win32' ? 'curl.exe' : 'curl';
+const CURL_TIMEOUT_SEC = 12;
+const CURL_ATTEMPTS = 2;
+const GIT_TIMEOUT_MS = 10_000;
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 const DISCLAIMER_ZH = '仅反映仓库变化，不代表本地功能落后——本地版本含自定义修改，且在线网站与仓库独立迭代。';
 
@@ -110,12 +115,53 @@ export function selectNewCommits(commits, baselineSha) {
   return { commits: list.slice(), truncated: true };
 }
 
+function curlExitCode(error) {
+  if (Number.isInteger(error?.exitCode)) return error.exitCode;
+  const m = String(error?.message || '').match(/curl exit (\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+/** 网络类瞬时错误才重试；证书校验失败/响应内容错不盲目重试。 */
+export function isRetryableFetchError(error) {
+  const code = curlExitCode(error);
+  if ([28, 6, 7, 52, 56].includes(code)) return true;
+  return /timed out|timeout|Failed to connect|Could not resolve|Empty reply/i.test(String(error?.message || ''));
+}
+
+/**
+ * 把底层 curl/git 错误转成面向用户的说明；不把原始 `curl exit 28 ...` 直接甩到弹窗里。
+ * 原始错误仍会写到控制台日志，便于排查。
+ */
+export function formatUpstreamFetchError(error) {
+  const raw = String(error?.message || error || '');
+  const code = curlExitCode(error);
+  if (code === 28 || /timed out|timeout/i.test(raw)) {
+    return '检查更新超时：多次尝试仍连不上 GitHub（可能是网络或 GitHub 加速器/代理不稳定），请稍后重试；本地功能不受影响。';
+  }
+  if (code === 35 || /schannel|ssl|certificate|证书/i.test(raw)) {
+    return '检查更新失败：连接 GitHub 的 HTTPS 证书校验未通过（请检查系统时间或代理证书设置）；本地功能不受影响。';
+  }
+  if (code === 6 || /Could not resolve|resolve host/i.test(raw)) {
+    return '检查更新失败：无法解析 github.com（请检查网络、DNS 或代理设置）；本地功能不受影响。';
+  }
+  if (/无法启动|ENOENT/i.test(raw)) {
+    return '检查更新失败：系统缺少 curl，无法联网检查更新；本地功能不受影响。';
+  }
+  return '检查更新失败：网络或 GitHub 暂时不可用，请稍后重试；本地功能不受影响。';
+}
+
+/** 解析 `git ls-remote origin refs/heads/main` 的输出，取 main 的 40 位 sha。 */
+export function parseLsRemoteMain(stdout) {
+  const m = String(stdout || '').match(/^([0-9a-f]{40})\s+refs\/heads\/main\s*$/im);
+  return m ? m[1].toLowerCase() : '';
+}
+
 /** 取官方仓库 main 的 commit Atom feed（无 API 限流、无需凭据），返回提交列表。 */
-function fetchCommits() {
+function fetchFeedViaCurl() {
   return new Promise((resolve, reject) => {
     // 不改动代理环境：用了代理的用户需要它，curl 会读取自己的 http_proxy / https_proxy。
     // 若旧代理环境指向已退出的本地代理，curl 会失败并把 stderr 带出来（不再吞错误）。
-    const args = ['-fsSL', '--max-time', '20'];
+    const args = ['-fsSL', '--max-time', String(CURL_TIMEOUT_SEC)];
     if (process.platform === 'win32') args.push('--ssl-no-revoke');
     args.push('-H', 'User-Agent: workbuddy-dashboard-upstream-watch', ATOM_FEED);
     const child = spawn(CURL, args, { windowsHide: true });
@@ -134,7 +180,9 @@ function fetchCommits() {
     child.on('error', (err) => reject(new Error(`无法启动 ${CURL}: ${err.message}`)));
     child.on('close', (code) => {
       if (code !== 0 || !stdout) {
-        reject(new Error(`curl exit ${code}: ${(stderr || '').trim() || '无响应'}`));
+        const err = new Error(`curl exit ${code}: ${(stderr || '').trim() || '无响应'}`);
+        err.exitCode = code;
+        reject(err);
         return;
       }
       try {
@@ -144,6 +192,84 @@ function fetchCommits() {
       }
     });
   });
+}
+
+/** 兜底：网络/加速器让 curl 取不到 feed 时，用 git 直接问远端 main 的 sha（只需 git 可用）。 */
+function fetchMainShaViaGit() {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const child = spawn('git', ['ls-remote', 'origin', 'refs/heads/main'], {
+      cwd: ROOT, windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch { /* ignore */ }
+      const err = new Error('git ls-remote 超时');
+      err.exitCode = 28;
+      reject(err);
+    }, GIT_TIMEOUT_MS);
+    timer.unref?.();
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { if (stderr.length < 4096) stderr += chunk; });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`无法启动 git: ${err.message}`));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const err = new Error(`git ls-remote exit ${code}: ${stderr.trim() || '无响应'}`);
+        err.exitCode = code === 128 && /502|timed out|timeout/i.test(stderr) ? 28 : code;
+        reject(err);
+        return;
+      }
+      const sha = parseLsRemoteMain(stdout);
+      if (!sha) { reject(new Error('git ls-remote 输出里没有 main')); return; }
+      resolve(sha);
+    });
+  });
+}
+
+/**
+ * 取上游提交：curl 取 Atom feed（失败按瞬时错误重试一次）；仍失败则用 git ls-remote
+ * 兜底判断 main 是否有新 sha（此时拿不到提交列表，只保证"有没有更新"可用）。
+ */
+async function fetchCommits() {
+  let curlError = null;
+  for (let attempt = 1; attempt <= CURL_ATTEMPTS; attempt += 1) {
+    try {
+      return await fetchFeedViaCurl();
+    } catch (err) {
+      curlError = err;
+      if (attempt < CURL_ATTEMPTS && isRetryableFetchError(err)) {
+        await sleep(250);
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    const sha = await fetchMainShaViaGit();
+    return [{
+      sha,
+      date: '',
+      message: '上游 main 有新提交（网络受限，通过 git 检测到最新提交）',
+      url: `${REPO_URL}/commit/${sha}`,
+    }];
+  } catch (gitError) {
+    // 优先保留 curl 的原始病因（日志用）；格式化后再给界面
+    if (curlError) throw curlError;
+    throw gitError;
+  }
 }
 
 /**
@@ -180,9 +306,9 @@ async function runCheck() {
         console.log(`[upstream-watch] 无新提交（${commit.sha.slice(0, 8)}）`);
       }
     } catch (err) {
-      cache.error = err.message;
+      cache.error = formatUpstreamFetchError(err);
       cache.checkedAt = new Date().toISOString();
-      // 检查失败静默，绝不影响控制台
+      // 检查失败静默，绝不影响控制台；日志保留原始错误便于排查
       console.warn(`[upstream-watch] 检查失败（静默）：${err.message}`);
     }
   })();

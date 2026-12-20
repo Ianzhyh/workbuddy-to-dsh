@@ -111,7 +111,7 @@ if (action === 'open') {
       const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/check`, {
         method: 'POST',
         headers: { 'x-workbuddy-panel': '1' },
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.timeout(55000),
       });
       const body = await res.json().catch(() => ({}));
       process.stdout.write(asciiJson({

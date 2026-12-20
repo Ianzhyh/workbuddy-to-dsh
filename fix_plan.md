@@ -448,3 +448,16 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 3. **冻结状态是否成立**
    - **按你给出的最终验证条件（所有列出的检查全部通过）严格判定：不成立**——唯一未通过项是 `test:ui`（14/42，28 项改版前过期测试债），其余测试、静态检查、安装/发版演练、doctor、关键页截图、A/B 定性、anti-slop 均通过。
    - **代码与交付物层面**：7 项冻结前收尾工作已逐项提交、证据落盘、工作区除既有未跟踪目录外干净，产品改动已完成且无已知新 bug；是否接受旧 `test:ui` 测试债并冻结发版，由你决定，我不替你决定。
+
+## 10. 检测更新失败与结果提示消失修复（2026-12-20 追加）
+
+- **复现**：本机 `github.com` 被 hosts 指向 `127.0.0.1`（Steam++ 加速器监听 443，当前不稳定），直接执行原检测命令等价请求 `curl.exe -fsSL --max-time 20 --ssl-no-revoke -H "User-Agent: workbuddy-dashboard-upstream-watch" https://github.com/Ianzhyh/workbuddy-to-dsh/commits/main.atom` 实测返回 `curl: (28) Operation timed out after 20008 milliseconds with 0 bytes received`（与用户截图一致）；同一网络下多次请求有时 6–11 秒成功、有时 502/超时。原实现只尝试一次 curl（20s），失败把原始 `curl exit 28...` 直接塞进托盘弹窗；同时托盘「正在检测更新/正在更新/后台更新已开始/更新完成」等提示是 `Show-Toast`（2.8 秒自动消失），网页设置页检查结果只走 `FloatingToast`（3.2 秒消失），用户看不到持久结果。
+- **修复**：
+  1. **`dashboard/upstream-watch.mjs`**：检测请求改为 curl 最多 2 次尝试（每次 `--max-time 12`，仅超时/连接类瞬时错误重试）；仍失败则用 `git ls-remote origin refs/heads/main` 兜底判断是否有新 sha（10s 超时，拿不到提交列表时给合成提交说明）；新增 `formatUpstreamFetchError()` 把 timeout/TLS/DNS/缺 curl 转成可读中文提示且不含原始 `curl exit ...`（原始错误仍写服务端日志），`isRetryableFetchError()` 与 `parseLsRemoteMain()` 纯函数可测。上游检查最长约 12×2+10=34s。
+  2. **控制台设置页 `web/src/components/panels/SettingsPanel.tsx`**：`handleCheck` 超时 35s→45s；检查成功/失败都在页面内写入持久 `updateNote`（新增 `id="settingsUpdateNote"`，显示「检查完成：当前已是最新版本。」/「检查完成：发现上游新提交…」/「检查更新失败：…」），即使 3.2 秒轻提示消失，结果仍留在设置卡片里。
+  3. **Windows 托盘 `tools/tray-manager.ps1`**：`WbToastForm`/`Show-Toast` 支持自定义停留时长；「正在检测更新」提示保持 45s、「正在更新」保持 60s，结果到达时 `Hide-Toast` 后弹持久 `Show-Dialog`；检测失败/更新失败弹窗按钮改为「重试 / 知道了」（点重试直接重新执行）；更新开始/完成/已是最新也改为持久弹窗，不再只闪 2.8s toast；检测子进程超时 50s→70s。`tools/tray-actions.mjs` check-update 的 fetch 超时 45s→55s。PowerShell 语法解析 0 错误。
+- **先红后绿**：
+  - `lib/upstream-watch.test.mjs` 新增 3 条（错误友好化不泄漏 `curl exit 28`、重试分类、ls-remote 解析）：实现前导入新函数即红；实现后通过（该文件 6/6）。
+  - 新增 UI 回归 `tools/dev/test-settings-check-persistent.mjs`（设置页点击立即检查，等待 3.8 秒后持久提示仍在）：修复前 `等待超时：检查结果显示在持久提示区` 红；`npm run web:build` 后绿（输出 `✓ 3.8 秒后检查结果仍在页面保留：检查完成：当前已是最新版本。`、`✓ 页面无未捕获错误`）。
+  - 实测 `node tools/check-upstream.mjs`：1 次请求成功（998ms，exit 2 提示发现 8 个上游新提交，中文说明正常）；网络不可用时超时提示已收敛为「检查更新超时：多次尝试仍连不上 GitHub…稍后重试；本地功能不受影响」。
+- **验证**：`npm run test:lib` **387 通过 / 0 失败**；`npm run test:plugin` **489 通过 / 0 失败 / 1 跳过**；`npm run lint`、`vendor:check`、`check:types` 通过；`dashboard/public/index.html` 与 `dsh-plugin/vendor/dashboard/{public/index.html,upstream-watch.mjs}` 已同步。运行中的旧托盘/控制台进程需重启后才会加载本次修复（本轮未停止用户服务）。 | ✅ 完成 |

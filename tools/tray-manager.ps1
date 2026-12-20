@@ -372,11 +372,14 @@ public class WbToastForm : Form {
   private int mOriginY;
   private DateTime mStarted;
   private const int EnterMs = 180;
-  private const int HoldMs = 2800;
+  private const int DefaultHoldMs = 2800;
   private const int ExitMs = 140;
   private bool mClosing;
-  public WbToastForm(string title, string text, string tone, bool dark) {
+  private int mHoldMs = DefaultHoldMs;
+  public WbToastForm(string title, string text, string tone, bool dark) : this(title, text, tone, dark, DefaultHoldMs) { }
+  public WbToastForm(string title, string text, string tone, bool dark, int holdMs) {
     mTitle = title ?? ""; mText = text ?? "";
+    if (holdMs > 0) { mHoldMs = holdMs; }
     mScale = WbDraw.ScreenScale();
     mBg = dark ? Color.FromArgb(34, 34, 37) : Color.FromArgb(255, 255, 255);
     mFg = dark ? Color.FromArgb(245, 245, 247) : Color.FromArgb(29, 29, 31);
@@ -418,12 +421,12 @@ public class WbToastForm : Form {
       Location = new Point(Location.X, mOriginY + (int)((1.0 - e) * 10.0 * mScale));
       return;
     }
-    if (ms < EnterMs + HoldMs) {
+    if (ms < EnterMs + mHoldMs) {
       Opacity = 1;
       Location = new Point(Location.X, mOriginY);
       return;
     }
-    double o = ms - EnterMs - HoldMs;
+    double o = ms - EnterMs - mHoldMs;
     if (o < ExitMs) {
       double t = o / ExitMs;
       double e = t * t; // exit 更快、加速离开
@@ -865,11 +868,18 @@ function Test-SystemDarkTheme {
   } catch { }
   return $false
 }
-function Show-Toast([string]$Title, [string]$Text, [string]$Tone = 'info') {
+function Hide-Toast {
+  if ($script:toast) {
+    try { $script:toast.Dismiss() } catch { }
+    try { $script:toast.Dispose() } catch { }
+    $script:toast = $null
+  }
+}
+function Show-Toast([string]$Title, [string]$Text, [string]$Tone = 'info', [int]$HoldMs = 2800) {
   try {
-    if ($script:toast) { try { $script:toast.Dismiss() } catch { } ; try { $script:toast.Dispose() } catch { } }
+    Hide-Toast
     $dark = Test-SystemDarkTheme
-    $t = New-Object WbToastForm($Title, $Text, $Tone, $dark)
+    $t = New-Object WbToastForm($Title, $Text, $Tone, $dark, $HoldMs)
     $script:toast = $t
     $t.Show()
   } catch {
@@ -1010,17 +1020,20 @@ function Open-CommitUrl([string]$url) {
 
 function Handle-UpdateCheckResult {
   param([string]$out, [string]$err)
+  Hide-Toast
   $info = $null
   if ($out) { try { $info = $out | ConvertFrom-Json } catch { $info = $null } }
   if (-not $info) {
     $detail = if ($out) { $out } elseif ($err) { $err } else { '控制台服务未就绪或返回数据无法解析。' }
-    [void](Show-Dialog '检测更新失败' $detail @('知道了') -Tone 'fail' -Icon 'error' -Footer '请先点「重启服务」后重试。')
+    $ans = Show-Dialog '检测更新失败' $detail @('重试', '知道了') -Tone 'fail' -Icon 'error' -Footer '请先点「重启服务」后重试。'
+    if ($ans -eq 0) { Check-Updates }
     return
   }
   $disc = [string]$info.disclaimer
   if (-not $info.ok) {
     $msg = if ($info.error) { [string]$info.error } else { '未知错误' }
-    [void](Show-Dialog '检测更新失败' $msg @('知道了') -Tone 'fail' -Icon 'error' -Footer $disc)
+    $ans = Show-Dialog '检测更新失败' $msg @('重试', '知道了') -Tone 'fail' -Icon 'error' -Footer $disc
+    if ($ans -eq 0) { Check-Updates }
     return
   }
   if ($info.hasUpdate -and ($info.commit -or ($info.commits -and $info.commits.Count -gt 0))) {
@@ -1069,36 +1082,40 @@ function Handle-UpdateCheckResult {
 }
 function Handle-UpdateResult {
   param([string]$out, [string]$err)
+  Hide-Toast
   $upd = $null
   if ($out) { try { $upd = $out | ConvertFrom-Json } catch { $upd = $null } }
   if ($upd -and $upd.ok -and $upd.started) {
-    Show-Toast '后台更新已开始' '正拉取最新代码并重启控制台与桥 · 稍后刷新页面' 'good'
+    [void](Show-Dialog '后台更新已开始' '正拉取最新代码并重启控制台与桥 · 稍后刷新页面' @('知道了') -Tone 'good' -Icon 'update')
   } elseif ($upd -and $upd.ok -and $upd.updated) {
     $to = [string]$upd.to
     if ($to.Length -gt 8) { $to = $to.Substring(0, 8) }
-    Show-Toast '更新完成' ('已更新到 ' + $to + ' · 控制台与桥正在重启') 'good'
+    [void](Show-Dialog '更新完成' ('已更新到 ' + $to + ' · 控制台与桥正在重启') @('知道了') -Tone 'good' -Icon 'check')
   } elseif ($upd -and $upd.ok -and $upd.upToDate) {
-    Show-Toast '已是最新版本' '当前无需更新' 'good'
+    [void](Show-Dialog '已是最新版本' '当前无需更新' @('知道了') -Tone 'good' -Icon 'check')
   } else {
     $e = if ($upd -and $upd.error) { [string]$upd.error } elseif ($out) { $out } elseif ($err) { $err } else { '未知错误' }
-    [void](Show-Dialog '更新失败' $e @('知道了') -Tone 'fail' -Icon 'error')
+    $ans = Show-Dialog '更新失败' $e @('重试', '知道了') -Tone 'fail' -Icon 'error'
+    if ($ans -eq 0) { Start-UpdateAsync }
   }
 }
 function Start-UpdateAsync {
-  Show-Toast '正在更新' '正在后台拉取并重启控制台与桥…'
+  Show-Toast '正在更新' '正在后台拉取并重启控制台与桥…' 'info' 60000
   Start-NodeAsync @($Actions, 'update') { param($o, $e) Handle-UpdateResult $o $e } 45000
 }
 function Check-Updates {
   # 不再同步阻塞 UI：先给轻提示，node helper 在后台查，结果经 pollTimer 回到 UI 线程。
-  Show-Toast '正在检测更新' '正在检查上游仓库的新提交…'
+  # 检测可能经历 curl 重试 + git 兜底（最长 ~35s），轻提示要一直留到结果弹窗出现。
+  Show-Toast '正在检测更新' '正在检查上游仓库的新提交…' 'info' 45000
   if (-not (Test-Server)) {
     Start-Server
     if (-not (Wait-ServerReady 10000)) {
+      Hide-Toast
       [void](Show-Dialog '检测更新失败' '控制台服务启动失败，暂时无法检查更新。' @('知道了') -Tone 'fail' -Icon 'error' -Rows @("日志文件|$Root\dashboard\server.err.log"))
       return
     }
   }
-  Start-NodeAsync @($Actions, 'check-update') { param($o, $e) Handle-UpdateCheckResult $o $e } 50000
+  Start-NodeAsync @($Actions, 'check-update') { param($o, $e) Handle-UpdateCheckResult $o $e } 70000
 }
 function Handle-ServiceResult {
   param([string]$action, [string]$out, [string]$err)
