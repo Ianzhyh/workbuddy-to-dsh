@@ -451,6 +451,53 @@ test('换账号后积分/签到缓存必须作废（回归：面板把 A 账号�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('冷启动 status：首次快照不等待慢积分上游；后台预热复用且失败不拖垮', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-status-cold-'));
+  try {
+    const { ctx } = fakeCtx();
+    const result = apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false, routes: false,
+    });
+    result.supervisor.probe = async () => ({ state: 'running', health: { auth: { userId: 'u-cold' } } });
+    result.consoleSupervisor.probe = async () => ({ state: 'stopped' });
+    result.adapter.catalogCache = { at: Date.now(), models: [{ id: 'm-cold' }] };
+    result.client.requests = async () => ({ requests: [] });
+    result.client.checkin = async () => ({ ok: true, status: {}, auto: { auto: false } });
+
+    let quotaCalls = 0;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    result.client.quota = async () => {
+      quotaCalls += 1;
+      await gate;
+      return { ok: true, total: 777, packages: [] };
+    };
+
+    const t0 = performance.now();
+    const snap1 = await result.snapshot({});
+    const firstMs = performance.now() - t0;
+    assert.ok(firstMs < 400, `首次 status 不能被慢积分上游拖住（实际 ${Math.round(firstMs)}ms）`);
+    assert.equal(snap1.quota, null, '预热还没完成时首次快照先返回空积分');
+    assert.equal(quotaCalls, 1, '首次快照应已在后台发起一次（去重后的）积分预热');
+
+    release();
+    await new Promise((r) => setTimeout(r, 30));
+    const snap2 = await result.snapshot({});
+    assert.equal(snap2.quota?.total, 777, '后台预热完成后下一次快照应直接拿到积分');
+    assert.equal(quotaCalls, 1, '预热结果必须复用，不能再打一次上游');
+
+    // 预热/刷新失败不能拖垮快照（下一次请求仍正常返回，并如实报 quotaError）
+    result.state.quotaCache = { at: 0, value: null, error: '', account: null };
+    result.client.quota = async () => { throw new Error('quota upstream down'); };
+    const t1 = performance.now();
+    const snap3 = await result.snapshot({});
+    assert.ok(performance.now() - t1 < 400, '上游失败也不能把 status 拖住');
+    assert.equal(snap3.quota, null);
+    assert.match(String(snap3.quotaError), /quota upstream down/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('web-search 就绪度必须核对真实令牌（回归：localToken 被同名变量遮蔽）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-search-status-'));
   try {

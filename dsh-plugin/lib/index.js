@@ -2075,10 +2075,10 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
-  /** 后台刷新积分（在途去重）。同账号缓存过期时先回旧值，不让 8 秒轮询被上游拖住。 */
+  /** 后台刷新积分（在途去重）。同账号缓存过期或冷启动时先返回当前值，不让状态页被上游拖住。 */
   let bgQuotaInflight = null;
   function refreshQuotaInBackground(account) {
-    if (bgQuotaInflight) return;
+    if (bgQuotaInflight) return bgQuotaInflight;
     bgQuotaInflight = (async () => {
       try {
         const value = await client.quota();
@@ -2096,7 +2096,24 @@ export function apply(ctx, rawConfig = {}) {
       }
     })();
     bgQuotaInflight.catch(() => {});
+    return bgQuotaInflight;
   }
+
+  /**
+   * 冷启动预热：桥已就绪时立刻后台取一次积分并写入 quotaCache，
+   * 首次 `/workbuddy/status` 不必再同步等一个 600ms 级上游往返。
+   * 任何失败都只吞掉，由后续快照/显式刷新重试，绝不能拖垮插件启动。
+   */
+  function prewarmStatusQuota(health) {
+    try {
+      const account = bridgeAccountOf({ health });
+      if (state.bridgeAccount === null && account) state.bridgeAccount = account;
+      refreshQuotaInBackground(state.bridgeAccount);
+    } catch { /* 预热失败不影响启动；留给正常快照路径 */ }
+  }
+
+  /** 冷启动首次 status 最多等预热这么久；慢上游继续在后台，不把状态页拖到 600ms。 */
+  const COLD_QUOTA_WAIT_MS = 80;
 
   async function snapshot({ signal, quota = false } = {}) {
     // 面板切号只改 .state.json；插件每次取快照前同步，保证下面的探测/重启
@@ -2130,13 +2147,26 @@ export function apply(ctx, rawConfig = {}) {
       || staleQuota
       || expiredQuota;
     if (probe.state === 'running' && wantQuota) {
-      if (expiredQuota && !quota) {
+      const coldQuota = !state.quotaCache.value;
+      if ((expiredQuota || coldQuota) && !quota && !staleQuota) {
         /*
          * 同账号 TTL 过期：stale-while-revalidate。先返回手里的旧值（带 quotaAt 给界面
          * 标注更新时间），后台去取新值，下一次轮询拿到；不再每 120 秒把 status 拖慢
          * 一个上游往返（实测 550–680ms）。强制刷新（?quota=1 / /workbuddy/quota）仍同步等新值。
+         *
+         * 冷缓存（刚启动/没预热完）走同一思路：后台发起一次刷新，只做很短的有界等待
+         * （本地桥快时首屏仍带积分），慢上游直接返回空积分，绝不把首次 status 拖到 600ms。
+         * 账号切换（staleQuota）仍同步等新值，避免把旧账号积分挂到新账号名下。
          */
-        refreshQuotaInBackground(state.bridgeAccount);
+        const warm = refreshQuotaInBackground(state.bridgeAccount);
+        if (coldQuota && warm) {
+          await Promise.race([
+            warm.catch(() => {}),
+            new Promise((resolve) => { const t = setTimeout(resolve, COLD_QUOTA_WAIT_MS); t.unref?.(); }),
+          ]);
+          quotaValue = state.quotaCache.value;
+          quotaError = state.quotaCache.error;
+        }
       } else {
       try {
         quotaValue = await client.quota(signal);
@@ -3255,6 +3285,8 @@ async function maybeAutoSwitchAccount() {
            * 用户发第一条消息时目录通常已经就位。
            */
           adapter.warmup().catch(() => {});
+          // 冷启动预热积分：把首次 status 的 600ms 级上游等待挪到后台（失败不影响启动）。
+          prewarmStatusQuota(result.health);
           log(`桥已就绪：${supervisor.baseUrl}/v1（pid ${result.health?.pid}${result.reused ? '，复用已有实例' : '，本次新拉起'}）`);
           void maybeAutoConfigureWebSearch('bridge-ready');
         } else {
