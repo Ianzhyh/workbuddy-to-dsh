@@ -12,7 +12,7 @@
  * 这里复用客户端的解析函数，避免发布侧与更新侧各写一套校验值格式。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseChecksumFile } from '../../dsh-plugin/lib/release-update.mjs';
@@ -120,7 +120,22 @@ function main(argv) {
   return 0;
 }
 
-if (resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+/**
+ * 是否作为入口脚本运行：两侧都取 realpath。
+ * macOS 的 tmpdir 是 `/var/...`（指向 `/private/var/...` 的符号链接），Node 对主模块
+ * 的 import.meta.url 已解析成真实路径，直接用 resolve(argv[1]) 比较会不相等 →
+ * 脚本静默什么都不做、退出码 0、stdout 为空。
+ */
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (err) {

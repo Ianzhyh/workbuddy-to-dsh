@@ -7,7 +7,7 @@
  * 缺 sidecar（生成失败或被删）时立即非零退出，不靠人工记忆保证发版完整性。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateChecksum, verifyChecksum } from './release-checksum.mjs';
@@ -101,7 +101,17 @@ function main(argv) {
   console.log(`✓ 发版包已就绪：${result.asset}`);
 }
 
-if (resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+/** 入口判断两侧取 realpath：macOS tmpdir 符号链接下 resolve(argv[1]) 会与 import.meta.url 不相等。 */
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   try {
     main(process.argv.slice(2));
   } catch (err) {
