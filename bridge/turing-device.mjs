@@ -24,7 +24,7 @@
  */
 import { spawn as spawnChild, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -73,7 +73,8 @@ function readJsonFile(readFile, file) {
 export function parseRegQueryInstallRoots(text) {
   const roots = [];
   const add = (p) => {
-    const dir = dirname(String(p || '').replace(/^"+|"+$/g, '').replace(/,\d+$/, '').trim());
+    // 输入永远是 Windows 注册表路径：用 win32.dirname，避免在 Linux/macOS 上把 `\` 当普通字符
+    const dir = win32.dirname(String(p || '').replace(/^"+|"+$/g, '').replace(/,\d+$/, '').trim());
     if (dir && !roots.includes(dir)) roots.push(dir);
   };
   for (const line of String(text || '').split(/\r?\n/)) {
