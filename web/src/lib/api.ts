@@ -15,7 +15,7 @@ export interface ApiResult<T> {
  * 前端类型与渲染都按字符串处理；在 API 边界统一转成可读文本，避免对象直接
  * 作为 React 子节点导致整页崩溃（#31，控制台正文空白）。
  */
-export function normalizeApiError(value: unknown): string | undefined {
+function normalizeApiError(value: unknown): string | undefined {
   if (value == null) return undefined;
   if (typeof value === 'string') return value;
   if (typeof value === 'object') {

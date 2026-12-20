@@ -176,3 +176,37 @@
 | 5 | 控制台页面正文为空：复现、定位与修复 | **复现**：先跑 `.tmp-bench/check-console-ui-header.mjs` 得到 `fetch /api/* total=21, 403=0` 但 `body text sample` 为空；用 `.tmp-bench/repro-console-blank.mjs` 启动真实控制台（隔离 home，沿用当前环境连接）采集 DOM/截图/控制台异常：修复前 `bodyTextLen=0`、`rootChildCount=0`、`rootHtmlLen=0`、`rootRect.h=0`，标题为 `⚠ 桥有响应但异常 · WorkBuddy 本地 API 桥`，页面抛 `Uncaught Error: Minified React error #31 ... object with keys {message,type,code}`；截图 `.tmp-bench/console-blank.png` 为纯深色空白。**定位（真实 bug，不是检查方式问题）**：本机存在令牌不一致的在跑桥时，`/api/checkin/accounts` 与 `/api/checkin?refresh=1` 透传桥 401 JSON `{error:{message,type,code}}`；`web/src/lib/api.ts` 的 `api()` 原样展开响应，`error` 保持对象；`CheckinPanel.tsx` 直接 `{checkinAccounts.error || ...}` 作为 React 子节点渲染 → React #31 卸载整棵 `#root`，控制台白屏（`innerText` 为空是真实白屏表现）。<br>**修复**：在 `web/src/lib/api.ts` 新增 `normalizeApiError()`，API 边界把对象错误转为可读字符串（优先 `message`，否则 JSON 字符串），`api()` 与 `connectRead()` 均归一化；`npm run web:build` 重新构建并同步 vendor。**先红后绿**：新增回归 `tools/dev/test-api-error-object.mjs`（桩 `/api/checkin/accounts` 401 返回对象错误），修复前等待 `#acctCheckinBox` 错误文本 8s 超时失败；修复后通过：`✓ 控制台正文正常渲染（5163 字符，root 子节点 1）`、`✓ 未出现 React #31`、`✓ 对象错误被转成可读字符串显示在签到面板`。真实进程复测：`bodyTextLen=4662`、`rootChildCount=2`、无 Uncaught 异常，截图 `.tmp-bench/console-after.png` 显示完整控制台；`npm run check:types`、`vendor:check` 通过。 | ✅ 完成 |
 | 6 | 插件 status 首屏积分：持久化上次积分缓存、首屏显示并标注时间、预热完成后自动补刷 | **实现**（`dsh-plugin/lib/index.js`）：<br>① 新增 `quotaCachePath()`（`runtimeDataDir()/quota-cache.json`）、`readPersistedQuotaCache()`、`writePersistedQuotaCache()`（同目录临时文件 + `renameSync` 原子替换，失败吞掉不影响主流程）、`clearPersistedQuotaCache()`；只存 `{version,at,value,account}`（积分展示值与取得时刻/账号，不含令牌）；<br>② `apply` 初始化 `quotaCache` 时从磁盘读回并标 `persisted:true`；`snapshot()` 对 `persisted` 缓存走 stale-while-revalidate：首屏立即返回缓存值与原 `quotaAt`，同时启动 `refreshQuotaInBackground()`（与 `prewarmStatusQuota` 共用同一在途去重），成功后更新 `quotaCache` 并原子写回，`quotaAt` 更新；面板既有 8 秒轮询下一次快照自动拿到新值；`?quota=1` 仍强制同步取新值；<br>③ 保护：坏缓存 JSON 当不存在；账号不匹配的持久化缓存不在首屏显示（首次识别桥账号时即作废并删盘，`staleQuota` 路径仍同步取新账号）；桥换号、`invalidateUpstreamCaches()`、同步取分发现账号错位时清理磁盘缓存；刷新失败保留旧值与旧时间戳（不伪装成新时间）。<br>**先红后绿**：新增 `dsh-plugin/tests/plugin.test.mjs` 用例「积分缓存持久化：重启后首屏先显示上次缓存并标注时间，后台预热完成后自动补刷」——修复前在“积分缓存必须落盘到数据目录”处红；修复后绿（首屏 `<300ms` 返回旧值 111 且 `quotaAt` 保留，后台预热释放后下一次快照自动变 222、`quotaAt` 更新、磁盘写回 222；坏 JSON 正常重新取分 333；旧账号缓存不显示给新账号 B，直接取到 444）。`npm run test:plugin`：**473 通过、0 失败、9 跳过**。<br>**实测首屏带积分耗时**（`.tmp-bench/plugin-status-persist-bench.mjs`，隔离 home，先 seed 落盘，再 3 次新子进程 warm 启动，quota 上游延迟 600ms；结果 `.tmp-bench/plugin-status-persist-after-2026-12-20.json`）：samples `firstMs=73.7 / 52 / 77.9`，中位 **73.7ms**，三次首屏均 `firstQuota=true`、`firstTotal=1234`，并带上次 `firstQuotaAt`；等 700ms 后第二次快照中位 31.2ms、`quotaUpdated=true`（已补刷新值）。对比历史基线首次含积分 669.9ms。 | ✅ 完成 |
 | 7 | 跨进程续传文件锁 + 定期清理（并发先红后绿） | **实现**（`dsh-plugin/lib/plugin-update.mjs`）：<br>① 新增 `acquireDownloadLock(cacheDir, {timeoutMs, pollMs})`：锁文件 `${cacheDir}.lock` 用 `openSync(...,'wx')` 原子创建，内容 `{pid,at,token}`；持有方在 `runPackageUpdate` 整个缓存生命周期（创建/清理 meta、下载、校验、安装、成功或失败清理缓存）持有锁，`finally` 中按 token 校验后释放；等待方每 75ms 轮询，遇到死 pid（`process.kill(pid,0)` 不存在）/锁龄超 15 分钟/损坏且过期锁立即回收；等待超过 10 分钟明确报“另一个更新进程正在下载同一版本，等待超时（请稍后重试）”而不是并发写；<br>② `pruneDownloadCache` 跳过仍被有效锁保护的目录（含旧式 `dl-*`），避免周期清理删掉另一个进程正在续传的缓存；<br>③ `createPluginUpdater` 启用周期清理定时器（默认 6 小时，`unref` 不拖住进程退出；测试可用 `cleanupIntervalMs` 调节，`stopCleanup()` 清理），不再只依赖“开始更新时顺手扫”。<br>**先红后绿**：新增 3 个用例——①「跨进程续传文件锁：两个进程同时下同一 URL/版本不会并发写坏缓存」：子进程各用独立插件目录、共享 stateDir，经本地 HTTP 服务（128KB 不可压缩载荷、确定性种子、分块慢发）同时更新同一 URL/版本；修复前 **`maxActiveGets=2`** 失败，修复后 **`maxActiveGets=1、totalGets=2`**、两进程均 `status=done` 且安装 `2.0.0` 字节一致、无 `.lock` 残留；②「跨进程下载锁：死进程遗留锁可回收，活锁未释放时超时报错而不是并发写」通过；③「断点续传缓存清理：周期性自动触发，不依赖开始更新；不删其它进程正在锁定的目录」修复前 3s 等待后过期目录仍在（红），修复后过期/旧式遗留目录被删、有效锁目录保留（绿）。<br>验证：`npm run test:plugin` **476 通过、0 失败、9 跳过**；eslint 通过；零新增依赖。 | ✅ 完成 |
+
+## 8. 第四轮收尾与「可以发版了吗」自评（2026-12-20）
+
+### 全套验证（最终实测）
+
+- `npm run test:lib`：**381 通过 / 0 失败**
+- `npm run test:plugin`：**476 通过 / 0 失败 / 9 跳过**
+- `npm run test:bridge`：**459 通过 / 0 失败**（另：并行 10 份原始日志 `.tmp-bench/bridge-par-after3/run-1..10.log`，10/10 次均 `tests=459 pass=459 fail=0`，stderr 均 0 字节）
+- `npm run lint`、`npm run vendor:check`、`npm run check:pack`、`npm run check:types`：通过
+- `npm run verify:standalone`、`npm run verify:github`、`npm run release:drill`：本轮全部改动后复跑全部通过（日志 `.tmp-bench/release-drill-final-2026-12-20.log`；含真实打包 sidecar 门禁、本地模拟下载校验安装、健康检查、1.26.2 模拟失败自动回滚）
+- 首屏积分基准（`.tmp-bench/plugin-status-persist-after-2026-12-20.json`）：持久化缓存重启后首屏带积分中位 **73.7ms**（samples 73.7 / 52 / 77.9ms），首屏均带旧值与旧 `quotaAt`；后台补刷后第二次快照中位 31.2ms 且值已更新
+- 四项基准复测（`node tools/dev/bench.mjs --runs 3 --out .tmp-bench/round4-after-2026-12-20.json`，无并发负载下复跑两次取最终文件）：
+
+  | 指标 | 上一轮复测（round3） | 本轮复测（round4） | 变化 |
+  |---|---|---|---|
+  | 桥启动 | 127ms | 157ms | +30ms |
+  | 首 token | 174ms | 174ms | 0 |
+  | 桥 TTFB 开销 | 6ms | 7ms | +1ms |
+  | 流尾部转发 | 3ms | 3ms | 0 |
+  | 控制台启动 | 266ms | 330ms | +64ms |
+  | 控制台文档 | 25ms | 39ms | +14ms |
+  | 首屏 API 并发批 | 163ms | 210ms | +47ms |
+
+  如实记录：本轮两次独立干净复测的启动/文档类指标都高于上一轮（桥启动 157/161ms、控制台启动 330/339ms、首屏并发批 181/210ms），首 token 与流式转发持平；本轮改动只涉及存档快照字节捕获、错误归一化、缓存落盘/锁等，未定位到与启动热路径的因果，按同机环境波动对待但不掩盖差异。
+- anti-slop：`dead:code` 摘要 `deadFiles=0`、`unusedExports=0`、`staleAllowlistEntries=0`；去掉 `normalizeApiError` 不必要的 `export`；`git diff --check` 干净；无新增 TODO/调试残留/冲突标记；未新增依赖、未改版本号、规则文档与用户 `.env` 未改、未 push、未发版。
+
+### 还差什么 / 风险（只陈述，不替决定）
+
+1. **真实发布链路尚未执行**：按规矩没有改版本号、没有 push/tag、没有 `gh release`/`npm publish`。`verify-release` 对“新版本缺 sidecar 必须报错”的路径目前由单测、本地演练与对真实已发布老资产 `v1.26.1` 验证；真正发布新 tag 后仍需对线上资产跑一次 `node tools/dev/verify-release.mjs <新tag>` 做发布后确认。
+2. **旧 `.env` 迁移成本**：已有用户的 `.env` 若含 `NODE_OPTIONS`、代理/TLS、上游覆盖等危险键，现在会被拒绝并打印迁移命令（需用户自行改到进程/系统环境变量）；`WORKBUDDY_LAN`、`WORKBUDDY_LOCAL_TOKEN` 等允许来自 `.env` 但启动会明确警告来源，且 `.env` 是明文文件，接受与否需要用户知情。
+3. **首屏积分缓存语义**：重启后首屏先显示上次落盘积分与旧时间戳，后台预热/补刷完成前可能短暂看到旧值；当前未给持久化文件设置最长展示期（靠时间戳标注）；界面依赖既有 8 秒轮询在下一周期拿到补刷结果，不是服务端推送；`quota-cache.json` 位于数据目录，含积分展示值与账号 id、不含令牌；写盘失败会静默退回内存缓存。
+4. **跨进程下载锁边界**：锁对同一 `stateDir` 下同 URL/版本缓存生效；不同 `stateDir` 不共享缓存因此也不冲突。锁回收依赖 pid 存活判断 + 15 分钟锁龄上限；Windows 极端 pid 复用时，遗留锁可能让等待方最多等 10 分钟后明确超时失败（不会并发写坏）；周期清理默认 6 小时，`unref` 不阻止进程退出，但插件卸载路径目前没有显式调用 `stopCleanup()`（进程退出会回收）。
+5. **验证环境边界**：bridge 10 次并行、回归测试与基准均在本机 Windows 实测；CI 因未 push 未验证。相关回归仅跑了新增 `test-api-error-object.mjs` 与 `api-error` 过滤用例；全量 `test:ui`/`panel:check` 未在本轮复跑，且既有 `tools/dev/test-r11-checkin-ui.mjs` 在本轮基线即存在与本次无关的旧断言漂移（`loadCheckin` 未定义/文案精确匹配差异），未纳入本轮改动。
+6. 工作区原有未跟踪目录 `output/dsh-connect-stats/`、`output/tray-preview/` 本轮未改动、未提交；真实机上正在运行的用户服务（8790/8792）未被停止。
