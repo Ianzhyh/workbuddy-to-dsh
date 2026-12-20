@@ -25,8 +25,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync,
-  rmSync, statSync, writeFileSync,
+  closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync,
+  rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -44,7 +44,96 @@ const HISTORY_LIMIT = 20;
 const BACKUP_KEEP = 3;
 export const DOWNLOAD_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DOWNLOAD_CACHE_MAX_ENTRIES = 5;
+const DOWNLOAD_CACHE_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DOWNLOAD_LOCK_STALE_MS = 15 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+/** 某个下载缓存目录当前是否被有效跨进程锁保护（供清理逻辑跳过）。 */
+function isDownloadCacheLocked(dir, now = Date.now()) {
+  const lockFile = `${resolve(String(dir || ''))}.lock`;
+  let st;
+  try { st = statSync(lockFile); } catch { return false; }
+  if (!st.isFile()) return false;
+  try {
+    const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
+    const at = Number(raw?.at);
+    const when = Number.isFinite(at) ? at : st.mtimeMs;
+    if (pidAlive(raw?.pid) && now - when <= DOWNLOAD_LOCK_STALE_MS && now >= when - 60_000) return true;
+  } catch {
+    // 刚创建、内容还没写完的锁文件：给一个很短的新鲜窗口
+    if (now - st.mtimeMs <= 2_000) return true;
+  }
+  return false;
+}
+
+/**
+ * 同一缓存目录（URL + 版本 + 资产名）的跨进程下载锁。
+ * 用 `wx` 原子创建锁文件；等待方轮询直到前一个进程释放；进程崩溃留下的死 pid
+ * 锁会立即回收，超时则失败而不是并发写同一个 archive.bin。
+ * @returns {Promise<{lockFile: string, release: () => void}>}
+ */
+export async function acquireDownloadLock(cacheDir, {
+  timeoutMs = 10 * 60 * 1000,
+  pollMs = 75,
+  now = () => Date.now(),
+} = {}) {
+  const lockFile = `${resolve(String(cacheDir || ''))}.lock`;
+  mkdirSync(dirname(lockFile), { recursive: true });
+  const token = randomBytes(8).toString('hex');
+  const deadline = now() + Math.max(0, Number(timeoutMs) || 0);
+  for (;;) {
+    try {
+      const fd = openSync(lockFile, 'wx');
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now(), token }), 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return {
+        lockFile,
+        release() {
+          try {
+            const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
+            if (raw?.token === token) unlinkSync(lockFile);
+          } catch { /* 锁已被回收/删除 */ }
+        },
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let stale = false;
+      try {
+        const raw = JSON.parse(readFileSync(lockFile, 'utf8'));
+        const at = Number(raw?.at);
+        const age = now() - (Number.isFinite(at) ? at : 0);
+        if (!pidAlive(raw?.pid) || !Number.isFinite(age) || age > DOWNLOAD_LOCK_STALE_MS) stale = true;
+      } catch {
+        try {
+          const st = statSync(lockFile);
+          if (now() - st.mtimeMs > 2_000) stale = true;
+        } catch { continue; }
+      }
+      if (stale) {
+        try { unlinkSync(lockFile); } catch { /* 另一个等待者先回收了 */ }
+        continue;
+      }
+      if (now() >= deadline) {
+        throw new Error('另一个更新进程正在下载同一版本，等待超时（请稍后重试）', { cause: error });
+      }
+      await sleep(Math.max(10, Number(pollMs) || 75));
+    }
+  }
+}
 
 const nowIso = () => new Date().toISOString();
 const trimErr = (s) => String(s || '').trim().slice(0, 800);
@@ -96,6 +185,7 @@ export function pruneDownloadCache(tmpRoot, {
     for (const ent of readdirSync(root, { withFileTypes: true })) {
       if (!ent.isDirectory() || !ent.name.startsWith('dl-')) continue;
       const abs = join(root, ent.name);
+      if (isDownloadCacheLocked(abs, now)) continue;
       const mtime = mtimeOf(abs);
       if (mtime != null && now - mtime > maxAgeMs) drop(abs);
     }
@@ -106,6 +196,7 @@ export function pruneDownloadCache(tmpRoot, {
       if (!ent.isDirectory()) continue;
       const abs = join(cacheRoot, ent.name);
       if (abs === keep) continue;
+      if (isDownloadCacheLocked(abs, now)) continue;
       const mtime = mtimeOf(abs);
       if (mtime == null) continue;
       if (now - mtime > maxAgeMs) drop(abs);
@@ -617,6 +708,29 @@ export function createPluginUpdater(options = {}) {
   let jobPromise = null;
   let history = readHistory();
 
+  /*
+   * 下载缓存清理不能只靠“下次开始更新时顺手扫”：用户可能很久不更新，过期/遗留
+   * 目录（甚至旧版 dl-*）会一直占空间。这里按固定周期扫一遍；unref 不让定时器
+   * 拖住进程退出，锁定中的其它进程缓存目录由 pruneDownloadCache 自动跳过。
+   */
+  let cleanupTimer = null;
+  const cleanupIntervalMs = Number(options.cleanupIntervalMs ?? DOWNLOAD_CACHE_CLEANUP_INTERVAL_MS);
+  if (Number.isFinite(cleanupIntervalMs) && cleanupIntervalMs > 0) {
+    cleanupTimer = setInterval(() => {
+      try {
+        const removed = pruneDownloadCache(tmpRoot, { now: now() });
+        if (removed > 0) log(`download cache cleanup removed ${removed} director${removed === 1 ? 'y' : 'ies'}`);
+      } catch { /* 周期清理失败不影响更新 */ }
+    }, cleanupIntervalMs);
+    cleanupTimer.unref?.();
+  }
+  function stopCleanup() {
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
+  }
+
   function readHistory() {
     try {
       const arr = JSON.parse(readFileSync(historyFile, 'utf8'));
@@ -708,6 +822,7 @@ export function createPluginUpdater(options = {}) {
 
   async function runPackageUpdate(j) {
     let downloadCache = '';
+    let downloadLock = null;
     const clearDownloadCache = () => {
       if (!downloadCache) return;
       try { rmSync(downloadCache, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -737,6 +852,12 @@ export function createPluginUpdater(options = {}) {
       mkdirSync(tmpRoot, { recursive: true });
       // 按 URL/版本隔离的持久缓存目录：进程中断后下次更新可复用半包续传；
       // 成功或校验失败时删除，未完成的半包靠 TTL/数量清理。
+      // 同一 URL/版本可能被两个插件进程同时更新：必须在整个缓存生命周期内持有
+      // 跨进程文件锁，否则两边同时写/清理同一个 archive.bin 会互相踩坏。
+      const cacheDir = downloadCacheDir(tmpRoot, { url: target.url, version: targetVersion, assetName: target.assetName });
+      downloadLock = await acquireDownloadLock(cacheDir, {
+        timeoutMs: options.downloadLockTimeoutMs || 10 * 60 * 1000,
+      });
       const cache = prepareDownloadCache(tmpRoot, target, targetVersion);
       downloadCache = cache.dir;
       const archivePath = cache.archivePath;
@@ -868,6 +989,11 @@ export function createPluginUpdater(options = {}) {
         error: trimErr(error?.message || error) || '更新失败',
         detail: { ...j.detail, rolledBack, ...(rollbackError ? { rollbackError } : {}) },
       });
+    } finally {
+      if (downloadLock) {
+        try { downloadLock.release(); } catch { /* ignore */ }
+        downloadLock = null;
+      }
     }
   }
 
@@ -1036,6 +1162,7 @@ export function createPluginUpdater(options = {}) {
     status,
     startUpdate,
     startRollback,
+    stopCleanup,
     whenIdle: () => Promise.resolve(jobPromise).then(() => snap(job)),
     _layout: () => ({ ...layout }),
   };

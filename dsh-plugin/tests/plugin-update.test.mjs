@@ -6,12 +6,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import {
   DOWNLOAD_CACHE_TTL_MS,
+  acquireDownloadLock,
   applyEntries,
   createPluginUpdater,
   detectInstallLayout,
@@ -884,6 +887,187 @@ test('downloadWithCurl：服务端声明的 Content-Length 大于实际发送（
     downloadWithCurl(`http://127.0.0.1:${port}/pkg.tgz`, dest, { timeoutMs: 10_000 }),
     /下载失败|不完整|重新传输|transfer closed|partial file/i,
   );
+});
+
+test('跨进程续传文件锁：两个进程同时下同一 URL/版本不会并发写坏缓存', { timeout: 60_000 }, async (t) => {
+  const { createServer } = await import('node:http');
+  // 确定性伪随机种子：内容不可压缩，保证两个进程真的会在下载窗口内重叠
+  const big = Buffer.alloc(128 * 1024);
+  let seed = 0x12345678;
+  for (let i = 0; i < big.length; i += 1) {
+    seed ^= (seed << 13) >>> 0;
+    seed ^= seed >>> 17;
+    seed ^= (seed << 5) >>> 0;
+    seed >>>= 0;
+    big[i] = seed & 0xff;
+  }
+  const full = makeTgz({ ...PLUGIN_FILES('2.0.0'), 'lib/pad.bin': big });
+  const expected = sha256Hex(full);
+  let activeGets = 0;
+  let maxActiveGets = 0;
+  let totalGets = 0;
+  const timers = new Set();
+  const server = createServer((req, res) => {
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-length': String(full.length), 'accept-ranges': 'bytes' });
+      res.end();
+      return;
+    }
+    totalGets += 1;
+    activeGets += 1;
+    maxActiveGets = Math.max(maxActiveGets, activeGets);
+    res.writeHead(200, { 'content-length': String(full.length), 'accept-ranges': 'bytes' });
+    let offset = 0;
+    let ended = false;
+    const finish = () => {
+      if (ended) return;
+      ended = true;
+      activeGets -= 1;
+    };
+    res.on('close', finish);
+    res.on('finish', finish);
+    const timer = setInterval(() => {
+      if (res.destroyed) { clearInterval(timer); timers.delete(timer); finish(); return; }
+      const next = full.subarray(offset, offset + 4096);
+      if (!next.length) { clearInterval(timer); timers.delete(timer); res.end(); return; }
+      offset += next.length;
+      res.write(next);
+    }, 8);
+    timers.add(timer);
+    res.on('close', () => { clearInterval(timer); timers.delete(timer); });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const timer of timers) clearInterval(timer);
+    try { server.closeAllConnections?.(); } catch { /* ignore */ }
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/dsh-plugin-workbuddy-2.0.0.tgz`;
+  const root = tempDir(t, 'concurrent-lock');
+  const stateDir = join(root, 'state');
+  const pluginDirs = [join(root, 'p1'), join(root, 'p2')];
+  for (const pluginDir of pluginDirs) {
+    writePkg(pluginDir, { name: 'dsh-plugin-workbuddy', version: '1.0.0' }, {
+      'lib/index.js': '// index 1.0.0\n',
+      'lib/client.js': '// client 1.0.0\n',
+      'cordis.patch.yml': 'plugins: []\n',
+    });
+  }
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dsh-plugin', 'lib', 'plugin-update.mjs')).href;
+  const childScript = join(root, 'update-child.mjs');
+  writeFileSync(childScript, `
+    import { createPluginUpdater } from ${JSON.stringify(moduleUrl)};
+    const cfg = JSON.parse(process.argv[2]);
+    const latest = {
+      tag: 'v2.0.0', version: '2.0.0',
+      assetName: 'dsh-plugin-workbuddy-2.0.0.tgz',
+      assetUrl: cfg.url,
+      checksumUrl: cfg.url + '.sha256',
+      notes: '', url: '',
+    };
+    const updater = createPluginUpdater({
+      pluginDir: cfg.pluginDir, currentVersion: '1.0.0', stateDir: cfg.stateDir,
+      releaseUpdate: async () => ({ ok: true, currentVersion: '1.0.0', hasUpdate: true, latest }),
+      fetchChecksum: async () => ({ found: true, sha256: cfg.sha }),
+      log: () => {},
+    });
+    updater.startUpdate();
+    const job = await updater.whenIdle();
+    process.stdout.write(JSON.stringify({ status: job.status, error: job.error || '', detail: job.detail }) + '\\n');
+    process.exit(0);
+  `, 'utf8');
+  const runChild = (pluginDir) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [childScript, JSON.stringify({ pluginDir, stateDir, url, sha: expected })], {
+      cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) { reject(new Error(`child exit ${code}: ${err || out}`)); return; }
+      try { resolve(JSON.parse(out.trim().split(/\r?\n/).pop())); } catch (e) { reject(new Error(`child 输出无法解析：${out} / ${err}`, { cause: e })); }
+    });
+  });
+  const [a, b] = await Promise.all(pluginDirs.map((dir) => runChild(dir)));
+  assert.equal(a.status, 'done', `进程 1 应更新成功：${a.error}`);
+  assert.equal(b.status, 'done', `进程 2 应更新成功：${b.error}`);
+  assert.equal(maxActiveGets, 1, `同一 URL/版本同一时刻只允许一个下载（实际 maxActiveGets=${maxActiveGets}，totalGets=${totalGets}）`);
+  assert.equal(totalGets, 2, '两个进程应各下载一次，不能互相踩坏后反复重试');
+  for (const pluginDir of pluginDirs) {
+    assert.equal(JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version, '2.0.0');
+    assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// index 2.0.0\n');
+    assert.equal(readFileSync(join(pluginDir, 'lib/pad.bin')).equals(big), true);
+  }
+  const downloads = join(stateDir, 'tmp', 'downloads');
+  if (existsSync(downloads)) {
+    const leftovers = [];
+    for (const name of readdirSync(downloads)) {
+      if (name.endsWith('.lock')) leftovers.push(name);
+    }
+    assert.deepEqual(leftovers, [], `成功后不应残留锁文件：${leftovers.join(', ')}`);
+  }
+});
+
+test('跨进程下载锁：死进程遗留锁可回收，活锁未释放时超时报错而不是并发写', async (t) => {
+  const root = tempDir(t, 'lock-primitive');
+  const dir = join(root, 'cache-dir');
+  mkdirSync(root, { recursive: true });
+  const lockFile = `${dir}.lock`;
+  // 模拟崩溃进程留下的锁：pid 不存在（立即回收）
+  writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, at: Date.now(), token: 'dead' }), 'utf8');
+  const taken = await acquireDownloadLock(dir, { timeoutMs: 500, pollMs: 10 });
+  assert.equal(readFileSync(lockFile, 'utf8').includes('"pid"'), true);
+  // 另一个等待者持锁超时：必须报错，不能抢锁并发写
+  await assert.rejects(
+    acquireDownloadLock(dir, { timeoutMs: 80, pollMs: 10 }),
+    /另一个更新进程正在下载同一版本|等待超时/,
+  );
+  taken.release();
+  assert.equal(existsSync(lockFile), false, '释放后锁文件必须被删除');
+});
+
+test('断点续传缓存清理：周期性自动触发，不依赖开始更新；不删其它进程正在锁定的目录', async (t) => {
+  const root = tempDir(t, 'resume-periodic');
+  const stateDir = join(root, 'state');
+  const tmpRoot = join(stateDir, 'tmp');
+  const downloads = join(tmpRoot, 'downloads');
+  const mk = (dir, ageMs) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'archive.bin'), 'x');
+    const when = new Date(Date.now() - ageMs);
+    utimesSync(dir, when, when);
+  };
+  const expired = join(downloads, 'periodic-expired');
+  const locked = join(downloads, 'periodic-locked');
+  const legacy = join(tmpRoot, 'dl-periodic-legacy');
+  mk(expired, DOWNLOAD_CACHE_TTL_MS + 60_000);
+  mk(locked, DOWNLOAD_CACHE_TTL_MS + 60_000);
+  mk(legacy, DOWNLOAD_CACHE_TTL_MS + 60_000);
+  writeFileSync(`${locked}.lock`, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'other-process' }), 'utf8');
+
+  const updater = createPluginUpdater({
+    pluginDir: join(root, 'plugin'),
+    currentVersion: '1.0.0',
+    stateDir,
+    cleanupIntervalMs: 30,
+    releaseUpdate: async () => ({ ok: false }),
+    fetchChecksum: async () => ({ found: false }),
+    download: async () => ({}),
+    log: () => {},
+  });
+  t.after(() => updater.stopCleanup?.());
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && (existsSync(expired) || existsSync(legacy))) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(expired), false, '周期清理应删除过期缓存目录（未开始任何更新）');
+  assert.equal(existsSync(legacy), false, '周期清理应删除过期旧式遗留目录');
+  assert.equal(existsSync(locked), true, '其它进程持有有效锁的缓存目录不能被清理');
+  rmSync(`${locked}.lock`, { force: true });
+  updater.stopCleanup?.();
 });
 
 test('applyEntries / rollbackManifest：unchanged 文件不重写，added 文件回滚时删除', async (t) => {
