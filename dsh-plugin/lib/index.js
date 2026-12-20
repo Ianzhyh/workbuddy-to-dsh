@@ -45,6 +45,7 @@ import {
   updateProjectEnv,
   formatEnvSourceReport,
   formatRejectedEnvWarning,
+  formatDotenvSensitiveWarning,
 } from '../vendor/lib/env-file.mjs';
 export { readProjectEnv };
 /*
@@ -267,11 +268,10 @@ export function writeModelPrefs(prefs) {
  * 运行期数据目录。不要放安装目录：pnpm 换 tgz/重装会整个换掉，账号钉住、
  * 账本、本地令牌都会丢。默认 `~/.workbuddy-bridge`；`WORKBUDDY_DATA_DIR` 可覆盖。
  *
- * 与 `config.mjs` 的分工：那边在 import 时把项目根 `.env` 的普通键合进 `process.env`；
- * 插件不这么做（`.env` 里可能有密钥，不该进 dsh 进程环境）。`apply()` 会把 `.env`
- * 的**非机密、非敏感副本**放进 `projectEnvView`，这里同时查两处。
- * 注意 `WORKBUDDY_DATA_DIR` 属于敏感路径键：`.env` 里的同名条目会被拒绝，
- * 只能由真实进程环境变量提供（`ENV_ONLY_KEYS`）。
+ * 与 `config.mjs` 的分工：那边在 import 时把项目根 `.env` 的普通键与允许的敏感配置合进
+ * `process.env`；插件不这么做（`.env` 里可能有密钥，不该进 dsh 进程环境）。`apply()` 会把
+ * `.env` 过滤后的副本放进 `projectEnvView`（危险键已拒绝，敏感配置启动时警告来源），
+ * 这里同时查两处；真实进程环境变量同名时优先。
  *
  * 相对路径按项目根解析：`WORKBUDDY_DATA_DIR=./data` 在控制台（cwd=项目根）与
  * 插件里的含义必须一致；dsh 的 cwd 不一定是项目根，所以不能交给调用方 cwd。
@@ -394,7 +394,7 @@ function readBridgeAccountState(projectRoot) {
  */
 const LEGACY_BRIDGE_TOKEN_PATH = join(PLUGIN_DIR, '.bridge-token');
 /**
- * 令牌路径**每次现算**：`WORKBUDDY_DATA_DIR`（只能来自真实环境变量）要能影响它。
+ * 令牌路径**每次现算**：`WORKBUDDY_DATA_DIR`（真实环境变量或 .env 用户配置）要能影响它。
  * 写成模块级常量会在 import 那一刻定死，结果插件与会话/控制台各用一份令牌文件。
  */
 const bridgeTokenPath = () => join(runtimeDataDir(), 'bridge-token');
@@ -1117,7 +1117,13 @@ export function apply(ctx, rawConfig = {}) {
   };
   const rejectedWarning = formatRejectedEnvWarning(projectEnvReport.rejected);
   if (rejectedWarning) warn(rejectedWarning);
-  const envSources = formatEnvSourceReport({ rejected: projectEnvReport.rejected, processEnv: process.env });
+  const dotenvSensitiveWarning = formatDotenvSensitiveWarning(projectEnvReport.dotenvSensitive);
+  if (dotenvSensitiveWarning) warn(dotenvSensitiveWarning);
+  const envSources = formatEnvSourceReport({
+    rejected: projectEnvReport.rejected,
+    dotenvSensitive: projectEnvReport.dotenvSensitive,
+    processEnv: process.env,
+  });
   if (typeof ctx.logger?.info === 'function') ctx.logger.info('[workbuddy]', envSources);
   else console.log('[workbuddy]', envSources);
 
@@ -1139,9 +1145,10 @@ export function apply(ctx, rawConfig = {}) {
    * 插件连进程 env 的值」：看起来一切正常，实际连的是另一个实例
    * （实测 `.tmp-audit2/t13`）。现已统一。
    *
-   * 另外，监听地址、凭据、上游地址、数据路径等敏感键已由 `lib/env-file.mjs`
-   * 的 `ENV_ONLY_KEYS` 从 `.env` 来源拒绝：它们只能来自真实进程环境变量，
-   * 所以 `projectEnv` 里不会再出现这类键。
+   * 另外，能执行代码或劫持流量的危险键（`NODE_OPTIONS`、代理/TLS、可执行文件/安装根、
+   * 上游地址覆盖）由 `lib/env-file.mjs` 的 `ENV_ONLY_KEYS` 从 `.env` 来源拒绝；
+   * 监听地址/局域网、本地令牌、凭据与数据路径等用户正经配置允许来自 `.env`
+   * （`DOTENV_SENSITIVE_KEYS`），启动时会警告来源；真实进程环境变量同名时优先。
    *
    * ## `coerce` 不是可选项
    *

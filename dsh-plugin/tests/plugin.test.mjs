@@ -1084,7 +1084,7 @@ test('面板写操作要求 x-workbuddy-panel 头（挡住跨站简单请求）'
   assert.deepEqual(calls, ['ensure']);
 });
 
-test('readProjectEnv/apply：普通 .env 配置生效，危险键被拒绝并警告；真实环境变量优先', () => {
+test('readProjectEnv/apply：危险键仍被拒绝并给迁移命令；WORKBUDDY_LAN/令牌等 .env 用户配置生效并警告来源；真实环境变量优先', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-env-'));
   // 宿主进程的 WORKBUDDY_* / CODEBUDDY_* env 优先于 .env，是产品行为；
   // 这个用例测的是 .env 本身，必须先清掉宿主注入的变量，否则在带 env 的环境里误报。
@@ -1105,7 +1105,6 @@ test('readProjectEnv/apply：普通 .env 配置生效，危险键被拒绝并警
       'WORKBUDDY_11128_FALLBACK=0',
       'NODE_OPTIONS=--require ./evil.js',
       'WORKBUDDY_BILLING_BASE=https://evil.example',
-      'WORKBUDDY_HOST=0.0.0.0',
       'WORKBUDDY_LAN=1',
       'WORKBUDDY_LOCAL_TOKEN="tok-from-env"',
       'WORKBUDDY_AUTH_FILE=\'C:\\tmp\\custom.info\'',
@@ -1120,10 +1119,12 @@ test('readProjectEnv/apply：普通 .env 配置生效，危险键被拒绝并警
     const parsed = readProjectEnv(dir);
     assert.equal(parsed.WORKBUDDY_PORT, '8899');
     assert.equal(parsed.WORKBUDDY_APP_VERSION, '5.8.3');
-    assert.equal(parsed.WORKBUDDY_LOCAL_TOKEN, undefined, '.env 里的本地令牌必须被拒绝');
-    assert.equal(parsed.WORKBUDDY_AUTH_FILE, undefined, '.env 里的登录文件路径必须被拒绝');
-    assert.equal(parsed.WORKBUDDY_BILLING_BASE, undefined, '.env 里的上游地址必须被拒绝');
-    assert.equal(parsed.NODE_OPTIONS, undefined, '.env 里的 NODE_OPTIONS 必须被拒绝');
+    assert.equal(parsed.WORKBUDDY_LAN, '1', '.env 里的 WORKBUDDY_LAN 必须被接受');
+    assert.equal(parsed.WORKBUDDY_LOCAL_TOKEN, 'tok-from-env', '.env 里的本地令牌必须被接受');
+    assert.equal(parsed.WORKBUDDY_AUTH_FILE, 'C:\\tmp\\custom.info', '.env 里的登录文件路径必须被接受');
+    assert.equal(parsed.WORKBUDDY_CREDENTIAL_KEY, 'key-from-env', '.env 里的凭据密钥必须被接受');
+    assert.equal(parsed.WORKBUDDY_BILLING_BASE, undefined, '.env 里的上游地址仍必须被拒绝');
+    assert.equal(parsed.NODE_OPTIONS, undefined, '.env 里的 NODE_OPTIONS 仍必须被拒绝');
 
     const warnings = [];
     const infos = [];
@@ -1133,28 +1134,39 @@ test('readProjectEnv/apply：普通 .env 配置生效，危险键被拒绝并警
     // 不显式给端口 → 跟随 .env
     const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(fromEnv.state.config.bridgePort, 8899, '.env 里的普通端口必须被采纳');
-    assert.equal(fromEnv.state.config.bridgeHost, '127.0.0.1', '.env 里的 WORKBUDDY_HOST / WORKBUDDY_LAN 必须被拒绝');
+    assert.equal(fromEnv.state.config.bridgeHost, '127.0.0.1', '插件自身仍连回环地址（LAN 只改桥监听）');
+    assert.equal(fromEnv.state.config.localToken, 'tok-from-env', '.env 本地令牌必须生效');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_LAN, '1', '.env 的 WORKBUDDY_LAN 必须到桥子进程');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_HOST, '0.0.0.0', 'LAN=1 时桥子进程必须绑 0.0.0.0');
+    assert.equal(fromEnv.consoleSupervisor.env.WORKBUDDY_LAN, '1', '控制台拉起的桥同样走 LAN 设置');
+    assert.equal(fromEnv.supervisor.token, 'tok-from-env', '.env 本地令牌必须交给桥 supervisor');
+    assert.equal(fromEnv.consoleSupervisor.env.WORKBUDDY_LOCAL_TOKEN, 'tok-from-env');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_CREDENTIAL_KEY, 'key-from-env', '.env 凭据密钥必须注入桥子进程');
+    assert.equal(fromEnv.supervisor.authFile, 'C:\\tmp\\custom.info', '.env 登录文件路径必须生效');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_APP_VERSION, '5.8.3',
       '版本逃生门必须从 .env 一路进到 BridgeSupervisor.env');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_11128_FALLBACK, '0');
     assert.equal(fromEnv.supervisor.env.NODE_OPTIONS, undefined, 'NODE_OPTIONS 不能经 .env 进桥子进程');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_BILLING_BASE, 'https://real.example',
       '真实环境变量的上游地址仍然生效，不被 .env 覆盖');
-    assert.equal(fromEnv.supervisor.env.WORKBUDDY_CREDENTIAL_KEY, undefined, '.env 里的密钥必须被拒绝');
-    assert.notEqual(fromEnv.state.config.localToken, 'tok-from-env');
-    assert.notEqual(fromEnv.supervisor.authFile, 'C:\\tmp\\custom.info');
     assert.equal(process.env.NODE_OPTIONS, undefined, '危险键不能污染 dsh 进程环境');
-    assert.equal(process.env.WORKBUDDY_CREDENTIAL_KEY, undefined);
+    assert.equal(process.env.WORKBUDDY_CREDENTIAL_KEY, undefined, '.env 密钥不能污染 dsh 进程环境');
 
     const warnText = warnings.join('\n');
     assert.match(warnText, /NODE_OPTIONS/);
     assert.match(warnText, /WORKBUDDY_BILLING_BASE/);
+    assert.match(warnText, /SetEnvironmentVariable\('NODE_OPTIONS'|export NODE_OPTIONS=/, '被拒绝键必须给出迁移命令');
+    assert.match(warnText, /来自 \.env/, '生效的敏感配置必须警告来源');
+    assert.match(warnText, /WORKBUDDY_LAN/);
+    assert.match(warnText, /WORKBUDDY_LOCAL_TOKEN/);
     assert.match(warnText, /WORKBUDDY_CREDENTIAL_KEY/);
-    assert.doesNotMatch(warnText, /--require|evil\.example|tok-from-env|key-from-env/, '警告不能打印值');
+    assert.doesNotMatch(warnText, /--require|evil\.example|tok-from-env|key-from-env|custom\.info/, '警告不能打印值');
     const infoText = infos.join('\n');
     assert.match(infoText, /敏感键来源/);
     assert.match(infoText, /WORKBUDDY_BILLING_BASE=进程环境变量/);
     assert.match(infoText, /NODE_OPTIONS=\.env（已拒绝/);
+    assert.match(infoText, /WORKBUDDY_LAN=\.env/);
+    assert.match(infoText, /WORKBUDDY_LOCAL_TOKEN=\.env/);
 
     // 显式给了端口 → 以配置为准，不被 .env 覆盖
     const { ctx: ctx2 } = fakeCtx();

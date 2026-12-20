@@ -20,6 +20,7 @@ import { findDshRuntime } from './lib/find-dsh.mjs';
 import {
   readEnvFile,
   formatRejectedEnvWarning,
+  formatDotenvSensitiveWarning,
   formatEnvSourceReport,
 } from './lib/env-file.mjs';
 
@@ -29,21 +30,26 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 // ── .env 加载（零依赖，不覆盖已存在的环境变量；敏感键只认真实环境变量） ──
 
 /**
- * 加载 `.env` 到 `process.env`（普通键，真实环境变量优先）。
+ * 加载 `.env` 到 `process.env`（普通键 + 允许的敏感用户配置，真实环境变量优先）。
  *
- * 敏感/危险键（`NODE_OPTIONS`、代理/TLS、凭据、上游 base、监听地址、数据路径等）
- * 由 `readEnvFile()` 过滤：只记录键名用于警告，绝不写入 `process.env`。
- * 重复键以最后一条为准；真实进程环境变量始终优先。
+ * 危险键（`NODE_OPTIONS`、代理/TLS、可执行文件/安装根、上游 base 等）由
+ * `readEnvFile()` 过滤：只记录键名用于警告与迁移命令，绝不写入 `process.env`。
+ * 监听地址/令牌/凭据与数据路径等敏感但属于用户正经配置的键允许生效，但会在
+ * `envSafetyReport()` 里明确标注来源 `.env`。重复键以最后一条为准；真实进程环境变量始终优先。
  */
 function loadDotEnv(file) {
   const parsed = readEnvFile(file);
+  const loaded = [];
   for (const [key, value] of Object.entries(parsed.values)) {
-    if (process.env[key] === undefined) process.env[key] = value;
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+      loaded.push(key);
+    }
   }
-  return { file, rejected: parsed.rejected };
+  return { file, rejected: parsed.rejected, dotenvSensitive: parsed.dotenvSensitive, loaded };
 }
 
-/** 启动时 `.env` 的加载结果（被拒绝的敏感键名等；不含值）。 */
+/** 启动时 `.env` 的加载结果（被拒绝的危险键、生效的敏感配置键名等；不含值）。 */
 export const dotEnvReport = loadDotEnv(join(ROOT, '.env'));
 
 /**
@@ -51,10 +57,20 @@ export const dotEnvReport = loadDotEnv(join(ROOT, '.env'));
  * @param {NodeJS.ProcessEnv} [processEnv]
  */
 export function envSafetyReport(processEnv = process.env) {
+  const warning = [
+    formatRejectedEnvWarning(dotEnvReport.rejected),
+    formatDotenvSensitiveWarning(dotEnvReport.dotenvSensitive),
+  ].filter(Boolean).join('\n');
   return {
     rejected: [...dotEnvReport.rejected],
-    warning: formatRejectedEnvWarning(dotEnvReport.rejected),
-    sources: formatEnvSourceReport({ rejected: dotEnvReport.rejected, processEnv }),
+    dotenvSensitive: [...dotEnvReport.dotenvSensitive],
+    warning,
+    sources: formatEnvSourceReport({
+      rejected: dotEnvReport.rejected,
+      dotenvSensitive: dotEnvReport.dotenvSensitive,
+      dotenvLoaded: dotEnvReport.loaded,
+      processEnv,
+    }),
   };
 }
 
