@@ -556,3 +556,4 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - `npm run test:ui`：**45 / 45 全部通过**（含迁移的 28 个旧用例 + 3 个新增回归 + 原有通过项；单文件输出记于 `.tmp-bench/test-ui-final.log`）。
 - 迁移中产品缺陷修复后重点回归逐项通过：`test-r2-catalog`、`test-r6-detail`、`test-transitions`、`test-ui-kit`、`test-text-spacing`、`test-r8-details`、`test-connect-panel`、`test-clients-panel`。
 - 本轮第二次自查补强（#42）：真实 SDK 隔离桥复测发现未设版本 env 时 UA 回退 5.9.3；已通过 SDK 同源 `cli/product.json` + `cli/package.json` 反推 `desktopIdentity` 修复并加单测/集成测；`test:bridge` 471/471 通过；设备令牌子进程环境变量白名单收紧。
+- **v1.27.0 发版门禁（2026-12-20）**：`npm run release:check` 全绿（含 vendor:check / check:pack / check:types / lint / test:lib 395 / test:bridge 471 / test:plugin 490 tests 489 pass 1 skip / verify:standalone / verify:github / release:drill）；`npm run panel:check` 通过并重出 docs 插件面板截图；`lib/env-doctor.test.mjs` 3/3 通过、`node tools/doctor.mjs --env` 显示 .env 干净；`npm run test:ui` 45/45 通过。
