@@ -25,7 +25,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  existsSync, mkdirSync, readFileSync, readdirSync,
   rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
@@ -42,6 +42,8 @@ const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_FILES = 6000;
 const HISTORY_LIMIT = 20;
 const BACKUP_KEEP = 3;
+export const DOWNLOAD_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DOWNLOAD_CACHE_MAX_ENTRIES = 5;
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 const nowIso = () => new Date().toISOString();
@@ -54,6 +56,80 @@ export function defaultUpdateStateDir(env = process.env) {
     : '';
   const base = explicit || join(homedir(), '.workbuddy-bridge');
   return join(base, 'plugin-updates');
+}
+
+// ── 下载缓存（跨进程断点续传） ───────────────────────────────────────────
+
+/**
+ * 跨进程复用的下载临时目录：由 URL + 版本 + 资产名决定，同一目标无论哪个进程、
+ * 哪次更新都落到同一个目录，进程中断后下次可接着下；不同 URL/版本互不干扰。
+ */
+export function downloadCacheDir(tmpRoot, { url, version = '', assetName = '' } = {}) {
+  const key = createHash('sha256')
+    .update(`${String(url || '')}\n${String(version || '')}\n${String(assetName || '')}`)
+    .digest('hex')
+    .slice(0, 24);
+  return join(resolve(String(tmpRoot || '')), 'downloads', key);
+}
+
+/**
+ * 清理下载缓存：删除超过 TTL 的目录、旧版 mkdtemp 遗留的 `dl-*` 目录，
+ * 以及超出数量上限的最旧目录；`keepDir`（本次正在写的目录）永不清理。
+ */
+export function pruneDownloadCache(tmpRoot, {
+  keepDir = '',
+  maxAgeMs = DOWNLOAD_CACHE_TTL_MS,
+  maxEntries = DOWNLOAD_CACHE_MAX_ENTRIES,
+  now = Date.now(),
+} = {}) {
+  const root = resolve(String(tmpRoot || ''));
+  const keep = keepDir ? resolve(String(keepDir)) : '';
+  const cacheRoot = join(root, 'downloads');
+  let removed = 0;
+  const drop = (dir) => {
+    try { rmSync(dir, { recursive: true, force: true }); removed += 1; } catch { /* ignore */ }
+  };
+  const mtimeOf = (dir) => {
+    try { return statSync(dir).mtimeMs; } catch { return null; }
+  };
+  try {
+    for (const ent of readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !ent.name.startsWith('dl-')) continue;
+      const abs = join(root, ent.name);
+      const mtime = mtimeOf(abs);
+      if (mtime != null && now - mtime > maxAgeMs) drop(abs);
+    }
+  } catch { /* tmpRoot 还不存在 */ }
+  try {
+    const fresh = [];
+    for (const ent of readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const abs = join(cacheRoot, ent.name);
+      if (abs === keep) continue;
+      const mtime = mtimeOf(abs);
+      if (mtime == null) continue;
+      if (now - mtime > maxAgeMs) drop(abs);
+      else fresh.push({ abs, mtime });
+    }
+    fresh.sort((a, b) => a.mtime - b.mtime);
+    while (fresh.length > Math.max(0, maxEntries)) drop(fresh.shift().abs);
+  } catch { /* cacheRoot 还不存在 */ }
+  return removed;
+}
+
+function prepareDownloadCache(tmpRoot, target, targetVersion, nowMs = Date.now()) {
+  const dir = downloadCacheDir(tmpRoot, { url: target.url, version: targetVersion, assetName: target.assetName });
+  mkdirSync(dir, { recursive: true });
+  const metaFile = join(dir, 'meta.json');
+  const meta = {
+    url: target.url,
+    version: String(targetVersion || ''),
+    assetName: target.assetName,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+  writeFileSync(metaFile, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  pruneDownloadCache(tmpRoot, { keepDir: dir, now: nowMs });
+  return { dir, archivePath: join(dir, 'archive.bin') };
 }
 
 // ── 布局识别 ─────────────────────────────────────────────────────────────
@@ -285,6 +361,7 @@ export function downloadWithCurl(url, destFile, {
   spawnImpl = spawn,
   retries = 2,
   retryDelayMs = 300,
+  resumeExisting = false,
 } = {}) {
   return new Promise((resolvePromise, reject) => {
     const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
@@ -294,11 +371,25 @@ export function downloadWithCurl(url, destFile, {
     const done = (fn, value) => { if (settled) return; settled = true; fn(value); };
 
     const startDownload = (total) => {
+      if (resumeExisting) {
+        let cached = 0;
+        try { cached = statSync(destFile).size; } catch { /* 没有缓存 */ }
+        if (total > 0 && cached === total) {
+          // 上次已完整下载但仍未安装（例如校验值接口临时失败）：直接复用，不再发 GET。
+          try { onProgress({ bytes: cached, total, speedBps: 0 }); } catch { /* ignore */ }
+          done(resolvePromise, { bytes: cached, total });
+          return;
+        }
+        if (total > 0 && cached > total) {
+          // 比服务端声明还大，只可能是脏缓存，丢掉重下。
+          try { rmSync(destFile, { force: true }); } catch { /* ignore */ }
+        }
+      }
       const runAttempt = (attempt) => {
         let existing = 0;
         try { existing = statSync(destFile).size; } catch { /* 首次还没文件 */ }
-        // 仅对中断后的半包续传（-C -）；第一次永远从头下，避免宿主机上残留的旧 dest 干扰。
-        const resume = attempt > 1 && existing > 0;
+        // 默认仅对本次中断后的半包续传；resumeExisting 表示复用上次进程留下的半包。
+        const resume = existing > 0 && (attempt > 1 || resumeExisting);
         const args = [...base, ...(resume ? ['-C', '-'] : []), '-o', destFile, url];
         let child;
         try {
@@ -339,11 +430,13 @@ export function downloadWithCurl(url, destFile, {
               done(resolvePromise, { bytes, total: total || bytes });
               return;
             }
-            // HTTP 4xx/5xx（curl -f exit 22）不是网络抖动，重试也不会变好。
-            const canRetry = attempt <= retries && code !== 22 && !(code === 0 && !bytes);
+            // 服务器对已有 Range 返回 416（比如缓存的半包恰好已过期/服务端变了）：删缓存从头下。
+            const rangeUnsatisfiable = code === 22 && resume && /\b416\b/.test(stderr);
+            // HTTP 4xx/5xx（curl -f exit 22）不是网络抖动，重试也不会变好（416 例外，按无效缓存重试）。
+            const canRetry = attempt <= retries && (code !== 22 || rangeUnsatisfiable) && !(code === 0 && !bytes);
             if (canRetry) {
-              // 服务器不支持 Range（exit 33）：删掉半包，下一次从头下。
-              if (code === 33) { try { rmSync(destFile, { force: true }); } catch { /* ignore */ } }
+              // 服务器不支持 Range（exit 33）或 Range 不可满足：删掉半包，下一次从头下。
+              if (code === 33 || rangeUnsatisfiable) { try { rmSync(destFile, { force: true }); } catch { /* ignore */ } }
               setTimeout(() => runAttempt(attempt + 1), retryDelayMs);
               return;
             }
@@ -614,7 +707,12 @@ export function createPluginUpdater(options = {}) {
   // ── 已安装包（Release tgz / GitHub 源码归档） ─────────────────────────
 
   async function runPackageUpdate(j) {
-    let tmpDir = '';
+    let downloadCache = '';
+    const clearDownloadCache = () => {
+      if (!downloadCache) return;
+      try { rmSync(downloadCache, { recursive: true, force: true }); } catch { /* ignore */ }
+      downloadCache = '';
+    };
     let backupDir = '';
     let manifest = null;
     try {
@@ -637,13 +735,17 @@ export function createPluginUpdater(options = {}) {
       const target = releaseDownloadTarget(layout, latest);
       j.detail = { ...j.detail, fromVersion: runningVersion, toVersion: targetVersion, tag: latest.tag, assetName: target.assetName };
       mkdirSync(tmpRoot, { recursive: true });
-      tmpDir = mkdtempSync(join(tmpRoot, 'dl-'));
-      const archivePath = join(tmpDir, 'archive.bin');
+      // 按 URL/版本隔离的持久缓存目录：进程中断后下次更新可复用半包续传；
+      // 成功或校验失败时删除，未完成的半包靠 TTL/数量清理。
+      const cache = prepareDownloadCache(tmpRoot, target, targetVersion);
+      downloadCache = cache.dir;
+      const archivePath = cache.archivePath;
       j.stage = 'downloading';
       j.progress = 8;
       let lastReport = 0;
       const dl = await download(target.url, archivePath, {
         timeoutMs: options.downloadTimeoutMs || 300000,
+        resumeExisting: true,
         onProgress: (p) => {
           const bytes = Number(p && p.bytes) || 0;
           const total = Number(p && p.total) || 0;
@@ -662,6 +764,7 @@ export function createPluginUpdater(options = {}) {
       const declaredTotal = Number(dl && dl.total) || Number(j.detail.totalBytes) || 0;
       j.detail.totalBytes = Math.max(j.detail.totalBytes || 0, j.detail.bytes, declaredTotal);
       if (declaredTotal > 0 && archiveBuf.length !== declaredTotal) {
+        clearDownloadCache();
         throw new Error(`下载不完整：收到 ${archiveBuf.length} / 期望 ${declaredTotal} 字节，拒绝安装（请重试）`);
       }
       j.stage = 'verifying';
@@ -675,16 +778,19 @@ export function createPluginUpdater(options = {}) {
             timeoutMs: Math.min(Number(options.downloadTimeoutMs) || 30000, 30000),
           });
         } catch (error) {
+          clearDownloadCache();
           throw new Error(`无法获取 SHA256 校验值，拒绝安装：${trimErr(error?.message || error)}`, { cause: error });
         }
       }
       if (checksumResult && checksumResult.found) {
         let expected = '';
         try { expected = parseChecksumFile(checksumResult.sha256 || ''); } catch (error) {
+          clearDownloadCache();
           throw new Error(`SHA256 校验值格式无效，拒绝安装：${trimErr(error?.message || error)}`, { cause: error });
         }
         j.detail.checksumExpected = expected;
         if (actualSha256 !== expected) {
+          clearDownloadCache();
           throw new Error(`SHA256 校验失败：期望 ${expected}，实际 ${actualSha256}`);
         }
         j.detail.checksumVerified = true;
@@ -692,14 +798,21 @@ export function createPluginUpdater(options = {}) {
         j.detail.checksumVerified = false;
         j.detail.checksumNote = '该更新资产未提供 SHA256 校验值（旧版本包），本次跳过完整性校验';
       }
-      const entries = extractPackageEntries(archiveBuf, { kind: layout.packageKind });
-      validatePackageEntries(entries, {
-        expectedName: layout.packageName,
-        expectedVersion: targetVersion,
-        required: layout.packageKind === 'bundle'
-          ? ['dsh-plugin/lib/index.js', 'dsh-plugin/lib/client.js', 'dsh-plugin/cordis.patch.yml']
-          : ['lib/index.js', 'lib/client.js', 'cordis.patch.yml'],
-      });
+      let entries;
+      try {
+        entries = extractPackageEntries(archiveBuf, { kind: layout.packageKind });
+        validatePackageEntries(entries, {
+          expectedName: layout.packageName,
+          expectedVersion: targetVersion,
+          required: layout.packageKind === 'bundle'
+            ? ['dsh-plugin/lib/index.js', 'dsh-plugin/lib/client.js', 'dsh-plugin/cordis.patch.yml']
+            : ['lib/index.js', 'lib/client.js', 'cordis.patch.yml'],
+        });
+      } catch (error) {
+        // 压缩包损坏/内容不符：缓存已不可信，立即作废，绝不让下一次复用。
+        clearDownloadCache();
+        throw error;
+      }
       j.detail.fileCount = entries.length;
       j.stage = 'backing-up';
       j.progress = 74;
@@ -716,6 +829,7 @@ export function createPluginUpdater(options = {}) {
           j.progress = Math.max(j.progress, Math.round(82 + (done / Math.max(1, total)) * 16));
         },
       });
+      clearDownloadCache();
       pushHistory({
         id: j.id, kind: 'update', mode: 'package', packageKind: layout.packageKind,
         status: 'done', fromVersion: runningVersion, toVersion: targetVersion,
@@ -754,8 +868,6 @@ export function createPluginUpdater(options = {}) {
         error: trimErr(error?.message || error) || '更新失败',
         detail: { ...j.detail, rolledBack, ...(rollbackError ? { rollbackError } : {}) },
       });
-    } finally {
-      if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
     }
   }
 

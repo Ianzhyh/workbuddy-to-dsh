@@ -6,18 +6,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
+  DOWNLOAD_CACHE_TTL_MS,
   applyEntries,
   createPluginUpdater,
   detectInstallLayout,
+  downloadCacheDir,
   downloadWithCurl,
   extractPackageEntries,
   parseChecksumFile,
   prepareApply,
+  pruneDownloadCache,
   readTar,
   releaseDownloadTarget,
   rollbackManifest,
@@ -644,6 +647,182 @@ test('SHA256 更新完整性：parseChecksumFile 支持裸哈希与 sha256sum �
   assert.throws(() => parseChecksumFile(''), /校验值/);
   assert.throws(() => parseChecksumFile('a'.repeat(63)), /校验值/);
   assert.throws(() => parseChecksumFile('z'.repeat(64)), /校验值/);
+});
+
+test('downloadWithCurl：resumeExisting=true 复用已有半包，首次 GET 就带 Range；完整文件不再重复下载', async (t) => {
+  const { createServer } = await import('node:http');
+  const payload = Buffer.alloc(8192);
+  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 37) % 251;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, range: String(req.headers.range || '') });
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-length': String(payload.length), 'accept-ranges': 'bytes' });
+      res.end();
+      return;
+    }
+    const m = /^bytes=(\d+)-$/.exec(String(req.headers.range || ''));
+    if (m) {
+      const start = Number(m[1]);
+      res.writeHead(206, {
+        'content-length': String(payload.length - start),
+        'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}`,
+        'accept-ranges': 'bytes',
+      });
+      res.end(payload.subarray(start));
+      return;
+    }
+    res.writeHead(200, { 'content-length': String(payload.length), 'accept-ranges': 'bytes' });
+    res.end(payload);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { try { server.closeAllConnections?.(); } catch { /* ignore */ } server.close(resolve); }));
+  const { port } = server.address();
+
+  const dest = join(tempDir(t, 'curl-resume-existing'), 'partial.bin');
+  writeFileSync(dest, payload.subarray(0, 1024));
+  const dl = await downloadWithCurl(`http://127.0.0.1:${port}/pkg.tgz`, dest, {
+    timeoutMs: 10_000, retries: 1, retryDelayMs: 50, resumeExisting: true,
+  });
+  assert.equal(dl.bytes, payload.length);
+  assert.deepEqual(readFileSync(dest), payload);
+  assert.ok(requests.some((r) => r.method === 'GET' && /^bytes=1024-$/.test(r.range)),
+    `跨进程复用半包时第一次 GET 就必须带 Range，实际请求：${JSON.stringify(requests)}`);
+
+  const fullDest = join(tempDir(t, 'curl-resume-complete'), 'complete.bin');
+  writeFileSync(fullDest, payload);
+  const before = requests.length;
+  const dl2 = await downloadWithCurl(`http://127.0.0.1:${port}/pkg.tgz`, fullDest, {
+    timeoutMs: 10_000, resumeExisting: true,
+  });
+  assert.equal(dl2.bytes, payload.length);
+  assert.deepEqual(readFileSync(fullDest), payload);
+  assert.equal(requests.slice(before).some((r) => r.method === 'GET'), false, '已有完整缓存不应再发 GET 重下');
+});
+
+test('跨进程断点续传：同一 URL/版本复用半包，成功后清理；不同 URL/版本目录隔离', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'resume-cross');
+  const full = makeTgz(PLUGIN_FILES('2.0.0'));
+  const half = full.subarray(0, Math.floor(full.length / 2));
+  const expected = sha256Hex(full);
+  const tmpRoot = join(stateDir, 'tmp');
+  const latest = pluginRelease('2.0.0').latest;
+  const target = releaseDownloadTarget(detectInstallLayout({ pluginDir }), latest);
+  const cacheDir = downloadCacheDir(tmpRoot, { url: target.url, version: '2.0.0', assetName: target.assetName });
+  assert.equal(cacheDir, downloadCacheDir(tmpRoot, { url: target.url, version: '2.0.0', assetName: target.assetName }));
+  assert.notEqual(cacheDir, downloadCacheDir(tmpRoot, { url: target.url, version: '2.0.1', assetName: target.assetName }), '不同版本必须隔离');
+  assert.notEqual(cacheDir, downloadCacheDir(tmpRoot, { url: `${target.url}?mirror=2`, version: '2.0.0', assetName: target.assetName }), '不同 URL 必须隔离');
+
+  let firstDest = '';
+  const updater1 = createPluginUpdater({
+    pluginDir, currentVersion: '1.0.0', stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: expected }),
+    download: async (url, dest, opts) => {
+      firstDest = dest;
+      assert.equal(opts.resumeExisting, true);
+      writeFileSync(dest, half);
+      throw new Error('网络中断（模拟进程退出）');
+    },
+  });
+  updater1.startUpdate();
+  const job1 = await updater1.whenIdle();
+  assert.equal(job1.status, 'failed');
+  assert.equal(firstDest, join(cacheDir, 'archive.bin'));
+  assert.equal(readFileSync(firstDest).length, half.length, '下载失败必须保留半包供下次续传');
+
+  let secondDest = '';
+  let sawExisting = 0;
+  const updater2 = createPluginUpdater({
+    pluginDir, currentVersion: '1.0.0', stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: expected }),
+    download: async (url, dest, opts) => {
+      secondDest = dest;
+      assert.equal(opts.resumeExisting, true);
+      const existing = existsSync(dest) ? readFileSync(dest) : Buffer.alloc(0);
+      sawExisting = existing.length;
+      const merged = Buffer.concat([existing, full.subarray(existing.length)]);
+      writeFileSync(dest, merged);
+      return { bytes: merged.length, total: full.length };
+    },
+  });
+  updater2.startUpdate();
+  const job2 = await updater2.whenIdle();
+  assert.equal(job2.status, 'done', `第二次应续传成功：${job2.error}`);
+  assert.equal(secondDest, firstDest, '重启后必须定位到同一个按 URL/版本隔离的目录');
+  assert.equal(sawExisting, half.length, '第二次必须复用第一次留下的半包，只补后半段');
+  assert.equal(existsSync(cacheDir), false, '安装成功后必须清理下载缓存');
+  assert.equal(JSON.parse(readFileSync(join(pluginDir, 'package.json'), 'utf8')).version, '2.0.0');
+});
+
+test('跨进程断点续传：SHA256 校验失败的包立即作废，下一次不得复用', async (t) => {
+  const { pluginDir, stateDir } = v1PluginInstall(t, 'resume-bad-hash');
+  const full = makeTgz(PLUGIN_FILES('2.0.0'));
+  const tampered = Buffer.from(full);
+  tampered[tampered.length - 1] ^= 0xff;
+  const expected = sha256Hex(full);
+  const target = releaseDownloadTarget(detectInstallLayout({ pluginDir }), pluginRelease('2.0.0').latest);
+  const cacheDir = downloadCacheDir(join(stateDir, 'tmp'), { url: target.url, version: '2.0.0', assetName: target.assetName });
+
+  const updater1 = createPluginUpdater({
+    pluginDir, currentVersion: '1.0.0', stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: expected }),
+    download: async (url, dest) => { writeFileSync(dest, tampered); return { bytes: tampered.length, total: tampered.length }; },
+  });
+  updater1.startUpdate();
+  const job1 = await updater1.whenIdle();
+  assert.equal(job1.status, 'failed');
+  assert.match(String(job1.error), /SHA256/i);
+  assert.equal(existsSync(cacheDir), false, '校验失败的坏包必须立即删除，不能留在缓存里');
+
+  let reusedBad = false;
+  const updater2 = createPluginUpdater({
+    pluginDir, currentVersion: '1.0.0', stateDir,
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: true, sha256: expected }),
+    download: async (url, dest) => {
+      if (existsSync(dest)) reusedBad = true;
+      writeFileSync(dest, full);
+      return { bytes: full.length, total: full.length };
+    },
+  });
+  updater2.startUpdate();
+  const job2 = await updater2.whenIdle();
+  assert.equal(job2.status, 'done', `重新下载好包应成功：${job2.error}`);
+  assert.equal(reusedBad, false, '下一次必须从头下载，绝不复用校验失败的包');
+});
+
+test('断点续传缓存清理：删过期与旧式遗留目录，按数量淘汰最旧，保留当前目录', (t) => {
+  const root = tempDir(t, 'resume-prune');
+  const tmpRoot = join(root, 'tmp');
+  const downloads = join(tmpRoot, 'downloads');
+  const mk = (dir, ageMs) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'archive.bin'), 'x');
+    const when = new Date(Date.now() - ageMs);
+    utimesSync(dir, when, when);
+  };
+  const expired = join(downloads, 'expired');
+  const keep = join(downloads, 'keep');
+  const older = join(downloads, 'older');
+  const newer = join(downloads, 'newer');
+  const legacy = join(tmpRoot, 'dl-legacy');
+  mk(expired, DOWNLOAD_CACHE_TTL_MS + 60_000);
+  mk(keep, DOWNLOAD_CACHE_TTL_MS + 60_000);
+  mk(older, 5_000);
+  mk(newer, 1_000);
+  mk(legacy, DOWNLOAD_CACHE_TTL_MS + 60_000);
+
+  const removed = pruneDownloadCache(tmpRoot, { keepDir: keep, maxEntries: 1 });
+  assert.equal(removed, 3);
+  assert.equal(existsSync(expired), false, '过期目录应清理');
+  assert.equal(existsSync(legacy), false, '旧版 mkdtemp 遗留目录过期后应清理');
+  assert.equal(existsSync(keep), true, '当前正在使用的目录不能被清理');
+  assert.equal(existsSync(older), false, '超过保留数量时淘汰最旧的');
+  assert.equal(existsSync(newer), true, '保留较新的缓存');
+  assert.ok(statSync(downloads).isDirectory());
 });
 
 test('downloadWithCurl：首次连接中断后自动用 Range 断点续传补齐文件', async (t) => {
