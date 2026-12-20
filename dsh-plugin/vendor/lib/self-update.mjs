@@ -198,10 +198,19 @@ export async function previewSelfUpdate(root, { run = spawn, exists = existsSync
 }
 
 /**
- * 执行一次快进更新（异步）。`onStage(stage, progress, detail)` 用于给界面报进度。
- * @returns {Promise<{ok:boolean, updated?:boolean, upToDate?:boolean, from?:string, to?:string, sha?:string, error?:string}>}
+ * 执行一次更新（异步）。`onStage(stage, progress, detail)` 用于给界面报进度。
+ *
+ * `preserveLocal: false`（默认）保持严格安全边界：工作区有未提交改动或本地分支分叉时拒绝。
+ * `preserveLocal: true`（界面在预览发现本地改动、经用户确认后才传）：
+ *   - 未提交的已跟踪改动：合并前 `git stash`，合并后 `git stash pop` 恢复；
+ *   - 本地分叉提交：用 `git merge --no-edit` 把上游合入当前分支（保留本地提交历史，不改写历史）；
+ *   - 任一步冲突：`git reset --hard` 回到更新前并恢复暂存改动，不留下半截冲突状态。
+ * @returns {Promise<{ok:boolean, updated?:boolean, upToDate?:boolean, from?:string, to?:string, sha?:string,
+ *   preserved?:{dirty:boolean, merged:boolean}, error?:string}>}
  */
-export async function runSelfUpdate(root, { run = spawn, exists = existsSync, timeoutMs = 90000, onStage = null } = {}) {
+export async function runSelfUpdate(root, {
+  run = spawn, exists = existsSync, timeoutMs = 90000, onStage = null, preserveLocal = false,
+} = {}) {
   const report = (stage, progress, detail = {}) => {
     try { onStage?.(stage, progress, detail); } catch { /* 进度回调失败不影响更新 */ }
   };
@@ -209,8 +218,12 @@ export async function runSelfUpdate(root, { run = spawn, exists = existsSync, ti
   const cap = selfUpdateCapability(root, { exists });
   if (!cap.supported) return { ok: false, error: cap.reason };
 
-  const dirty = await checkDirty(root, run);
-  if (!dirty.ok) return { ok: false, error: dirty.error };
+  const dirty = await runGit(root, ['status', '--porcelain', '--untracked-files=no'], { run });
+  if (!dirty.ok) return { ok: false, error: `无法检查工作区状态：${trim(dirty.stderr || dirty.error) || 'git status 失败'}` };
+  const hasDirty = Boolean(dirty.stdout);
+  if (hasDirty && !preserveLocal) {
+    return { ok: false, error: '本地有未提交的修改，自动更新可能覆盖它们，已取消；请先提交或还原后再试' };
+  }
 
   const before = await runGit(root, ['rev-parse', 'HEAD'], { run });
   if (!before.ok) return { ok: false, error: `无法读取当前版本：${trim(before.stderr || before.error)}` };
@@ -230,19 +243,66 @@ export async function runSelfUpdate(root, { run = spawn, exists = existsSync, ti
 
   report('merging', 55, { from: before.stdout, to: remote.stdout });
   const ancestor = await runGit(root, ['merge-base', '--is-ancestor', before.stdout, remote.stdout], { run });
-  if (!ancestor.ok) {
+  const diverged = !ancestor.ok;
+  if (diverged && !preserveLocal) {
     return { ok: false, error: '本地分支有未同步到上游的提交，无法快进更新；请手动处理' };
   }
 
-  const merged = await runGit(root, ['merge', '--ff-only', remote.stdout], { run, timeout: timeoutMs });
+  let stashed = false;
+  const restoreStash = async () => {
+    if (!stashed) return { ok: true };
+    const popped = await runGit(root, ['stash', 'pop'], { run });
+    if (!popped.ok) return { ok: false, error: trim(popped.stderr || popped.error) || 'git stash pop 失败' };
+    stashed = false;
+    return { ok: true };
+  };
+  /** 冲突/失败时回到更新前的 HEAD，再把暂存的本地修改原样放回去。 */
+  const abortUpdate = async (reason) => {
+    await runGit(root, ['merge', '--abort'], { run });
+    const reset = await runGit(root, ['reset', '--hard', before.stdout], { run, timeout: timeoutMs });
+    if (!reset.ok) return `${reason}；回滚到更新前失败，请手动检查工作区（本地修改保存在 git stash 中）`;
+    const restored = await restoreStash();
+    return restored.ok ? reason : `${reason}；恢复本地修改失败：${restored.error}`;
+  };
+
+  if (hasDirty) {
+    const stash = await runGit(root, ['stash', 'push', '--quiet', '-m', 'workbuddy-bridge-self-update'], { run });
+    if (!stash.ok) return { ok: false, error: `暂存本地修改失败：${trim(stash.stderr || stash.error) || 'git stash 失败'}` };
+    stashed = true;
+  }
+
+  const merged = diverged
+    ? await runGit(root, ['merge', '--no-edit', 'FETCH_HEAD'], { run, timeout: timeoutMs })
+    : await runGit(root, ['merge', '--ff-only', remote.stdout], { run, timeout: timeoutMs });
   if (!merged.ok) {
-    return { ok: false, error: `更新失败（工作区可能有改动）：${trim(merged.stderr || merged.stdout || merged.error)}` };
+    const detail = trim(merged.stderr || merged.stdout || merged.error);
+    if (diverged) {
+      return { ok: false, error: await abortUpdate(`本地提交与上游改动有冲突，无法自动合并，已取消更新并恢复原样：${detail}`), from: before.stdout, to: remote.stdout };
+    }
+    if (preserveLocal) {
+      return { ok: false, error: await abortUpdate(`更新失败（工作区可能有改动），已恢复原样：${detail}`), from: before.stdout, to: remote.stdout };
+    }
+    return { ok: false, error: `更新失败（工作区可能有改动）：${detail}` };
   }
 
   const after = await runGit(root, ['rev-parse', 'HEAD'], { run });
   const sha = after.ok ? after.stdout : remote.stdout;
+  if (stashed) {
+    const restored = await restoreStash();
+    if (!restored.ok) {
+      return { ok: false, error: await abortUpdate(`本地未提交的修改与上游更新冲突，已取消更新并恢复原样：${restored.error}`), from: before.stdout, to: sha };
+    }
+  }
   report('done', 75, { from: before.stdout, to: sha });
-  return { ok: true, updated: true, upToDate: false, from: before.stdout, to: sha, sha };
+  return {
+    ok: true,
+    updated: true,
+    upToDate: false,
+    from: before.stdout,
+    to: sha,
+    sha,
+    preserved: { dirty: hasDirty, merged: diverged },
+  };
 }
 
 /**

@@ -120,6 +120,8 @@ export interface UpdateJob {
   to?: string;
   error?: string;
   upToDate?: boolean;
+  preserveLocal?: boolean;
+  preserved?: { dirty?: boolean; merged?: boolean } | null;
 }
 
 export interface UpdateHistoryEntry {
@@ -146,6 +148,7 @@ export interface AppliedUpdate {
   upToDate?: boolean;
   to?: string;
   restarted?: boolean;
+  preserved?: { dirty?: boolean; merged?: boolean } | null;
   error?: string;
 }
 
@@ -223,7 +226,7 @@ async function pollJob(
   if (!restarted && lastJob && lastJob.state === 'running' && lastJob.stage !== 'restarting-console') {
     return { ok: false, updated: false, error: '更新任务超时，请稍后在设置页查看记录' };
   }
-  return { ok: true, updated: true, to: lastJob?.to, restarted };
+  return { ok: true, updated: true, to: lastJob?.to, restarted, preserved: lastJob?.preserved || null };
 }
 
 /** 更新前预览：fetch 后返回会带来的提交列表与改动规模（不修改工作区）。 */
@@ -250,8 +253,12 @@ export async function fetchUpdateStatus(): Promise<UpdateStatusResponse> {
 /**
  * 一键更新（后台任务 + 控制台自动重启）：立即返回 started，随后轮询阶段/进度，
  * 等新控制台进程起来（pid 变化）再交给调用方刷新页面。
+ * `opts.preserveLocal`：本地有未提交改动/本地提交时，经用户确认后暂存+合并保留。
  */
-export async function applyUpstreamUpdate(onProgress?: (job: UpdateJob) => void): Promise<AppliedUpdate> {
+export async function applyUpstreamUpdate(
+  onProgress?: (job: UpdateJob) => void,
+  opts: { preserveLocal?: boolean } = {},
+): Promise<AppliedUpdate> {
   const oldPid = await currentPid();
   const start = await api<{
     ok?: boolean; started?: boolean; alreadyRunning?: boolean; job?: UpdateJob;
@@ -259,7 +266,7 @@ export async function applyUpstreamUpdate(onProgress?: (job: UpdateJob) => void)
   }>('/api/upstream-commits/update', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify({ preserveLocal: opts.preserveLocal === true }),
     timeoutMs: 30_000,
   });
   return pollJob(start, oldPid, onProgress);

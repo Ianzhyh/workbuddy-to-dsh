@@ -1897,7 +1897,7 @@ function setUpdateJob(patch) {
  * 进度写入 updateJob 供前端轮询；成功后由 restart-console.mjs 拉起新进程并校验健康，
  * 校验失败会自动回退到 `from`（旧版本）再拉起，避免更新后控制台起不来。
  */
-async function runUpdateJob(action, sha = '') {
+async function runUpdateJob(action, sha = '', { preserveLocal = false } = {}) {
   const job = updateJob;
   const onStage = (stage, progress, detail = {}) => {
     if (!job) return;
@@ -1909,7 +1909,7 @@ async function runUpdateJob(action, sha = '') {
   try {
     const result = action === 'rollback'
       ? await runSelfRollback(config.paths.root, sha, { onStage })
-      : await runSelfUpdate(config.paths.root, { onStage });
+      : await runSelfUpdate(config.paths.root, { onStage, preserveLocal });
     if (!result.ok) {
       setUpdateJob({ state: 'error', error: result.error || '更新失败', finishedAt: new Date().toISOString() });
       appendUpdateHistory({ action, from: result.from || job?.from || '', to: result.to || job?.to || '', status: 'failed', error: result.error || '更新失败' });
@@ -1918,6 +1918,7 @@ async function runUpdateJob(action, sha = '') {
     if (job) {
       job.from = result.from || job.from;
       job.to = result.to || result.from || job.to;
+      if (result.preserved) job.preserved = result.preserved;
     }
     if (result.upToDate) {
       setUpdateJob({ state: 'done', stage: 'done', progress: 100, upToDate: true, finishedAt: new Date().toISOString() });
@@ -2147,6 +2148,17 @@ const server = createServer(async (req, res) => {
      * 立即返回 started，git/重启在后台跑；前端轮询 update/status 看阶段与进度。
      */
     if (route === '/api/upstream-commits/update' && req.method === 'POST') {
+      let preserveLocal = false;
+      try {
+        const raw = await readBody(req, 32 * 1024);
+        if (raw && raw.trim()) {
+          const body = JSON.parse(raw);
+          preserveLocal = body?.preserveLocal === true;
+        }
+      } catch (err) {
+        if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
+      }
       if (updateJob && updateJob.state === 'running') {
         return sendJson(res, 200, { ok: true, started: false, alreadyRunning: true, job: publicUpdateJob() });
       }
@@ -2162,8 +2174,9 @@ const server = createServer(async (req, res) => {
         to: '',
         error: '',
         upToDate: false,
+        preserveLocal: preserveLocal === true,
       };
-      void runUpdateJob('update');
+      void runUpdateJob('update', '', { preserveLocal });
       return sendJson(res, 200, { ok: true, started: true, job: publicUpdateJob() });
     }
     /* 更新/回滚任务状态 + 历史 + 当前目录能力。 */

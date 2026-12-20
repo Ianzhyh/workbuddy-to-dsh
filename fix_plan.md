@@ -500,3 +500,15 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - **主动发现的问题**：即使网页弹窗已能识别“本地已包含上游最新提交”并 ack，托盘「检测更新」直接走 `/api/upstream-commits/check`，只比较 Atom feed 与旧 `.upstream-state.json` 基准；本机 `HEAD` 已包含 `origin/main`（领先 49、落后 0），旧基准 `6b990e54` 会让新托盘仍然弹出“发现 8 个新提交”的假提醒。
 - **修复**：`dashboard/upstream-watch.mjs` 新增 `localContainsCommit(root, sha)`（`git merge-base --is-ancestor <sha> HEAD`，5s 超时、非 git/无对象返回 false）；`runCheck()` 在发现基准 sha 变化但 `localContainsCommit(ROOT, 最新 sha)` 为真时，直接把 `.upstream-state.json` 基准推进到最新并清空 `hasUpdate/commits`，日志打印“本地已包含上游最新提交 …，自动推进检测基准”。真正落后或分叉时照旧报告新提交/列表。
 - **先红后绿**：`lib/upstream-watch.test.mjs` 新增 `localContainsCommit` 用例（覆盖 true/不存在/非法 sha/git 抛错）；改前导入失败红，改后 `lib/upstream-watch.test.mjs` 7/7 通过；eslint 通过；vendor 已同步。 | ✅ 完成 |
+
+## 15. 本地有改动/分叉时的「保留本地修改并更新」（2026-12-20 追加）
+
+- **问题**：`runSelfUpdate` 默认只允许干净且可快进的工作区，本地自加提交或未提交修改时只能手动处理；用户问“桥本地加过自己的东西怎么更新”。
+- **实现**：
+  - `lib/self-update.mjs` `runSelfUpdate(root, { preserveLocal })`：默认行为不变（脏工作区/分叉继续拒绝，守住原有安全边界与测试）。`preserveLocal:true` 时：未提交的已跟踪改动合并前 `git stash push`，更新后 `git stash pop` 恢复；本地分叉用 `git merge --no-edit FETCH_HEAD` 保留本地提交历史；任一步冲突/失败 `git merge --abort` + `git reset --hard <更新前 HEAD>` 再恢复暂存，完整回到原样并返回含「冲突」的明确原因。返回 `preserved:{dirty,merged}`。
+  - `dashboard/server.mjs` `/api/upstream-commits/update` 读取 JSON body `{preserveLocal}` 透传；`runUpdateJob` 把 `preserved` 写入任务状态。
+  - `UpstreamUpdateModal.tsx` / `SettingsPanel.tsx`：预览 `dirty` 或 `canFastForward:false` 时按钮变「保留本地修改并更新」，点击先弹确认框说明暂存/合并/冲突自动恢复，确认后才发送 `preserveLocal:true`；干净快进仍是一键更新（`preserveLocal:false`，无确认框）。
+- **先红后绿**：
+  - `lib/self-update.test.mjs` 新增 5 条（脏改动保留、脏改动冲突恢复、分叉合并保留本地提交、分叉冲突恢复、提交+脏改动并存）：实现前 4 条失败（返回旧拒绝/未保留）；实现后该文件 13/13 通过。
+  - 新增 UI 回归 `tools/dev/test-upstream-preserve-local.mjs`（弹窗/设置页 dirty、diverged、clean 三条路径 + 确认前后请求）：`npm run web:build` 后全通过（10 项）。
+  - `npm run web:build` 同步 `dashboard/public/index.html` 与 `dsh-plugin/vendor`。 | ✅ 完成 |

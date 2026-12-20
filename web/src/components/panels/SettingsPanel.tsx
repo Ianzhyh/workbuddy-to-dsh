@@ -183,12 +183,12 @@ export const SettingsPanel: React.FC = () => {
     }
   };
 
-  const handleUpdate = async () => {
+  const handleUpdate = async (preserveLocal = false) => {
     setUpdating(true);
     setUpdateNote(null);
     setJob(null);
     try {
-      const r = await applyUpstreamUpdate((j) => setJob(j));
+      const r = await applyUpstreamUpdate((j) => setJob(j), { preserveLocal });
       if (!r.ok) {
         setUpdateNote({ tone: 'err', text: t(`更新失败：${r.error || '未知原因'}`, `Update failed: ${r.error || 'unknown error'}`) });
         return;
@@ -199,22 +199,37 @@ export const SettingsPanel: React.FC = () => {
         return;
       }
       const shortSha = (r.to || '').slice(0, 8);
+      const kept = Boolean(r.preserved && (r.preserved.dirty || r.preserved.merged));
+      const keptZh = kept ? '（已保留本地修改）' : '';
+      const keptEn = kept ? ' (local changes preserved)' : '';
       if (r.restarted) {
         setUpdateNote({
           tone: 'good',
-          text: t(`已更新到 ${shortSha}，控制台已重启，页面即将刷新…`, `Updated to ${shortSha}; console restarted, reloading…`),
+          text: t(`已更新到 ${shortSha}${keptZh}，控制台已重启，页面即将刷新…`, `Updated to ${shortSha}${keptEn}; console restarted, reloading…`),
         });
         window.setTimeout(() => { window.location.reload(); }, 1200);
       } else {
         setUpdateNote({
           tone: 'good',
-          text: t(`已更新到 ${shortSha}，但控制台重启超时，请手动刷新页面。`, `Updated to ${shortSha}, but console restart timed out; refresh manually.`),
+          text: t(`已更新到 ${shortSha}${keptZh}，但控制台重启超时，请手动刷新页面。`, `Updated to ${shortSha}${keptEn}, but console restart timed out; refresh manually.`),
         });
       }
     } finally {
       setUpdating(false);
       void loadUpdateState();
     }
+  };
+
+  /** 本地有未提交改动或本地提交：用户明确确认后才走「保留本地修改并更新」。 */
+  const confirmPreserveUpdate = async () => {
+    const ok = await confirm(
+      t(
+        '本地有未提交改动或本地提交。\n\n将先暂存未提交修改（更新后自动恢复），并把上游提交合并进本地分支（保留本地提交历史）；若与上游改动冲突会自动取消并恢复原样。继续？',
+        'There are uncommitted changes or local commits.\n\nUncommitted edits are stashed and restored after updating, and upstream commits are merged into the local branch (local history kept). If they conflict, the update is cancelled and everything restored. Continue?',
+      ),
+      { okText: t('保留并更新', 'Keep & update') },
+    );
+    if (ok) await handleUpdate(true);
   };
 
   const handleRollback = async (sha: string) => {
@@ -297,6 +312,8 @@ export const SettingsPanel: React.FC = () => {
   const canRollback = Boolean(
     lastHistory && lastHistory.status === 'ok' && lastHistory.action !== 'rollback' && lastHistory.from,
   );
+  const needsPreserve = preview?.ok === true && preview.upToDate === false
+    && (preview.dirty === true || preview.canFastForward === false);
 
   return (
     <div className="space-y-4">
@@ -424,10 +441,10 @@ export const SettingsPanel: React.FC = () => {
                 </span>
                 {preview.shortstat && <span style={{ color: 'var(--muted)' }}>{preview.shortstat}</span>}
                 {preview.dirty && (
-                  <span style={{ color: 'var(--fail)' }}>{t('本地有未提交改动，更新会被拒绝', 'Uncommitted changes detected; update will be refused')}</span>
+                  <span style={{ color: 'var(--warn)' }}>{t('本地有未提交改动（保留更新会先暂存、更新后恢复）', 'Uncommitted changes (kept: stashed and restored after updating)')}</span>
                 )}
                 {preview.canFastForward === false && (
-                  <span style={{ color: 'var(--fail)' }}>{t('本地分支与上游分叉，无法快进', 'Local branch diverged; fast-forward unavailable')}</span>
+                  <span style={{ color: 'var(--warn)' }}>{t('本地分支与上游分叉（保留更新会合并上游提交并保留本地提交）', 'Local branch diverged (kept: upstream merged in, local commits preserved)')}</span>
                 )}
               </div>
             </div>
@@ -459,11 +476,19 @@ export const SettingsPanel: React.FC = () => {
               id="settingsUpdateNowBtn"
               className="wb-btn wb-btn-primary wb-btn-sm"
               disabled={updating || checking || !canUpdate}
-              title={!canUpdate ? autoUpdateReason : t('在后台拉取最新代码并自动重启控制台与桥（不跳转 GitHub）', 'Pull the latest code in the background and restart console + bridge (no GitHub redirect)')}
-              onClick={() => void handleUpdate()}
+              title={!canUpdate
+                ? autoUpdateReason
+                : needsPreserve
+                  ? t('暂存本地未提交修改并合并上游提交（保留本地提交历史）；冲突会自动取消并恢复原样', 'Stash uncommitted edits and merge upstream commits (local history kept); conflicts cancel and restore automatically')
+                  : t('在后台拉取最新代码并自动重启控制台与桥（不跳转 GitHub）', 'Pull the latest code in the background and restart console + bridge (no GitHub redirect)')}
+              onClick={() => void (needsPreserve ? confirmPreserveUpdate() : handleUpdate(false))}
             >
               {updating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowDownToLine className="h-3.5 w-3.5" />}
-              {updating ? t('正在后台更新…', 'Updating…') : t('一键更新', 'Update now')}
+              {updating
+                ? t('正在后台更新…', 'Updating…')
+                : needsPreserve
+                  ? t('保留本地修改并更新', 'Keep local changes & update')
+                  : t('一键更新', 'Update now')}
             </button>
           </div>
 
