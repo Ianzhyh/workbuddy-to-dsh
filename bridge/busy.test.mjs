@@ -27,7 +27,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const busy = await import('../lib/busy.mjs');
+const busy = await import('../bridge/busy.mjs');
 
 // ── 纯函数 ─────────────────────────────────────────────────────────────
 

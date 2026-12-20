@@ -39,7 +39,8 @@ import { ConsoleSupervisor } from './console.mjs';
 import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../vendor/lib/account-health.mjs';
-import { updateProjectEnv } from '../vendor/lib/env-file.mjs';
+import { readProjectEnv, updateProjectEnv } from '../vendor/lib/env-file.mjs';
+export { readProjectEnv };
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
  *
@@ -877,58 +878,6 @@ export function detectProjectRoot(configured = '') {
   }
   return configured ? resolve(configured) : '';
 }
-
-/**
- * 读项目根的 `.env`（与 config.mjs 同一套极简语法：KEY=VALUE、# 注释、可选引号）。
- *
- * 为什么插件要自己读：桥进程只认环境变量，而用户可能把端口 / 登录文件写在了
- * `.env` 里（config.mjs 的「统一配置真源」）。插件是另一个进程，必须补上这一层，
- * 否则会出现「控制台起在 8888、插件却去连 8790」这种对不上的情况。
- */
-export function readProjectEnv(projectRoot) {
-  const out = {};
-  if (!projectRoot) return out;
-  const file = join(projectRoot, '.env');
-  if (!existsSync(file)) return out;
-  try {
-    for (const rawLine of readFileSync(file, 'utf8').split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      // 与 config.mjs 同规则：容忍 shell 风格的 `export KEY=VALUE`。不剥掉的话
-      // 键名会变成 "export KEY"，配置**静默失效**且没有任何提示。
-      const body = line.replace(/^export\s+/u, '');
-      const eq = body.indexOf('=');
-      if (eq <= 0) continue;
-      const key = body.slice(0, eq).trim();
-      let value = body.slice(eq + 1).trim();
-      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-        value = value.slice(1, -1);
-      }
-      out[key] = value;
-    }
-  } catch { /* .env 不可读就当作没有 */ }
-  return out;
-}
-
-/**
- * 把**一个键**写回 .env，其余内容（注释、顺序、其它键）原样保留。
- *
- * 为什么需要它：面板上的「自动换号」开关要落到一个持久位置。写 dsh 的
- * settings.yaml 容易撞坏用户其它配置且要重启 dsh；只放内存重启就丢；
- * 另建配置文件又多一个用户不知道的地方。.env 是用户本来就在编辑、
- * 插件也已经在读的文件 —— 写它、下次启动照常生效。
- *
- * · 键已存在（含 export KEY= 与引号形式）→ 就地替换，位置不变；
- * · 键不存在 → 追加到末尾；
- * · value 为空串 → 删除该行（回到默认），而不是留一个空值行。
- *
- * 写入走临时文件 + rename：中途崩溃不会留下半个 .env。
- *
- * @param {string} projectRoot
- * @param {string} key 必须是大写下划线形式（防注入）
- * @param {string} value 空串 = 删除该行
- * @returns {{ ok: boolean, file: string, error?: string }}
- */
 
 /**
  * `.env` 里**只给子进程**的机密变量。

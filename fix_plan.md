@@ -125,3 +125,21 @@
 - 发布侧说明：仓库没有自动发布 workflow，Release 由人工 `gh release create` 上传；发版时须同时上传 `<asset>.sha256` sidecar。客户端在缺失时按旧包处理并明确提示，不阻断更新。
 - 第 2 项验收补充：红灯证据——503 场景子进程 ETIMEDOUT（默认 22s 健康等待 + 回滚也失败），旧文案只有 8 位 sha 且写「启动失败」；绿测 2/2，历史文件/日志/真实 HTTP 服务/git HEAD 四项全部核对；`--health-timeout-ms`/`--rollback-timeout-ms` 为内部可调参数（默认仍 22000/18000，不影响产品行为）。
 - 第 3 项验收：`npx eslint tools/dev/dead-code.mjs` 无输出；`node tools/dev/dead-code.mjs --out dead-code-report.md` 生成 339 行证据报告（汇总见上表）。报告已声明限制：文本/标识符级扫描，动态拼接/反射/外部运行时消费可能误报，仅作人工确认候选。工具与本报告提交；未删除任何代码。
+
+## 6. 第三轮任务（用户拍板后的执行记录）
+
+开工复核（2026-12-20）：`test:lib` 375/0；`test:plugin` 466/0/9 skipped；`test:bridge` 459/0；与上一轮记录一致。
+观察到一次并行跑三套测试时 `bridge/account-archive.test.mjs:863` 偶发失败（旧账号存档字节不一致），单跑与单独重跑全套 bridge 均通过；与本次删除无关，先如实记录。
+
+| # | 事项 | 证据 / 结果 | 状态 |
+|---|---|---|---|
+| 1a | 删完全重复实现：`lib/busy.mjs`（与 `bridge/busy.mjs` 逐字节相同，336 行；唯一引用是测试导入）与 `dsh-plugin/lib/index.js` 内联 `readProjectEnv`（与 `lib/env-file.mjs` 同实现，53 行含陈旧注释），改走共享一份 | 证据：两份 busy SHA256 均为 `4D4DFD…D90A6`；`git grep` 仅测试 `bridge/busy.test.mjs:30` 引用 `lib/busy.mjs`，生产只 `workbuddy-bridge.mjs:48` 引 `./busy.mjs`；`readProjectEnv` 共享实现在 `dsh-plugin/vendor/lib/env-file.mjs:33`，插件通过 `../vendor/lib/env-file.mjs` 导入。共删 **726 行**（`lib/busy.mjs` 336 + `dsh-plugin/vendor/lib/busy.mjs` 336 + `index.js` 53 − 3 行新增）。测试：`bridge/busy.test.mjs` 13/13；`test:lib` 375/0、`test:plugin` 466/0/9 skipped、`test:bridge` 459/0；`vendor:check` 60 文件一致；eslint 通过。用户确认过的删除，单独 commit。 | ✅ 完成 |
+| 1b | 死代码扫描器增强：allowlist + 动态 import 解析，再复扫（114 个仅测试/文档引用暂不动） | 待做 | ⏳ |
+| 1c | 分批删除 27 个无引用文件 + 9 个完全无引用导出 | 待做 | ⏳ |
+| 2 | `/api/*` 方案 B：浏览器形态请求强制自定义头 | 待做 | ⏳ |
+| 3 | `.env` 收紧（选项 2+6）+ 修注释优先级问题 | 待做 | ⏳ |
+| 4 | 发版辅助：生成/校验 `<asset>.sha256` 工具与测试（不发版） | 待做 | ⏳ |
+| 5 | `/api/checkin` GET 改显式刷新才触上游 | 待做 | ⏳ |
+| 6 | 插件 status 首次 ~600ms 冷启动预热 + 前后实测 | 待做 | ⏳ |
+| 7 | 断点续传跨进程评估/实现 | 待做 | ⏳ |
+| 8 | 收尾：全套测试 + 四项基准复测 + anti-slop + 改进清单/发版自评 | 待做 | ⏳ |
