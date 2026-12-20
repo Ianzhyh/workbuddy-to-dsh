@@ -107,6 +107,26 @@ const PLUGIN_VERSION = (() => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * 有界等待：最多等 promise（或 ms 毫秒），超时后照常往下走。
+ *
+ * 超时器**不能 unref**：等待期间它就是唯一活着的句柄，unref 会让纯等待的
+ * 进程提前退出，promise 永远悬空（Node 22 的测试子进程里实测会直接
+ * `Promise resolution is still pending but the event loop has already resolved`）。
+ * 正常完成时在 finally 清掉定时器，不会多留 80ms/1.5s。
+ */
+async function waitAtMost(promise, ms) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((resolve) => { timer = setTimeout(resolve, ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * 面板偏好的**稳定位置**：`<DSH_HOME>/workbuddy-model-prefs.json`。
  *
  * 旧版本写在插件目录旁（安装形态下是 profile 的 node_modules 内）。重装
@@ -2207,10 +2227,7 @@ export function apply(ctx, rawConfig = {}) {
      * 等不到就让后台继续，下一次快照自然拿到。
      */
     if (probe.state === 'running' && !adapter.catalogCache.models.length) {
-      await Promise.race([
-        Promise.resolve(adapter.warmup()).catch(() => null),
-        new Promise((resolve) => { const t = setTimeout(resolve, 1500); t.unref?.(); }),
-      ]);
+      await waitAtMost(Promise.resolve(adapter.warmup()).catch(() => null), 1500);
     }
     /*
      * 旧积分展示的最长时限：超过 24 小时的缓存不再展示旧值（界面显示加载中），
@@ -2246,10 +2263,7 @@ export function apply(ctx, rawConfig = {}) {
          */
         const warm = refreshQuotaInBackground(state.bridgeAccount);
         if (coldQuota) {
-          await Promise.race([
-            warm.catch(() => {}),
-            new Promise((resolve) => { const t = setTimeout(resolve, COLD_QUOTA_WAIT_MS); t.unref?.(); }),
-          ]);
+          await waitAtMost(warm.catch(() => {}), COLD_QUOTA_WAIT_MS);
           quotaValue = state.quotaCache.value;
           quotaError = state.quotaCache.error;
         }
