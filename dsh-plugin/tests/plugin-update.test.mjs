@@ -1070,6 +1070,45 @@ test('断点续传缓存清理：周期性自动触发，不依赖开始更新�
   updater.stopCleanup?.();
 });
 
+test('周期清理定时器可由 stopCleanup 停掉：插件卸载后不再触发清理', async (t) => {
+  const root = tempDir(t, 'resume-stop-cleanup');
+  const stateDir = join(root, 'state');
+  const tmpRoot = join(stateDir, 'tmp');
+  const downloads = join(tmpRoot, 'downloads');
+  const expiredDir = (name) => {
+    const dir = join(downloads, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'archive.bin'), 'x');
+    const when = new Date(Date.now() - DOWNLOAD_CACHE_TTL_MS - 60_000);
+    utimesSync(dir, when, when);
+    return dir;
+  };
+  const updater = createPluginUpdater({
+    pluginDir: join(root, 'plugin'),
+    currentVersion: '1.0.0',
+    stateDir,
+    cleanupIntervalMs: 25,
+    releaseUpdate: async () => ({ ok: false }),
+    fetchChecksum: async () => ({ found: false }),
+    download: async () => ({}),
+    log: () => {},
+  });
+  t.after(() => updater.stopCleanup?.());
+  // 先证明定时器本身确实在跑
+  const first = expiredDir('before-stop');
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && existsSync(first)) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(first), false, '定时器应先正常触发一次清理');
+  updater.stopCleanup();
+  // 停止后再造一个过期目录：超过多个周期也不能被清掉
+  const second = expiredDir('after-stop');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(existsSync(second), true, 'stopCleanup 之后定时器必须已被清除，不再触发清理');
+  assert.doesNotThrow(() => updater.stopCleanup(), 'stopCleanup 重复调用必须幂等');
+});
+
 test('applyEntries / rollbackManifest：unchanged 文件不重写，added 文件回滚时删除', async (t) => {
   const root = tempDir(t, 'apply-primitive');
   const installRoot = join(root, 'install');

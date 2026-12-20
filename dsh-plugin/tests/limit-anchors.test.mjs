@@ -149,3 +149,11 @@ T('倒计时文案：NaN / 非有限值返回空串（调用方据此改说“�
   assert.equal(mod.fmtCountdown(undefined), '');
   assert.equal(mod.fmtCountdown(Infinity), '');
 });
+
+T('积分更新时间相对文案：刚刚 / 分钟前 / 小时前（中英）', () => {
+  const now = Date.now();
+  assert.equal(mod.fmtQuotaAge(new Date(now - 20_000).toISOString(), false), '刚刚');
+  assert.equal(mod.fmtQuotaAge(new Date(now - 30 * 60_000).toISOString(), false), '30 分钟前');
+  assert.equal(mod.fmtQuotaAge(new Date(now - 3 * 3_600_000).toISOString(), false), '3 小时前');
+  assert.equal(mod.fmtQuotaAge(new Date(now - 3 * 3_600_000).toISOString(), true), '3h ago');
+});

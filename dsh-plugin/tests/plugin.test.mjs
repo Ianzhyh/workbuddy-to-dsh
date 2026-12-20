@@ -368,7 +368,7 @@ test('detectProjectRoot 能从插件目录上溯找到项目根', () => {
 
 /** 一个足够像 cordis 的假 ctx：记录注册了什么，验证装配而不需要真实 dsh。 */
 function fakeCtx() {
-  const calls = { adapters: [], tools: [], commands: [], routes: [], effects: [], provides: [] };
+  const calls = { adapters: [], tools: [], commands: [], routes: [], effects: [], disposers: [], provides: [] };
   const ctx = {
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     llm: {
@@ -385,7 +385,12 @@ function fakeCtx() {
       if (name === 'webServer') return { register: (r) => { calls.routes.push(r); return () => {}; } };
       return undefined;
     },
-    effect(fn, label) { calls.effects.push(label); const dispose = fn(); return dispose; },
+    effect(fn, label) {
+      calls.effects.push(label);
+      const dispose = fn();
+      if (typeof dispose === 'function') calls.disposers.push({ label, dispose });
+      return dispose;
+    },
     provide(name, value) { calls.provides.push({ name, value }); return () => {}; },
   };
   return { ctx, calls };
@@ -579,6 +584,100 @@ test('积分缓存持久化：重启后首屏先显示上次缓存并标注时�
   } finally {
     if (prevDataDir === undefined) delete process.env.WORKBUDDY_DATA_DIR;
     else process.env.WORKBUDDY_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('积分缓存 24 小时最长时限：超时不再展示旧值（显示加载中）并重新取分；24 小时内保留旧值+quotaAt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-quota-24h-'));
+  const prevDataDir = process.env.WORKBUDDY_DATA_DIR;
+  process.env.WORKBUDDY_DATA_DIR = dir;
+  const persistFile = join(dir, 'quota-cache.json');
+  const makePlugin = (account) => {
+    const { ctx } = fakeCtx();
+    const result = apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false, routes: false,
+    });
+    result.supervisor.probe = async () => ({ state: 'running', health: { auth: { userId: account } } });
+    result.consoleSupervisor.probe = async () => ({ state: 'stopped' });
+    result.adapter.catalogCache = { at: Date.now(), models: [{ id: 'm-24h' }] };
+    result.client.requests = async () => ({ requests: [] });
+    result.client.checkin = async () => ({ ok: true, status: {}, auto: { auto: false } });
+    return result;
+  };
+  try {
+    // ── 超过 24 小时的持久化缓存：不再展示 111，首屏返回空（加载中）并后台重取
+    const oldAt = Date.now() - 25 * 60 * 60 * 1000;
+    writeFileSync(persistFile, JSON.stringify({
+      at: oldAt, account: 'u-24h', value: { ok: true, total: 111, packages: [], account: 'u-24h' },
+    }));
+    const p1 = makePlugin('u-24h');
+    let release1;
+    const gate1 = new Promise((resolve) => { release1 = resolve; });
+    let calls1 = 0;
+    p1.client.quota = async () => {
+      calls1 += 1;
+      await gate1;
+      return { ok: true, total: 222, packages: [], account: 'u-24h' };
+    };
+    const t0 = performance.now();
+    const s1 = await p1.snapshot({});
+    const ms = performance.now() - t0;
+    assert.ok(ms < 300, `超时旧积分不能阻塞首屏（实际 ${Math.round(ms)}ms）`);
+    assert.equal(s1.quota, null, '超过 24 小时的旧积分不再展示');
+    assert.equal(s1.quotaAt, null, '超过 24 小时不再返回旧 quotaAt');
+    assert.equal(existsSync(persistFile), false, '超时旧缓存文件应被清除');
+    assert.equal(calls1, 1, '首屏应发起后台重取');
+    release1();
+    await new Promise((r) => setTimeout(r, 40));
+    const s2 = await p1.snapshot({});
+    assert.equal(s2.quota?.total, 222, '后台重取后展示新积分');
+    assert.ok(s2.quotaAt && Date.parse(s2.quotaAt) > oldAt, '新 quotaAt 必须更新');
+
+    // ── 3 小时内的持久化缓存：24 小时内仍展示旧值，并带旧 quotaAt（供界面显示“3 小时前”）
+    const recentAt = Date.now() - 3 * 60 * 60 * 1000;
+    writeFileSync(persistFile, JSON.stringify({
+      at: recentAt, account: 'u-24h', value: { ok: true, total: 333, packages: [], account: 'u-24h' },
+    }));
+    const p2 = makePlugin('u-24h');
+    let release2;
+    const gate2 = new Promise((resolve) => { release2 = resolve; });
+    let calls2 = 0;
+    p2.client.quota = async () => {
+      calls2 += 1;
+      await gate2;
+      return { ok: true, total: 444, packages: [], account: 'u-24h' };
+    };
+    const s3 = await p2.snapshot({});
+    assert.equal(s3.quota?.total, 333, '24 小时内旧积分仍应先展示');
+    assert.equal(s3.quotaAt, new Date(recentAt).toISOString(), '必须保留上次取分的 quotaAt 供相对时间标注');
+    assert.equal(calls2, 1, '同时后台补刷');
+    release2();
+    await new Promise((r) => setTimeout(r, 40));
+    const s4 = await p2.snapshot({});
+    assert.equal(s4.quota?.total, 444, '补刷完成后自动更新');
+  } finally {
+    if (prevDataDir === undefined) delete process.env.WORKBUDDY_DATA_DIR;
+    else process.env.WORKBUDDY_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('插件卸载路径显式注册并调用 plugin-update 定时清理 disposer', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-unload-cleanup-'));
+  try {
+    const { ctx, calls } = fakeCtx();
+    apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false,
+    });
+    const item = calls.disposers.find((d) => d.label === 'workbuddy.plugin-update-cleanup');
+    assert.ok(item, 'apply 必须通过 ctx.effect 注册 plugin-update 定时清理 disposer');
+    assert.doesNotThrow(() => item.dispose(), '卸载时调用 disposer（stopCleanup）不能抛错');
+    // 再调用一次也必须幂等
+    assert.doesNotThrow(() => item.dispose());
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

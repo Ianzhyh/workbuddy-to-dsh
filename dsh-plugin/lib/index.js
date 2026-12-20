@@ -1804,6 +1804,8 @@ export function apply(ctx, rawConfig = {}) {
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
   };
   const QUOTA_TTL_MS = 120 * 1000;
+  /** 旧积分最多展示 24 小时；超过后只显示加载中并重新取分 */
+  const QUOTA_DISPLAY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
   /**
    * 桥当前服务的是**哪个账号**。
@@ -2209,6 +2211,15 @@ export function apply(ctx, rawConfig = {}) {
         Promise.resolve(adapter.warmup()).catch(() => null),
         new Promise((resolve) => { const t = setTimeout(resolve, 1500); t.unref?.(); }),
       ]);
+    }
+    /*
+     * 旧积分展示的最长时限：超过 24 小时的缓存不再展示旧值（界面显示加载中），
+     * 同时触发重新取分。24 小时内的缓存可先展示并在界面标注“X 小时前”。
+     */
+    if (state.quotaCache.value && (!Number.isFinite(state.quotaCache.at)
+      || Date.now() - state.quotaCache.at > QUOTA_DISPLAY_MAX_AGE_MS)) {
+      state.quotaCache = { at: 0, value: null, error: '', account: null };
+      clearPersistedQuotaCache();
     }
     let quotaValue = state.quotaCache.value;
     let quotaError = state.quotaCache.error;
@@ -3097,6 +3108,12 @@ export function apply(ctx, rawConfig = {}) {
       stateDir: join(runtimeDataDir(), 'plugin-updates'),
       log: (msg, error) => log(`${msg}${error ? ': ' + (error?.message || error) : ''}`),
     });
+    /* 插件卸载时显式停掉下载缓存周期清理定时器（stopCleanup 幂等） */
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => {
+        try { pluginUpdate.stopCleanup?.(); } catch { /* 卸载清理失败不影响退出 */ }
+      }, 'workbuddy.plugin-update-cleanup');
+    }
     useService('webServer', (webServer) => {
       const routes = createRouteTable({
         snapshot,

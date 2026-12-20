@@ -267,3 +267,15 @@
 
 - 审计后 `npm run test:plugin`：**484 通过 / 0 失败 / 1 跳过**（总 485；原先 476 通过 / 0 失败 / 9 跳过）。`restart-console.test.mjs` 两条端到端回滚用例在 git 可用时正常执行，不在 skip 里。
 - 额外发现并记录：这 8 条被 skip 的用例此前若真跑会红，但红因是**测试过期**（锚点 Map 接口删除、倒计时改秒级），不是产品回归；已按当前 README/源码规格更新。 | ✅ 完成 |
+
+### 4. 积分缓存收尾（24 小时时限 + 相对时间 + 卸载 stopCleanup）
+
+- **24 小时最长时限（后端 `dsh-plugin/lib/index.js`）**：新增 `QUOTA_DISPLAY_MAX_AGE_MS = 24 * 60 * 60 * 1000`。`snapshot()` 在使用 `quotaCache` 前先检查：有值且 `at` 非法或 `Date.now() - at > 24h` 时清空 `quotaCache` 并调用 `clearPersistedQuotaCache()` 删除磁盘文件，因此超过 24 小时的旧积分不再返回（`quota: null`、`quotaAt: null`），随后走冷缓存路径后台重取；24 小时内（如 3 小时前）仍先返回旧值与原 `quotaAt`，并由后台补刷更新。
+- **相对时间与加载中（插件面板 `dsh-plugin/lib/client.js`）**：新增并导出 `fmtQuotaAge(ts, en)`（`刚刚 / N 分钟前 / N 小时前 / N 天前`，英文 `just now / Nm ago / Nh ago / Nd ago`）；`QuotaCard` 对旧宿主兜底：`quotaAt` 超过 24 小时时忽略 `status.quota`；无积分且无错误/未登录时显示 `积分加载中…`（大数字显示 `…`），套餐行把 `更新于 HH:MM` 改为相对时间（如 `更新于 3 小时前`，英文 `updated 3h ago`）；翻译表补 `'积分加载中…': 'Loading credits…'`。
+- **卸载路径显式停定时器**：`dsh-plugin/lib/index.js` 在 `createPluginUpdater(...)` 后注册 `ctx.effect(() => () => { pluginUpdate.stopCleanup?.(); }, 'workbuddy.plugin-update-cleanup')`；卸载时显式清理周期清理定时器。
+- **先红后绿**：
+  - 新增 `plugin.test.mjs` 用例「积分缓存 24 小时最长时限…」：改前首屏返回旧值 111 红；改后绿（25 小时旧缓存首屏 `<300ms` 返回 `quota:null/quotaAt:null` 且磁盘文件被删、后台重取后第二次快照 222；3 小时前缓存首屏返回 333 + 原 `quotaAt`、补刷后自动变 444）。
+  - 新增 `plugin.test.mjs` 用例「插件卸载路径显式注册并调用 plugin-update 定时清理 disposer」：改前找不到 `workbuddy.plugin-update-cleanup` disposer 红；改后绿（注册存在、调用幂等不抛错）。
+  - 新增 `plugin-update.test.mjs` 用例「周期清理定时器可由 stopCleanup 停掉：插件卸载后不再触发清理」：25ms 周期先成功清理过期目录，`stopCleanup()` 后再造过期目录等待 150ms（≥6 个周期）仍在，证明定时器已清掉、不再触发清理。
+  - `limit-anchors.test.mjs` 增加 `fmtQuotaAge` 中英相对时间断言。
+- 验证：`npm run test:plugin` **488 通过 / 0 失败 / 1 跳过**（总 489）；`npm run panel:i18n` 全部通过；eslint 通过。 | ✅ 完成 |

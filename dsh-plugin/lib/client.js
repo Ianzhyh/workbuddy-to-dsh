@@ -2206,6 +2206,7 @@ body.dark .wb-root,
       '刷新失败：': 'Refresh failed: ',
       '已刷新（': 'Refreshed (',
       '还没有读到套餐明细': 'No package details read yet',
+      '积分加载中…': 'Loading credits…',
       '不限量（企业/教育额度）': 'Unlimited (enterprise/education quota)',
       '该账号额度不限量，余额变化不参与账实核对。':
         'This account has unlimited quota; balance changes are not part of reconciliation.',
@@ -4437,6 +4438,18 @@ body.dark .wb-root,
       const d = parseDate(ts);
       return d ? d.toLocaleTimeString(LANG === 'en' ? 'en-US' : 'zh-CN', { hour12: false }) : '—';
     }
+    /** 相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前（用于积分缓存更新时间标注）。 */
+    function fmtQuotaAge(ts, en = LANG === 'en') {
+      const d = parseDate(ts);
+      if (!d) return '';
+      const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+      if (sec < 60) return en ? 'just now' : '刚刚';
+      const min = Math.floor(sec / 60);
+      if (min < 60) return en ? `${min}m ago` : `${min} 分钟前`;
+      const hr = Math.floor(min / 60);
+      if (hr < 24) return en ? `${hr}h ago` : `${hr} 小时前`;
+      return en ? `${Math.floor(hr / 24)}d ago` : `${Math.floor(hr / 24)} 天前`;
+    }
     /**
      * CSV 单元格。
      *
@@ -6202,18 +6215,22 @@ body.dark .wb-root,
       const [refreshing, setRefreshing] = useState(false);
       const [message, setMessage] = useState('');
       const [expandedQuota, setExpandedQuota] = useState({});
-      const quota = status?.quota;
+      const en = useLang() === 'en';
+      const quotaStamp = status?.quotaAt ? Date.parse(status.quotaAt) : NaN;
+      const quotaTooOld = Number.isFinite(quotaStamp) && Date.now() - quotaStamp > 24 * 60 * 60 * 1000;
+      const quota = quotaTooOld ? null : status?.quota;
       const error = status?.quotaError || (quota && quota.ok === false ? String(quota.error || '读取失败') : '');
       const total = typeof quota?.total === 'number' ? quota.total : null;
       const unlimited = quotaIsUnlimited(quota);
       const needsLogin = status?.bridge?.state === 'unauthenticated';
+      const quotaLoading = !quota && !error && !needsLogin;
+      const quotaUpdatedAgo = quotaTooOld ? '' : fmtQuotaAge(status?.quotaAt, en);
       /** 缓存的积分属于账号 X、桥却登录着账号 Y → 显示不匹配警告（正常情况两者一致或尚未探测到） */
       const accountMismatch = Boolean(
         status?.quotaAccount
         && status?.bridgeAccount
         && status.quotaAccount !== status.bridgeAccount
       );
-      const en = useLang() === 'en';
       const quotaExpiring = useMemo(() => quotaExpiringPackages(quota), [quota]);
       const expiry = quotaExpirySummary(quotaExpiring);
       const expiryKey = 'wbQuotaExpiryDismiss:' + (status?.quotaAccount || 'current');
@@ -6321,7 +6338,7 @@ body.dark .wb-root,
         h('div', { className: 'wb-quota-head' },
           h('div', { style: { minWidth: 0 } },
             h('span', { className: 'wb-quota-label' }, '积分余额'),
-            h('div', { className: 'wb-quota-total' }, unlimited ? '∞' : (total === null ? '—' : fmtInt(total))),
+            h('div', { className: 'wb-quota-total' }, unlimited ? '∞' : (total === null ? (quotaLoading ? '…' : '—') : fmtInt(total))),
             h('div', { className: 'wb-note', style: { margin: '2px 0 0' } },
               needsLogin
                 ? '登录后显示积分余额'
@@ -6329,9 +6346,11 @@ body.dark .wb-root,
                   ? '读取失败：' + error
                   : (unlimited
                     ? '不限量（企业/教育额度）'
-                    : (packages.length
-                      ? `${packages.length} 组套餐${status?.quotaAt ? ' · 更新于 ' + fmtClock(status.quotaAt) : ''}`
-                      : '还没有读到套餐明细')))),
+                    : (quotaLoading
+                      ? '积分加载中…'
+                      : (packages.length
+                        ? `${packages.length} 组套餐${quotaUpdatedAgo ? (en ? ' · updated ' + quotaUpdatedAgo : ' · 更新于 ' + quotaUpdatedAgo) : ''}`
+                        : '还没有读到套餐明细'))))),
             accountMismatch
               ? h('div', { className: 'wb-note', style: { margin: '2px 0 0', color: '#b45309' } },
                 '⚠ 积分还是上一个账号的（正在自动重读）—— 缓存 ' + String(status?.quotaAccount || '?').slice(0, 8) + '… / 桥 ' + String(status?.bridgeAccount || '?').slice(0, 8) + '…')
@@ -14751,6 +14770,7 @@ const probeOne = async (id) => {
     /* 倒计时锚点算法：纯函数，供单元测试直接覆盖（见 tests/limit-anchors.test.mjs） */
     exports.applyLimitAnchors = applyLimitAnchors;
     exports.fmtCountdown = fmtCountdown;
+    exports.fmtQuotaAge = fmtQuotaAge;
     exports.ChatQuotaPill = ChatQuotaPill;
     exports.ChatLoginButton = ChatLoginButton;
     exports.ChatTurnCost = ChatTurnCost;
