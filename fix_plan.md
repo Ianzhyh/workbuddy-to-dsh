@@ -486,3 +486,11 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - `config.mjs` `dshDesktopVersion()`：磁盘清单/独立包读不到时，回退读打包 asar 里的版本，避免继续显示旧的 0.1.0-rc.6。
 - **先红后绿**：`lib/find-dsh.test.mjs` 新增「DSH Desktop 0.3 打包布局…」用例（构造空 `resources/runtime` + 含 `dsh/package.json`、`dsh/node_modules` 的最小 asar）——改前导入新函数/识别均失败红；改后 `lib/find-dsh.test.mjs` 7/7 通过（同时断言不含 dsh 的 app.asar 不认、版本读出 0.3.0-rc.4）。
 - **本机复核**（`readDshStatus()` + `config.dsh`）：runtime 变为 `E:\harness\resources\runtime`，版本 `0.3.0-rc.4`，layout `packed`，9 个 bundle 全部 `installed:true`（`dsh-desktop-host` / `dsh-client-ui-connectors` / 实验市场包均从 `asar` 命中），`bundlesOk:true` —— 截图红条消除；不需要去 profile 里 `pnpm add`，也没有改动用户 DSH 安装。运行中的旧控制台进程（21:54 启动）需重启后才会用新探测逻辑。 | ✅ 完成 |
+
+### 13. 复核：旧进程未重启导致的“仍消失/仍报错”
+
+- 用户截图 1 的托盘弹窗文案「仅展示最近 5 个提交，共 8 个。……且在线网站与仓库独立迭代。」与截图 2 的「DSH 0.1.0-rc.6 / profile bundles 缺失 3 个」都属于修复前的旧进程输出：核对系统进程，托盘 `tray-manager.ps1` PID 30644 与控制台 `dashboard/server.mjs` PID 17168 的启动时间均为 **21:54**，早于修复提交 `8af0f7e`（22:05）、`ba5a50c`/`dde8c3a`（22:18–22:19）。旧进程不会热加载磁盘上的新脚本/新服务端代码，所以托盘仍跑旧的 3 秒提示逻辑、控制台仍用旧的 0.1.0-rc.6 探测结论。
+- 新代码复核：
+  - 直接执行新 `diagnose()`：`profile bundles` 为 `ok`，detail=`9 个，缺失 0 个（3 个随安装提供） · DSH 0.3.0-rc.4`，summary 为 `fail:0, warn:1, ok:11`（红条消失）。
+  - 托盘提交列表上限由 5 条同步为 10 条（与网页弹窗一致；8 条会全部展示，超过 10 条才在脚注说明剩余数量）。
+  - 需要用户在托盘右键「退出托盘」后重新双击 `启动.cmd`，并在托盘「服务状态 → 重启服务」或重启控制台，新逻辑才会生效；本轮不改动用户运行中的进程。 | ✅ 说明完成 |

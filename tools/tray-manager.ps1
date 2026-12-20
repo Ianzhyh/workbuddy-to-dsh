@@ -1045,8 +1045,8 @@ function Handle-UpdateCheckResult {
     $lead = if ($truncated) { "至少 $total" } else { "$total" }
     $title = if ($truncated) { "发现至少 $total 个新提交" } elseif ($total -gt 1) { "发现 $total 个新提交" } else { '发现上游新提交' }
     $message = if ($truncated) { "main 分支新增至少 $total 个提交，拉取并重启服务即可更新。" } else { "main 分支新增 $total 个提交，拉取并重启服务即可更新。" }
-    # 最多列 5 条提交（最新在前），其余在脚注说明；避免弹窗过高超出屏幕
-    $shown = [Math]::Min(5, $total)
+    # 最多列 10 条提交（最新在前，与控制台弹窗一致），其余在脚注说明；避免弹窗过高超出屏幕
+    $shown = [Math]::Min(10, $total)
     $rows = @()
     for ($i = 0; $i -lt $shown; $i++) {
       $c = $list[$i]
