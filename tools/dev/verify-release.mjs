@@ -38,6 +38,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { parseChecksumFile } from '../../dsh-plugin/lib/release-update.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -167,6 +168,35 @@ if (!existsSync(localPath)) {
   ok('与本地打包产物逐字节一致 —— 门禁验的就是用户下载到的那份');
 } else {
   bad('与本地打包产物**不一致** —— 重新打包并确认已上传');
+}
+
+// ── 2b. Release 必须附带 <asset>.sha256，且校验值与产物一致 ──────────────
+/*
+ * 客户端会优先校验这个 sidecar；缺失时虽然按旧包放行，但新版本发版必须带上，
+ * 否则用户拿到的包等于没有完整性校验。这里对「已发布」状态做硬性检查。
+ */
+{
+  const sidecarName = `${asset}.sha256`;
+  const sidecarCache = join(CACHE, `${tag}-${sidecarName}`);
+  try {
+    let sidecarBuf;
+    if (!refresh && existsSync(sidecarCache)) {
+      sidecarBuf = readFileSync(sidecarCache);
+    } else {
+      sidecarBuf = await download(`${url}.sha256`, sidecarCache, {
+        owner: OWNER, repo: REPO, tag, asset: sidecarName,
+      });
+      writeFileSync(sidecarCache, sidecarBuf);
+    }
+    const expected = parseChecksumFile(sidecarBuf.toString('utf8'));
+    if (expected !== sha(pub)) {
+      bad(`Release 的 ${sidecarName} 与产物不一致：期望 ${sha(pub)}，sidecar 写的是 ${expected}`);
+    } else {
+      ok(`Release 附带 ${sidecarName} 且 SHA256 与产物一致`);
+    }
+  } catch (err) {
+    bad(`Release 缺少或无法读取 ${sidecarName} —— 新版本必须上传校验值（${err.message}）`);
+  }
 }
 
 // ── 3. 解 gzip + 读 tar（不落盘，也不依赖 tar 命令）─────────────────────
