@@ -21,6 +21,10 @@
 
 ### Added
 
+- **CN 账号设备校验与官方客户端形态对齐（Discussions #42）**：
+  - 桥自动从本机 WorkBuddy 桌面端的 `native/turing-sdk`（支持 `resources/...`、`versions\<ver>\resources\...` 与 Windows 卸载注册表定位）以子进程取 `X-Device-Token`（`v3:` 前缀，约 5 分钟后台刷新，token 只留内存不写日志），随聊天/目录/搜索/计费/刷新/登录请求发出；取不到（未装桌面端/Node 过旧/平台不支持）时静默退回旧行为。`/health`（仅本机管理钥匙）显示 `deviceToken` 状态。可用 `WORKBUDDY_TURING_SDK_DIR`（仅真实环境变量）、`WORKBUDDY_DEVICE_TOKEN_FILE`、`WORKBUDDY_DEVICE_TOKEN=off` 控制。
+  - 出站身份对齐官方 5.13.2 抓包：桌面/插件/登录 UA 统一为 `WorkBuddy/<app> <WorkBuddy|WorkBuddy AI>/<app> CLI/<cli>`（跟随本机桌面端版本，默认不再写死 `CLI/2.63.2 CodeBuddy/2.63.2` 或 `WorkBuddy/5.5.6`）；新增 `X-Client-Product`/`X-Client-Platform`/`X-Client-Version`、`X-Agent-Intent: craft`、`X-Root-Request-ID`、`traceparent`；插件 chat/目录 `X-Product` 由 `SaaS` 改为 `WorkBuddy`；`Accept: application/json`。
+- **本地有改动/分叉时的「保留本地修改并更新」**：上游更新预览发现未提交改动或本地分叉时，弹窗/设置页按钮变为「保留本地修改并更新」（先确认）；更新前 `git stash` 暂存已跟踪改动、用 `git merge --no-edit` 合入上游并保留本地提交，更新后恢复暂存；任一步冲突自动 `git reset --hard` 回退并恢复原样（默认拒绝契约不变）。
 - **控制台交互补全（账号拖拽 + 展开/收起动画）**：
   - 账号排序从原生 HTML5 拖拽升级为与 dsh 插件面板同款的 Pointer Events 拖拽：1:1 跟手、占位符 + FLIP、120ms 速度采样 + 0.998 动量投影、k=320/c=36 弹簧回位、列表边界 rubber-band、Esc / pointercancel / 失焦回退；保留上移/下移键盘按钮。拖拽期间普通余额轮询不打断，保存失败时重挂列表恢复状态。
   - 补齐「展开/收起」无动画的区块：对话导入三层树（客户端 → 账号 → 目录 → 会话）改用 `Collapse` 高度补间；可用模型详情行展开/收起改用 190ms 高度补间（收起动画结束后再卸载 `<tr>`，同屏仍只开一个）；顶栏页面目录菜单补上进出场缩放淡入动画。
@@ -57,8 +61,15 @@
     - 导入盘点摘要跨进程落盘（新增 `scan-cache.mjs`；原子写 + mtime/size 校验；导入模块 14→15 个）：新控制台进程首调 `/api/import` **8905 → 99–204 ms（≈40–90×）**，不再让「对话导入」区块卡骨架 8 秒；原有热扫描路径不变。
     - 真实页面首屏（无头 Chromium + CDP）：首批接口 TTFB **1030–1583 → 2–20 ms**，`load` **1.3–1.6 → 0.08–0.39 s**，可见骨架屏清空 **2.1–2.6 s → 0.36–0.90 s**（闲置退出后冷进程由 ≥8–10s 降到 ~0.9s）。整页 300× 不成立（解析/上游往返下限），瓶颈接口 40–500×；详见 `docs/perf-audit-2026-12-19.md` §6。
 
+### Fixed
+
+- **刷新失败留痕与「一次性 RT」竞态加固（workbuddy-manager #515/#516 对照）**：刷新日志带 `rt_fp12`（refresh token sha256 前 12 位，不落明文）；桌面/插件/保险箱刷新遇 12153/401/403 时先回读登录文件、桥续期缓存、插件凭据库与保险箱，若另一进程已轮换出更新凭据则采纳重试，不把旧令牌失败误记为吊销；已 `credential-rejected` 的同一凭据不再反复打刷新端点；前台 `refreshAuth` 与保险箱 `refreshPoolCredential` 对同 uid 共用正在进行的刷新结果；桌面端 12153 期间登录文件被官方客户端更新时同请求采纳新凭据继续。
+- **`.env` 安全分类补全**：`WORKBUDDY_TURING_SDK_DIR` 列入仅真实环境变量（可加载原生模块），`WORKBUDDY_DEVICE_TOKEN_FILE` 列入敏感配置（来自 `.env` 会警告来源）。
+- **旧 UI 测试债统一迁移到 React 控制台**：`test:ui` 原有 28 个改版前失败用例（旧 DOM/旧全局函数/旧规格）迁移为当前 React DOM 与当前行为验收，不删断言、不跳过，详见 `fix_plan.md` 第 17 节。
+
 ### Tests
 
+- 新增 `bridge/turing-device.test.mjs` 9 例（注册表解析 / versions 布局发现 / 显式目录与 variant 校验 / token 文件 / 子进程单飞缓存刷新 / 测试上下文关闭）与 `bridge/bridge.test.mjs` 设备令牌、12153 回读磁盘、刷新留痕用例；`lib/self-update.test.mjs` 新增 5 例 `preserveLocal`；新增 UI 回归 `tools/dev/test-upstream-preserve-local.mjs`。
 - 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`dsh-plugin/tests/import-scan-cache.test.mjs`（摘要落盘/读回/已删文件过滤）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
 - 本轮门禁：vendor:check / check:pack / check:types / lint 通过，test:lib 346、test:bridge 450、verify:standalone、verify:github 通过；test:plugin 在**当前工作区**因本机环境变量（`WORKBUDDY_APP_VERSION`）与工作区 `.env`+运行中桥出现 2 个既有环境相关失败，干净工作树/清掉该变量后对应通过（详见性能记录 §3）。
 

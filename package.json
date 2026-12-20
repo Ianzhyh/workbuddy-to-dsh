@@ -28,6 +28,8 @@
     "bridge/wait-drain.mjs",
     "bridge/promotions.mjs",
     "bridge/busy.mjs",
+    "bridge/turing-device.mjs",
+    "bridge/turing-device-worker.cjs",
     "bridge/launch.mjs",
     "bridge/start-bridge.cmd",
     "bridge/start-bridge.sh",

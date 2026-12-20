@@ -275,6 +275,49 @@ refreshToken : envelope keyId=9127dea1b44020a7 -> DECRYPTED len=698 jws-like=tru
 
 若 `keyId` 与信封里的不一致，说明登录文件不是本机这个客户端写的 → 在客户端里重新登录一次。
 
+### 登录后很快又 401 / 12153 `invalid_grant: refresh token revoked`（CN 风控 / 设备令牌）
+
+**症状**：CN 个人账号刚重新登录时能用几分钟到几十分钟，随后请求回 401，刷新报
+`401 12153 invalid_grant: refresh token revoked`；账号健康变成 `credential-rejected`；
+用桥发一次 chat 后约 10 秒官方 WorkBuddy 客户端也可能被踢下线（`session_expired`）；
+同一账号官方客户端单独连续对话正常。
+
+**先分清两类原因（Discussions #42 与 workbuddy-manager #515/#516 的对照）**：
+
+| 观察 | 指向 |
+|---|---|
+| **刚刷新过/没有到刷新窗口**（CN access token 有效期约 28 天，桥只在到期前 5 分钟刷新）就整链失效，或一次普通 chat 后整条会话被吊销 | 平台侧风控 / 设备校验（不是本地并发刷新） |
+| 多个进程/入口同时拿同一枚旧 refresh token 去换（并发刷新撞一次性 RT） | 本地并发刷新 → 第二枚被判重放，整条 RT 链作废 |
+
+**当前桥已做的处理**（v1.26.x 之后）：
+
+- 自动从本机已安装的 WorkBuddy 的 `native/turing-sdk`（支持 `versions\<ver>\` 布局与
+  卸载注册表定位）用子进程取 `X-Device-Token` 随请求发出；约每 5 分钟后台刷新，
+  取不到时退回旧行为（不阻断启动）。`/health`（本机管理钥匙）会显示
+  `deviceToken.available` 与 SDK 目录，日志只记录长度与前缀，不写 token。
+- 出站身份统一对齐官方 5.13.2：聊天/目录/登录都用三段式桌面 UA
+  `WorkBuddy/<app> <WorkBuddy|WorkBuddy AI>/<app> CLI/<cli>`、`X-Client-*`、
+  `X-Root-Request-ID`、`traceparent`；插件登录默认也跟随本机客户端版本，
+  不再写死旧的 `CLI/2.63.2 CodeBuddy/2.63.2` / `WorkBuddy/5.5.6`。
+- 刷新单飞（同一来源+账号只飞一个请求，前台与保险箱续期共用在飞结果）；
+  刷新失败日志带 `rt_fp12`（refresh token sha256 前 12 位）；遇 12153 会先回读
+  桌面登录文件 / 桥续期缓存 / 插件凭据库 / 保险箱，若另一进程已轮换出更新凭据
+  则采纳重试，不把旧令牌的失败误记为吊销；已确认 `credential-rejected` 的同一凭据
+  不再反复拿旧 RT 打刷新端点。
+
+**排查与临时处理**：
+
+```cmd
+curl -H "x-workbuddy-panel: 1" http://127.0.0.1:8790/health
+```
+
+看 `deviceToken.available` 是否为 `true`（false 时看 `lastError` / `discoveryError`）。
+SDK 目录装到非默认盘时可设真实环境变量 `WORKBUDDY_TURING_SDK_DIR`（不要写 `.env`）；
+外部工具已有 token 时可用 `WORKBUDDY_DEVICE_TOKEN_FILE`；要 A/B 对照可设
+`WORKBUDDY_DEVICE_TOKEN=off` 关闭。**不要反复重新登录**：若上游已把整条会话判为
+`revoked`，重复登录只会短暂恢复并可能反复把官方客户端一起踢下线。若官方客户端在
+同网络/同版本下也出现异常，优先按官方客户端的问题处理。
+
 ### 400 类错误（来自上游）
 
 | 错误码 | 含义 | 说明 |
@@ -593,7 +636,7 @@ curl: (56) Recv failure: Connection was reset
 | `11133` | `model_param_invalid` 包装码 | 归 invalid；不重试，换模型/新会话 |
 | `11134` | 模型提供方暂时不可用 | 归 server；有界重试/换模型；不是模型不存在 |
 | `11151` | assistant 历史带 reasoning | 桥默认剥离 assistant 的 reasoning；仍失败则新会话 |
-| `12153` | 会话失效 | 归 auth；重新登录 |
+| `12153` | 会话失效 / refresh token revoked | 归 auth；先看上方「登录后很快又 401 / 12153」区分平台风控与并发刷新，再决定重新登录 |
 | `6020/6021/6022` | 模型排队（等待/队列满/用户排队上限） | 归 queue；显示位次；**不自动重试、不换号** |
 | `11128` | 渠道/提示词闸 | 桥已有救援梯；不参与账号切号 |
 

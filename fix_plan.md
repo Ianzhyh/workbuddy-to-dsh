@@ -512,3 +512,25 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - `lib/self-update.test.mjs` 新增 5 条（脏改动保留、脏改动冲突恢复、分叉合并保留本地提交、分叉冲突恢复、提交+脏改动并存）：实现前 4 条失败（返回旧拒绝/未保留）；实现后该文件 13/13 通过。
   - 新增 UI 回归 `tools/dev/test-upstream-preserve-local.mjs`（弹窗/设置页 dirty、diverged、clean 三条路径 + 确认前后请求）：`npm run web:build` 后全通过（10 项）。
   - `npm run web:build` 同步 `dashboard/public/index.html` 与 `dsh-plugin/vendor`。 | ✅ 完成 |
+
+## 16. Discussions #42：CN 账号很快 401/12153 吊销 —— Turing 设备令牌 + 官方 5.13.2 身份 + #515 刷新加固（2026-12-20 追加）
+
+- **问题（Discussions #42）**：Windows + CN 个人号 + WorkBuddy 5.13.2 + v1.26.1：重新登录后几十分钟/两分钟内即 401 → 刷新 12153 `invalid_grant: refresh token revoked`；用桌面凭据发一次 chat 后官方客户端也 session_expired 被踢；官方客户端单独使用正常。发帖人抓到官方 5.13.2 请求带约 1.3KB `x-device-token`（Turing SDK 生成，约 5 分钟刷新）与 3 段式 UA `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`。
+- **定性（与 workbuddy-manager #515/#516 对照）**：症状与 #515 相同（12153 / RT 链作废），但不是 #515 的并发刷新撞一次性 RT：
+  1. 本机 5.13.2 登录文件 `expiresAt - lastRefreshTime = 28 天`（#515/#516 也是 28 天），刚登录 2 分钟/几十分钟远未到 5 分钟刷新窗口，不会触发 refresh；桥 `refreshAuth` 本就有按来源+账号单飞，单账号默认未开账号池续期。
+  2. #516 12-20 独立样本：CN `product=cli`（`X-IDE-Type: CLI` + `CLI/x CodeBuddy/x` UA）账号全被吊销，`workbuddy`/`vscode` 存活，重登回落 `workbuddy` 立即恢复。桥当时桌面 chat UA 正是旧 `CLI/<cli> CodeBuddy/<cli>`、插件 UA 写死 `WorkBuddy/5.5.6`、登录 UA `CLI/2.63.2 CodeBuddy/2.63.2`，且不带设备令牌 → 命中上游 12-20 前后的 CN 客户端形态/设备校验。
+  3. 另核对官方 `app.asar`（5.13.2）：`main/turing-sdk.js` + `main/device-token.js` 证实 `X-Device-Token` 来自本机 `native/turing-sdk`，`cli/product.json` 的 `config.turingSdk.channelId=109144`，刷新间隔 5 分钟；本机实测真 SDK 可取到 1274~1278 字符 `v3:AAA…` token（约 1.2–2.3s）。
+- **实现**：
+  1. 新增 `bridge/turing-device.mjs` + `bridge/turing-device-worker.cjs`：自动发现本机 WorkBuddy 的 `native/turing-sdk`（显式 `WORKBUDDY_TURING_SDK_DIR` / 默认安装路径 / `versions\<ver>\resources\...` / Windows HKCU+HKLM 卸载注册表，校验 `turing_sdk.node` 与 `turing-sdk-variant.json` 匹配）；子进程隔离取 token（白名单环境变量、看门狗、单行 JSON、token 不放 stderr）；内存缓存 5 分钟后台刷新、30s→5min 退避、失败保留旧 token；支持 `WORKBUDDY_DEVICE_TOKEN_FILE` 外部文件源与 `WORKBUDDY_DEVICE_TOKEN=off` 关闭；`node --test` 上下文默认关闭（显式指定即启用）。
+  2. 桥接入：`deviceTokenProvider` 启动预热；`buildHeaders`/`buildChatHeaders`/`buildCatalogHeaders`/`buildSearchHeaders`/`billingHeaders`/`loginJson`/刷新请求带 `X-Device-Token`；`upstreamRequest`/`fetchCatalog`/`searchUpstream`/`billingPost`/刷新/登录发送前 `ensureDeviceToken`（冷启动最多等 2.5s，超时不阻塞请求）；`/health`（仅本机管理钥匙）新增 `deviceToken` 状态（不含 token 原文）。
+  3. 身份对齐官方 5.13.2：桌面/插件/登录 UA 统一 `WorkBuddy/<app> <WorkBuddy|WorkBuddy AI>/<app> CLI/<cli>`（跟随本机版本，`WORKBUDDY_LOGIN_UA` 仍可覆盖）；`X-Product: WorkBuddy`；新增 `X-Client-Product`/`X-Client-Platform`/`X-Client-Version`、`X-Agent-Intent: craft`、`X-Root-Request-ID`、`traceparent`；`Accept: application/json`；插件默认版本不再写死 5.5.x。
+  4. #515 加固：刷新日志带 `rt_fp12`（refresh token sha256 前 12 位，不落明文）；桌面/插件/保险箱刷新遇结论性失败时回读登录文件/桥续期缓存/插件凭据库/保险箱，若另一进程已轮换出更新凭据则采纳重试；已 `credential-rejected` 的同一凭据不再反复打刷新端点；前台 `refreshAuth` 与保险箱 `refreshPoolCredential` 共用在飞结果（同 uid 不并发刷同一枚 RT）。
+  5. `lib/env-file.mjs`：`WORKBUDDY_TURING_SDK_DIR` 列入仅真实环境变量（可加载原生模块，与可执行文件同级风险），`WORKBUDDY_DEVICE_TOKEN_FILE` 列为敏感配置（.env 可用但警告来源）；`.env.example` / `README.md` / `docs/CONFIGURATION.md` / `docs/TROUBLESHOOTING.md` 同步新增 #42 排障与配置说明；`package.json files` 加入两个新 bridge 文件。
+- **先红后绿与实证**：
+  - 新增 `bridge/turing-device.test.mjs` 9 条（注册表解析、versions 布局 + product.json channelId、显式目录/无效/缺失、variant 不匹配、token 文件、子进程单飞/缓存/刷新/失败保留、测试上下文默认关闭）：实现后 9/9 通过。
+  - `bridge/bridge.test.mjs` 新增/更新：设备令牌进入 chat 请求头且 `/health` 不泄露 token；12153 回读登录文件采纳新凭据继续请求；刷新失败日志带 `rt_fp12` 且不含明文 refresh token；身份/插件 UA/`X-Product` 断言对齐新规格 → `npm run test:bridge` **470 通过 / 0 失败**（含新增 11 条）。
+  - **真机实证（不碰真实账号）**：`.tmp-bench/verify-real-sdk-wire.mjs` 起隔离桥 + 假上游 + 假登录文件，开启真实自动发现：命中 `E:\App\WB\CN\versions\5.13.2\resources\app.asar.unpacked\native\turing-sdk`（variant=domestic, channelId=109144, productVersion=5.13.2），chat 请求头带 `x-device-token` 长度 **1274**、前缀 `v3:AAA`，UA=`WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`，`x-root-request-id` 存在、`traceparent` 合法、`/health.deviceToken.available=true` 且无 token 原文。
+  - **未验证的边界（如实说明）**：未用真实 CN 账号发 chat 验证上游是否接受（可能再次吊销真实会话，风险过高）；设备令牌缺失/失败只退回旧行为；官方抓包里的 `x-userinfo`/`x-stainless-*`/`baggage`/gzip 请求体/顶层 `verbosity` 等字段未猜填（发帖人实验显示补齐可见头与 gzip 仍被吊销，关键在设备令牌；其余字段待有真实抓包样本再补）。 | ⚠️ 代码与本地实证完成；待发布后由报告者在真实账号复测
+
+- **自查补强（发现并修掉一个“以为修好了”的缺口）**：首次用不设 `WORKBUDDY_APP_VERSION`/`WORKBUDDY_CLI_VERSION` 的真实 SDK 隔离桥复测时，设备令牌正常（1274 字符 `v3:`），但 UA 仍是回退值 `WorkBuddy/5.9.3 … CLI/2.165.0`（因为明文登录文件不需要解 AtRest → 没触发 exe 版本探测）。已修：`turing-device.mjs` 从 SDK 同源的 `cli/product.json`（`genieVersion`）与 `cli/package.json`（`version`）读出 app/cli 版本，`onSdkDiscovered` 回调回填 `desktopIdentity`（显式 env 仍优先）；`bridge.test.mjs` 新增「未设版本 env 时从 Turing SDK 布局反推 5.13.2 / 2.185.0」用例；真机复测 UA 变为 `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`。
+- **其他自查**：`refreshBusyLevels`、插件促销补抓 `/v3/config`、`fetchQuotaSummary`、`/v2/billing/meter/get-user-resource` 这些额外直连 `fetch` 也都补了 `ensureDeviceToken` + `X-Device-Token`；取 token 子进程只继承路径/系统/代理白名单环境变量（不把用户其它密钥交给厂商原生模块）；`lib/config-schema.mjs` 登记两个新数值配置以便诊断校验无效取值；`WORKBUDDY_TURING_SDK_DIR` 列入 `.env` 拒绝键，`WORKBUDDY_DEVICE_TOKEN_FILE` 列入敏感配置。 | ⚠️ 代码与本地实证完成；待发布后由报告者在真实账号复测

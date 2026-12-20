@@ -50,6 +50,7 @@ import { submitVideo, queryVideo, MioraVideoError, MAX_VIDEO_WAIT_MS } from './m
 import { submitImage, queryImage } from './miora-image.mjs';
 import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, publicArtifactUrl } from './miora-media-core.mjs';
 import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
+import { createTuringDeviceTokenProvider } from './turing-device.mjs';
 import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf, shouldClearHealthForNewCredential } from '../lib/account-health.mjs';
 import { rankPoolCandidates } from '../lib/failover.mjs';
 import { readModelPrefs as readSharedModelPrefs } from '../lib/model-prefs.mjs';
@@ -1392,6 +1393,45 @@ const authFollowProbe = { path: '', mtimeMs: -1, size: -1, uid: '', expiresAt: 0
 const authPinnedProbe = { mtimeMs: -1, size: -1, uid: '', expiresAt: 0 };
 
 const log = (...a) => { if (LOG) console.error(`[${new Date().toISOString()}]`, ...a); };
+
+/*
+ * 设备令牌（Discussions #42）：本机 WorkBuddy 桌面端自带的 Turing SDK 生成
+ * `X-Device-Token`；没有这个头时 CN 账号会被上游先放行一次再吊销整条会话。
+ * 取不到（未装桌面端 / SDK 不兼容 / 超时）时静默退回旧行为，不影响桥启动。
+ */
+const deviceTokenProvider = createTuringDeviceTokenProvider({
+  env: process.env,
+  log: (msg) => log(msg),
+  defaultProductVersion: () => appVersion(),
+  /*
+   * 从 WorkBuddy 安装目录的 product.json / cli/package.json 反推桌面端与 CLI 版本：
+   * 即使登录文件是明文（不需要读 AtRest 密钥 → 未触发 exe 版本探测）或只用插件登录，
+   * 出站 UA / X-IDE-Version 也跟随本机真实版本，而不是回退到 5.9.3 / 2.165.0。
+   * 显式 WORKBUDDY_APP_VERSION / WORKBUDDY_CLI_VERSION 仍优先（appVersion() 先读 env）。
+   */
+  onSdkDiscovered: (meta) => {
+    try {
+      const appV = safeVersion(String(meta?.productVersion || ''), '');
+      const cliV = safeVersion(String(meta?.cliVersion || ''), '');
+      if (appV && !desktopIdentity.app) desktopIdentity.app = appV;
+      if (cliV && !desktopIdentity.cli) desktopIdentity.cli = cliV;
+      if (meta?.dir && !desktopIdentity.exe) desktopIdentity.exe = meta.dir;
+      if (appV || cliV) {
+        log('desktop identity', `from Turing SDK layout: app ${desktopIdentity.app || '(unknown)'} / cli ${desktopIdentity.cli || '(unknown)'}`);
+      }
+    } catch { /* 身份反推失败不影响取 token */ }
+  },
+});
+/** 同步读当前缓存 token 组成的头（发给上游的所有请求都带）。 */
+function deviceTokenHeaders() {
+  const t = deviceTokenProvider.peek();
+  return t ? { 'X-Device-Token': t } : {};
+}
+/** 发请求前确保 token 已就绪：有缓存立刻返回；冷启动最多等 budgetMs（超时不阻塞请求）。 */
+async function ensureDeviceToken(budgetMs = 5000) {
+  if (!deviceTokenProvider.enabled) return '';
+  try { return await deviceTokenProvider.ensure(budgetMs); } catch { return ''; }
+}
 
 // ── At-rest credential opener (WorkBuddy desktop 5.6.0+) ─────────────────
 // 5.6.0+ seals auth fields in an AES-256-GCM envelope
@@ -5242,7 +5282,7 @@ function redactCredentialStatus(status) {
 }
 
 // ── OAuth device-code sign-in (second credential source) ─────────────────
-const LOGIN_UA = process.env.WORKBUDDY_LOGIN_UA || 'CLI/2.63.2 CodeBuddy/2.63.2';
+const LOGIN_UA_OVERRIDE = process.env.WORKBUDDY_LOGIN_UA || '';
 const LOGIN_BASE_OVERRIDE = process.env.WORKBUDDY_LOGIN_BASE || '';
 const LOGIN_ORIGIN_OVERRIDE = process.env.WORKBUDDY_LOGIN_ORIGIN || '';
 // 可调是为了让用例不必真等 10 分钟 / 3 秒；生产没有理由改它们。
@@ -5266,11 +5306,11 @@ const LOGIN_POLL_MIN_MS = numEnv('WORKBUDDY_LOGIN_POLL_MIN_MS', 3000, { min: 0 }
 const PLUGIN_IDENTITY = process.env.WORKBUDDY_PLUGIN_IDENTITY === 'vscode' ? 'vscode' : 'workbuddy';
 const PLUGIN_APP_VERSION_CN = safeVersion(
   process.env.WORKBUDDY_PLUGIN_APP_VERSION_CN || process.env.WORKBUDDY_PLUGIN_APP_VERSION,
-  '5.5.6',
+  '',
 );
 const PLUGIN_APP_VERSION_GLOBAL = safeVersion(
   process.env.WORKBUDDY_PLUGIN_APP_VERSION_GLOBAL || process.env.WORKBUDDY_PLUGIN_APP_VERSION,
-  '5.5.2',
+  '',
 );
 
 /** 版本会进 HTTP 头：只接受形如 5.5.6 的安全值，非法值回退（绝不注入换行）。 */
@@ -5280,19 +5320,33 @@ function safeVersion(raw, fallback) {
 }
 
 function pluginClientVersion(region) {
-  return region === 'global' ? PLUGIN_APP_VERSION_GLOBAL : PLUGIN_APP_VERSION_CN;
+  return (region === 'global' ? PLUGIN_APP_VERSION_GLOBAL : PLUGIN_APP_VERSION_CN) || appVersion();
+}
+
+/**
+ * 官方 WorkBuddy 5.13.2 形态的 UA：`WorkBuddy/<app> <platform>/<app> CLI/<cli>`。
+ * 旧版写死的 `WorkBuddy/5.5.6` 与 `CLI/2.63.2 CodeBuddy/2.63.2` 都是「非官方桌面形态」的
+ * 特征（#516 12-20 的对照里这类 CN 身份被上游成批吊销），因此统一跟随本机客户端版本。
+ */
+function officialUaForRegion(region) {
+  const v = appVersion();
+  const platform = region === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
+  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion()}`;
+}
+
+function loginUserAgent(region = 'cn') {
+  return LOGIN_UA_OVERRIDE || officialUaForRegion(region);
 }
 
 function pluginUserAgent(region) {
   const v = pluginClientVersion(region);
-  return region === 'global'
-    ? `WorkBuddy/${v} WorkBuddy AI/${v}`
-    : `WorkBuddy/${v} WorkBuddy/${v}`;
+  const platform = region === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
+  return `WorkBuddy/${v} ${platform}/${v} CLI/${cliVersion()}`;
 }
 
 function pluginCatalogUserAgent(region) {
-  // 参考实现实测：国际版目录要 `WorkBuddyAI/<ver>`（无空格），国内版用 CLI UA。
-  return region === 'global' ? `WorkBuddyAI/${pluginClientVersion(region)}` : LOGIN_UA;
+  // 参考实现实测：国际版目录要 `WorkBuddyAI/<ver>`（无空格）；国内版对齐官方桌面 UA。
+  return region === 'global' ? `WorkBuddyAI/${pluginClientVersion(region)}` : pluginUserAgent('cn');
 }
 /** 在飞的登录尝试（state → 元数据）。令牌**不**放在这里。 */
 const pendingLogins = new Map();
@@ -5311,13 +5365,19 @@ function loginRegionConfig(region) {
 }
 
 function loginHeaders(origin, token) {
+  const region = /workbuddy\.ai/i.test(String(origin || '')) ? 'global' : 'cn';
   return {
     'Content-Type': 'application/json',
-    Accept: 'application/json, text/plain, */*',
+    Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     Origin: origin,
     Referer: `${origin}/`,
-    'User-Agent': LOGIN_UA,
+    'User-Agent': loginUserAgent(region),
+    'X-IDE-Type': 'WorkBuddy',
+    'X-IDE-Name': 'WorkBuddy',
+    'X-IDE-Version': appVersion(),
+    'X-Product-Version': appVersion(),
+    'X-Product': 'WorkBuddy',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 }
@@ -5327,9 +5387,10 @@ function loginHeaders(origin, token) {
  * @param {{ method?: string, headers?: Record<string, string>, body?: string, timeoutMs?: number }} init
  */
 async function loginJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000 }) {
+  await ensureDeviceToken(5000);
   const res = await fetch(url, {
     method,
-    headers,
+    headers: { ...headers, ...deviceTokenHeaders() },
     ...(body === undefined ? {} : { body }),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -5481,10 +5542,52 @@ async function pollDeviceLogin(state) {
 const refreshFailedAt = new Map();
 const refreshInFlight = new Map();
 const refreshKeyOf = (auth) => `${auth.source || 'desktop'}:${auth.uid || auth.userId || ''}`;
+/** 刷新留痕：refresh token 的 sha256 前 12 位（只用于日志区分「重放」与「平台作废」，不落明文）。 */
+const refreshFingerprint = (token) => {
+  const s = String(token || '');
+  if (!s) return '';
+  return createHash('sha256').update(s).digest('hex').slice(0, 12);
+};
+/** 已被上游判死（credential-rejected）且凭据没有更新的账号：不要再拿它去刷新，避免重复 12153。 */
+function credentialKnownRejected(auth) {
+  try {
+    const region = upstreamRegion(auth) === 'intl' ? 'global' : 'cn';
+    const uid = String(auth?.userId || auth?.uid || '');
+    if (!uid) return false;
+    const entry = healthStore.accounts[accountHealthKey(region, uid)];
+    if (!entry || entry.outcome !== 'credential-rejected') return false;
+    const src = auth.source === 'plugin' ? 'plugin' : 'desktop';
+    if (entry.credSource && entry.credSource !== src) return false;
+    const issued = Number(auth.issuedAt) || 0;
+    const entryIssued = Number(entry.issuedAt) || 0;
+    return entryIssued === 0 || issued <= entryIssued;
+  } catch {
+    return false;
+  }
+}
 
 /** 单飞入口：同飞（同来源同账号）的调用方拿到**同一个** promise。 */
 function refreshAuth(auth) {
   if (!auth.refresh) return Promise.resolve(null);
+  if (credentialKnownRejected(auth)) return Promise.resolve(null);
+  const uid = String(auth.uid || auth.userId || '');
+  if (uid) {
+    // 同一账号的保险箱后台续期若在飞，直接复用它的结果（同一枚一次性 RT 不能并发刷新）。
+    const pendingVault = refreshInFlight.get('vault:' + uid);
+    if (pendingVault) {
+      return pendingVault.then((out) => {
+        if (!out || !out.access) return null;
+        return {
+          ...auth,
+          access: out.access,
+          refresh: out.refresh || auth.refresh,
+          expiresAt: Number(out.expiresAt) || auth.expiresAt,
+          refreshExpiresAt: Number(out.refreshExpiresAt) || auth.refreshExpiresAt || 0,
+          issuedAt: Number(out.issuedAt) || Date.now(),
+        };
+      });
+    }
+  }
   const key = refreshKeyOf(auth);
   if (Date.now() - (refreshFailedAt.get(key) || 0) < REFRESH_COOLDOWN_MS) return Promise.resolve(null);
   const inflight = refreshInFlight.get(key);
@@ -5515,6 +5618,7 @@ function expiryFromToken(access, expiresIn, fallbackMs = 3600_000) {
 
 async function doRefreshAuth(auth) {
   if (auth.source === 'plugin') return doRefreshPluginAuth(auth);
+  const rtFp = refreshFingerprint(auth.refresh);
   /*
    * 刷新期间桌面端可能换号。先记住“这份 refresh 属于哪份文件、哪个指纹”：
    * 请求回来时若文件已经被换掉，刷新结果属于旧账号，绝不能写回 memoryAuth
@@ -5527,6 +5631,7 @@ async function doRefreshAuth(auth) {
     refreshFilePrint = `${st.mtimeMs}:${st.size}`;
   } catch { /* 文件读不到就不做指纹比对，交给下一次 readStoredAuth */ }
   try {
+    await ensureDeviceToken(5000);
     /*
    * 桌面凭据续期走和插件不同的协议：上游刷新端点不读 Authorization 里的 refresh token
    * （那样会回 10001:refreshToken is empty），而是读 `X-Refresh-Token` 头；
@@ -5540,9 +5645,11 @@ async function doRefreshAuth(auth) {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
+        'User-Agent': officialUaForRegion(refreshRegion === 'cn' ? 'cn' : 'global'),
         Authorization: `Bearer ${auth.refresh}`,
         'X-Refresh-Token': auth.refresh,
         'X-Auth-Refresh-Source': refreshRegion === 'cn' ? 'workbuddy' : 'plugin',
+        ...deviceTokenHeaders(),
         ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
       },
       signal: AbortSignal.timeout(8000),
@@ -5556,16 +5663,34 @@ async function doRefreshAuth(auth) {
       const reason = body && typeof body === 'object'
         ? `${body.code ?? ''} ${body.msg || body.message || ''}`.trim()
         : '';
-      log('refresh failed', res.status, shortError(reason || '(no protocol message)'));
-      // 旧令牌的失败不能记到新登录头上：刷新期间登录文件指纹已变（用户重登/客户端换号）时丢弃本次失败，不写健康结论。
+      log('refresh failed', res.status, shortError(reason || '(no protocol message)'), 'rt_fp12=' + rtFp);
+      // 旧令牌的失败不能记到新登录头上：刷新期间登录文件指纹已变（用户重登/客户端换号/官方客户端刚续期）时采纳新凭据，不写健康结论。
       {
         let nowPrint = '';
         try { const st = statSync(AUTH_PATH); nowPrint = `${st.mtimeMs}:${st.size}`; } catch { /* 文件不可读按未变 */ }
         const changed = AUTH_PATH !== refreshAuthPath || (refreshFilePrint && nowPrint && refreshFilePrint !== nowPrint);
-        if (changed) { log('refresh failure ignored: login file changed during refresh'); return null; }
+        if (changed) {
+          log('refresh failure ignored: login file changed during refresh', 'rt_fp12=' + rtFp);
+          try {
+            memoryAuth = null;
+            authFileCache = null;
+            const fresh = await readStoredAuth();
+            if (fresh && fresh.access && String(fresh.userId || '') === String(auth.userId || auth.uid || '')) {
+              log('adopted refreshed desktop credential from login file', 'rt_fp12=' + refreshFingerprint(fresh.refresh));
+              return fresh;
+            }
+          } catch { /* 采纳失败按原逻辑返回 null */ }
+          return null;
+        }
       }
       // 结论性吊销：刷新跳 401/403，或业务 12153 / invalid_grant / session revoked / Offline user session。其它失败（超时/5xx/开关抖动）不判死。
       if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
+        // 12153 兜底（#515）：先回读本机是否有另一进程/桌面端刚轮换出的新凭据；有就采纳重试，而不是把旧令牌的失败记成吊销。
+        const adopted = await adoptNewerDesktopAuth(auth).catch(() => null);
+        if (adopted) {
+          log('adopted rotated desktop credential after refresh failure', 'rt_fp12=' + refreshFingerprint(adopted.refresh));
+          return adopted;
+        }
         recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', credSource: auth?.source || 'desktop', message: (reason || ('HTTP ' + res.status)).slice(0, 160), issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0 }, { auth });
         // 刷新跳已确认吊销：记入本次进程的吊销身份，随后网关 HTML 401 也按结论性 session_dead 处理（session_dead 分支写 credentialInvalid）。
         { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
@@ -5625,16 +5750,91 @@ async function doRefreshAuth(auth) {
    */
   try {
     await persistDesktopRefresh(memoryAuth);
-    log('desktop credential refreshed (cached for restarts)');
+    log('desktop credential refreshed (cached for restarts)', 'rt_fp12=' + refreshFingerprint(memoryAuth.refresh));
   } catch (e) {
     log('desktop refresh cache write failed', shortError(e?.message || e, 160));
   }
     // 续期成功 = 拿到更新的凭据：清掉该账号旧的结论性健康标记。
     try { clearAccountHealthOnNewCredential(upstreamRegion(memoryAuth) === 'intl' ? 'global' : 'cn', memoryAuth.userId); } catch { /* ignore */ }
-    log('refreshed access token (in memory; file untouched)');
+    log('refreshed access token (in memory; file untouched)', 'rt_fp12=' + refreshFingerprint(memoryAuth.refresh));
     return memoryAuth;
   } catch (e) {
-    log('refresh error', e.message);
+    log('refresh error', shortError(e?.message || e, 200), 'rt_fp12=' + rtFp);
+    return null;
+  }
+}
+
+/**
+ * 12153 兜底（#515）：刷新失败不等于一定要重登 —— 若另一进程/桌面端已把这枚一次性
+ * RT 轮换掉，本机（桌面登录文件或桥的续期缓存）会有一份更新的凭据，采纳它即可。
+ * 只接受同账号、且 refresh 指纹变化或签发时间更新的候选。
+ */
+async function adoptNewerDesktopAuth(failedAuth) {
+  const failedUid = String(failedAuth?.userId || failedAuth?.uid || '');
+  if (!failedUid) return null;
+  const failedFp = refreshFingerprint(failedAuth?.refresh);
+  const failedIssued = Number(failedAuth?.issuedAt) || 0;
+  const candidates = [];
+  try {
+    const cached = await readDesktopRefreshCache();
+    if (cached && cached.access && String(cached.uid || '') === failedUid) {
+      candidates.push({
+        source: 'desktop',
+        userId: failedUid,
+        uid: failedUid,
+        access: cached.access,
+        refresh: cached.refresh || '',
+        expiresAt: Number(cached.expiresAt) || 0,
+        refreshExpiresAt: Number(cached.refreshExpiresAt) || 0,
+        issuedAt: Number(cached.issuedAt) || 0,
+        domain: cached.domain || failedAuth.domain,
+        endpoint: cached.endpoint || failedAuth.endpoint,
+        enterpriseId: cached.enterpriseId || failedAuth.enterpriseId || '',
+        tenantId: failedAuth.tenantId || '',
+      });
+    }
+  } catch { /* ignore */ }
+  try {
+    const st = statSync(AUTH_PATH);
+    const samePrint = memoryAuth
+      && memoryAuth.authFileMtimeMs === st.mtimeMs && memoryAuth.authFileSize === st.size;
+    if (!samePrint) {
+      memoryAuth = null;
+      authFileCache = null;
+      const fresh = await readStoredAuth();
+      if (fresh && fresh.access && String(fresh.userId || '') === failedUid) candidates.push(fresh);
+    }
+  } catch { /* ignore */ }
+  for (const c of candidates) {
+    if (!c || !c.access) continue;
+    const fp = refreshFingerprint(c.refresh);
+    if ((fp && fp !== failedFp) || (Number(c.issuedAt) > failedIssued && Number(c.issuedAt) > 0)) return c;
+  }
+  return null;
+}
+
+/** 插件凭据的 12153 磁盘采纳（与桌面分支同一思路：另一进程可能已轮换插件 RT）。 */
+async function adoptNewerPluginAuth(failedAuth) {
+  const uid = String(failedAuth?.uid || failedAuth?.userId || '');
+  if (!uid) return null;
+  const failedFp = refreshFingerprint(failedAuth?.refresh);
+  const failedIssued = Number(failedAuth?.issuedAt) || 0;
+  try {
+    const all = await readAllPluginCredentials();
+    const rec = all.find((r) => String(r?.uid || '') === uid);
+    if (!rec || !rec.accessToken) return null;
+    const fp = refreshFingerprint(rec.refreshToken);
+    const issued = Number(rec.issuedAtMs) || 0;
+    if (!((fp && fp !== failedFp) || (issued > failedIssued && issued > 0))) return null;
+    return {
+      ...failedAuth,
+      access: rec.accessToken,
+      refresh: rec.refreshToken || failedAuth.refresh,
+      expiresAt: Number(rec.expiresAtMs) || failedAuth.expiresAt,
+      refreshExpiresAt: Number(rec.refreshExpiresAtMs) || failedAuth.refreshExpiresAt || 0,
+      issuedAt: issued || failedAuth.issuedAt,
+    };
+  } catch {
     return null;
   }
 }
@@ -5650,7 +5850,7 @@ async function doRefreshPluginAuth(auth) {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/plain, */*',
     'X-Requested-With': 'XMLHttpRequest',
-    'User-Agent': LOGIN_UA,
+    'User-Agent': loginUserAgent(region),
     Origin: cfg.origin,
     Referer: `${cfg.origin}/`,
     'X-Refresh-Token': auth.refresh,
@@ -5662,6 +5862,7 @@ async function doRefreshPluginAuth(auth) {
     ...(auth.domain ? { 'X-Domain': auth.domain } : {}),
     ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
   };
+  const rtFp = refreshFingerprint(auth.refresh);
   const { res, parsed } = await loginJson(`${auth.endpoint}/v2/plugin/auth/token/refresh`, {
     method: 'POST', headers, body: '{}', timeoutMs: 15000,
   });
@@ -5677,8 +5878,13 @@ async function doRefreshPluginAuth(auth) {
     const reason = parsed && typeof parsed === 'object'
       ? `${parsed.code ?? ''} ${parsed.msg || parsed.message || ''}`.trim()
       : '';
-    log('plugin refresh failed', res.status, shortError(reason || '(no protocol message)', 200));
+    log('plugin refresh failed', res.status, shortError(reason || '(no protocol message)', 200), 'rt_fp12=' + rtFp);
     if (res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|Offline user session|refresh token failed/i.test(reason)) {
+      const adopted = await adoptNewerPluginAuth(auth).catch(() => null);
+      if (adopted) {
+        log('adopted rotated plugin credential after refresh failure', 'rt_fp12=' + refreshFingerprint(adopted.refresh));
+        return adopted;
+      }
       recordAccountHealth(region, auth?.uid || auth?.userId || '', {
         outcome: 'credential-rejected',
         source: 'refresh',
@@ -5711,7 +5917,7 @@ async function doRefreshPluginAuth(auth) {
       domain: auth.domain || cfg.domain,
       endpoint: auth.endpoint,
     });
-    log('refreshed plugin credential (persisted)');
+    log('refreshed plugin credential (persisted)', 'rt_fp12=' + refreshFingerprint(refresh));
     try { clearAccountHealthOnNewCredential(region, auth.uid); } catch { /* ignore */ }
   } catch (e) {
     // 持久化失败不影响本次调用（内存里已有新令牌）；下次重启会退回旧令牌并再试刷新。
@@ -6585,10 +6791,13 @@ function officialAppUserAgent(auth) {
   return `WorkBuddy/${version} ${officialPlatform(auth)}/${version} CLI/${cliVersion()}`;
 }
 
-/** 聊天通道的官方 UA：桌面端的聊天由内置 CLI 发出。 */
-function officialChatUserAgent() {
-  const version = cliVersion();
-  return `CLI/${version} CodeBuddy/${version}`;
+/**
+ * 聊天通道的官方 UA：WorkBuddy 5.13.2 抓包为 `WorkBuddy/<app> <platform>/<app> CLI/<cli>`
+ * （此前 5.9.x 是内置 CLI 的 `CLI/<ver> CodeBuddy/<ver>` 两段式）。旧的两段式正是
+ * #516 里被上游风控判定为「非官方桌面形态」后吊销整条会话的形态之一。
+ */
+function officialChatUserAgent(auth) {
+  return officialAppUserAgent(auth);
 }
 
 /**
@@ -6617,6 +6826,7 @@ function identityHeaders(auth, flow, legacy) {
   const version = appVersion();
   return {
     'X-Agent-Purpose': 'conversation',
+    'X-Agent-Intent': 'craft',
     'X-CodeBuddy-Request': '1',
     'Accept-Language': upstreamRegion(auth) === 'cn' ? 'zh-CN' : 'en-US',
     'X-IDE-Type': 'WorkBuddy',
@@ -6624,7 +6834,10 @@ function identityHeaders(auth, flow, legacy) {
     'X-IDE-Version': version,
     'X-Product-Version': version,
     'X-Product': 'WorkBuddy',
-    'User-Agent': flow === 'chat' ? officialChatUserAgent() : officialAppUserAgent(auth),
+    'X-Client-Product': officialPlatform(auth),
+    'X-Client-Platform': process.platform === 'win32' ? 'win32' : process.platform,
+    'X-Client-Version': version,
+    'User-Agent': flow === 'chat' ? officialChatUserAgent(auth) : officialAppUserAgent(auth),
   };
 }
 
@@ -6636,17 +6849,20 @@ function buildHeaders(auth, model, conversationId, { flow = 'chat', legacy = LEG
   const parentSpanId = traceId.slice(16, 32);
   /** @type {Record<string, string>} */
   const h = {
-    Accept: 'application/json, text/plain, */*',
+    Accept: 'application/json',
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     ...identityHeaders(auth, flow, legacy),
+    ...deviceTokenHeaders(),
     'X-Env-ID': 'production',
     'X-Domain': auth.domain,
     'X-Request-ID': messageId,
+    'X-Root-Request-ID': messageId,
     'X-Conversation-ID': conversationId || trace(),
     'X-Conversation-Request-ID': messageId,
     'X-Conversation-Message-ID': messageId,
     'X-Request-Trace-Id': traceId,
+    traceparent: `00-${traceId}-${spanId}-01`,
     b3: `${traceId}-${spanId}-1-${parentSpanId}`,
     'X-B3-TraceId': traceId,
     'X-B3-ParentSpanId': parentSpanId,
@@ -6699,7 +6915,7 @@ function buildChatHeaders(auth, model, conversationId) {
     'X-IDE-Name': 'WorkBuddy',
     'X-IDE-Version': version,
     'X-Product-Version': version,
-    'X-Product': 'SaaS',
+    'X-Product': 'WorkBuddy',
   };
   if (auth.uid || auth.userId) h['X-User-Id'] = auth.uid || auth.userId;
   else { delete h['X-User-Id']; h['X-No-User-Id'] = '1'; }
@@ -6722,18 +6938,23 @@ function buildCatalogHeaders(auth) {
   const region = auth.region === 'global' ? 'global' : 'cn';
   const origin = loginRegionConfig(region).origin;
   const h = {
-    Accept: 'application/json, text/plain, */*',
+    Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     Origin: origin,
     Referer: `${origin}/`,
     'User-Agent': pluginCatalogUserAgent(region),
+    'X-IDE-Type': 'WorkBuddy',
+    'X-IDE-Name': 'WorkBuddy',
+    'X-IDE-Version': pluginClientVersion(region),
+    'X-Product-Version': pluginClientVersion(region),
+    'X-Product': 'WorkBuddy',
+    ...deviceTokenHeaders(),
     // 目录同样是鉴权请求：漏了它会让插件来源永远拿不到模型列表（401）。
     ...(auth.access ? { Authorization: `Bearer ${auth.access}` } : {}),
   };
   if (auth.uid) h['X-User-Id'] = auth.uid; else h['X-No-User-Id'] = '1';
   if (auth.enterpriseId) h['X-Enterprise-Id'] = auth.enterpriseId; else h['X-No-Enterprise-Id'] = '1';
   if (auth.domain) h['X-Domain'] = auth.domain; else h['X-No-Department-Info'] = '1';
-  if (region === 'global') h['X-Product'] = 'SaaS';
   return h;
 }
 
@@ -7411,16 +7632,20 @@ function buildSearchHeaders(auth, conversationId) {
     'X-Requested-With': 'XMLHttpRequest',
     'User-Agent': `WorkBuddy/${version}`,
     Authorization: `Bearer ${API_KEY || auth.access}`,
+    'X-Agent-Purpose': 'conversation',
     'X-Agent-Intent': 'craft',
     'X-Conversation-ID': conversationId || trace(),
     'X-Conversation-Request-ID': messageId,
+    'X-Root-Request-ID': messageId,
     'X-Conversation-Message-ID': messageId,
     'X-Request-ID': messageId,
-    'X-Product': 'SaaS',
+    'X-Product': 'WorkBuddy',
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
     'X-IDE-Version': version,
     'X-Request-Trace-Id': traceId,
+    traceparent: `00-${traceId}-${traceId.slice(0, 16)}-01`,
+    ...deviceTokenHeaders(),
   };
   const userId = auth.userId || auth.uid;
   if (userId) h['X-User-Id'] = userId;
@@ -7460,11 +7685,12 @@ async function searchUpstream(auth, requestBody, conversationId, clientSignal) {
     const timeoutSignal = AbortSignal.timeout(remaining);
     const signal = combineAbortSignals([clientSignal, timeoutSignal]);
     try {
+      await ensureDeviceToken(5000);
       const res = await fetch(endpointFor(a), {
         method: 'POST',
         // 与 WorkBuddy 客户端一致：允许网关做同站重定向（例如区域入口跳转）。
         redirect: 'follow',
-        headers: buildSearchHeaders(a, conversationId),
+        headers: { ...buildSearchHeaders(a, conversationId), ...deviceTokenHeaders() },
         body: JSON.stringify(requestBody),
         signal,
       });
@@ -7728,7 +7954,8 @@ function anthropicSearchMessage(model, search, query) {
  * 返回的 res 兼容 bridge 现有消费方式（res.ok / res.status / res.text() /
  * res.body.getReader() 由下面的 shim 补齐）。
  */
-function upstreamRequest(endpointUrl, { headers, body, signal }) {
+async function upstreamRequest(endpointUrl, { headers, body, signal }) {
+  await ensureDeviceToken(5000);
   const url = new URL(endpointUrl);
   const doRequest = url.protocol === 'https:' ? httpsRequest : httpRequest;
   /*
@@ -7737,6 +7964,7 @@ function upstreamRequest(endpointUrl, { headers, body, signal }) {
    * 大上下文（实测单次 40 万 token）下这是每个请求都要付一次的固定成本。
    */
   const payloadLength = body === undefined ? 0 : Buffer.byteLength(body);
+  const finalHeaders = { ...headers, ...deviceTokenHeaders(), 'Content-Length': String(payloadLength) };
   return new Promise((resolve, reject) => {
     let settled = false;
     let queueTimer = null;
@@ -7755,7 +7983,7 @@ function upstreamRequest(endpointUrl, { headers, body, signal }) {
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
         path: `${url.pathname}${url.search}`,
         method: 'POST',
-        headers: { ...headers, 'Content-Length': String(payloadLength) },
+        headers: finalHeaders,
         agent: agentFor(url.protocol),
       },
       (res) => {
@@ -8314,17 +8542,45 @@ async function pickNextPoolAuth(candidates, tried, region, signal, model = '') {
 /** 对任意账号的凭据做一次刷新（用该账号自己的 domain/endpoint 与 refreshToken），成功持久化到保险箱。 */
 async function refreshPoolCredential(cred, region) {
   if (!cred?.refresh) return null;
+  if (credentialKnownRejected(cred)) return null;
+  const uid = String(cred.uid || '');
+  if (uid) {
+    // 同一账号的前台刷新若在飞，复用它的结果；同一枚一次性 RT 不能两路并发刷新。
+    const pending = refreshInFlight.get((cred.source === 'plugin' ? 'plugin:' : 'desktop:') + uid);
+    if (pending) {
+      return pending.then((out) => (!out || !out.access ? null : {
+        ...cred,
+        access: out.access,
+        refresh: out.refresh || cred.refresh,
+        expiresAt: Number(out.expiresAt) || cred.expiresAt,
+        refreshExpiresAt: Number(out.refreshExpiresAt) || cred.refreshExpiresAt || 0,
+        issuedAt: Number(out.issuedAt) || Date.now(),
+        refreshedAtMs: Date.now(),
+      }));
+    }
+  }
   const key = 'vault:' + String(cred.uid);
   // 失败冷却：非结论性失败（超时/5xx）别每次选候选都重试刷新（refreshFailedAt 以前只写不读）
   if (Date.now() - (refreshFailedAt.get(key) || 0) < REFRESH_COOLDOWN_MS) return null;
   const inflight = refreshInFlight.get(key);
   if (inflight) return inflight;
+  const rtFp = refreshFingerprint(cred.refresh);
   const run = (async () => {
     const refreshRegion = (region || cred.region) === 'global' ? 'plugin' : 'workbuddy';
     try {
+      await ensureDeviceToken(5000);
       const res = await fetch(`${cred.endpoint}/v2/plugin/auth/token/refresh`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Refresh-Token': cred.refresh, 'X-Auth-Refresh-Source': refreshRegion, ...(cred.uid ? { 'X-User-Id': String(cred.uid) } : {}), ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}) },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': officialUaForRegion((region || cred.region) === 'global' ? 'global' : 'cn'),
+          'X-Refresh-Token': cred.refresh,
+          'X-Auth-Refresh-Source': refreshRegion,
+          ...deviceTokenHeaders(),
+          ...(cred.uid ? { 'X-User-Id': String(cred.uid) } : {}),
+          ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}),
+        },
         signal: AbortSignal.timeout(10000),
       });
       const body = await res.json().catch(() => null);
@@ -8334,6 +8590,32 @@ async function refreshPoolCredential(cred, region) {
         const conclusive = res.status === 401 || res.status === 403 || /12153|invalid_grant|session revoked|refresh token failed|Offline user session/i.test(msg);
         refreshErrorKind.set(key, conclusive ? 'invalid_grant' : 'upstream');
         if (conclusive) {
+          log('pool refresh failed', res.status, shortError(msg, 160), 'rt_fp12=' + rtFp);
+          // 12153 兜底：保险箱里若已有另一进程轮换出的新 RT，采纳它而不是把旧令牌判死。
+          try {
+            const vaultFile = vaultCredentialFile(cred.region === 'global' ? 'global' : 'cn', cred.uid);
+            if (existsSync(vaultFile)) {
+              const rec = await openCredential(readFileSync(vaultFile, 'utf8'));
+              if (rec && rec.access && String(rec.uid) === String(cred.uid)) {
+                const recFp = refreshFingerprint(rec.refresh);
+                if (recFp && recFp !== rtFp) {
+                  log('adopted rotated vault credential after refresh failure', 'rt_fp12=' + recFp);
+                  const adopted = {
+                    ...cred,
+                    access: rec.access,
+                    refresh: rec.refresh || cred.refresh,
+                    expiresAt: Number(rec.expiresAt) || cred.expiresAt,
+                    refreshExpiresAt: Number(rec.refreshExpiresAt) || cred.refreshExpiresAt || 0,
+                    issuedAt: Number(rec.issuedAt) || cred.issuedAt,
+                    refreshedAtMs: Date.now(),
+                  };
+                  invalidatePoolCredsCache();
+                  refreshFailedAt.delete(key);
+                  return adopted;
+                }
+              }
+            }
+          } catch { /* ignore */ }
           recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', credSource: cred.source || 'desktop', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { auth: cred });
           refreshFailedAt.set(key, Date.now());
         }
@@ -8389,6 +8671,7 @@ async function refreshPoolCredential(cred, region) {
       clearAccountHealthOnNewCredential(next.region, next.uid);
       invalidatePoolCredsCache();
       refreshErrorKind.delete(key);
+      log('vault credential refreshed', 'rt_fp12=' + refreshFingerprint(next.refresh));
       return next;
     } catch (e) {
       refreshErrorKind.set(key, 'network');
@@ -13909,9 +14192,10 @@ function refreshBusyLevels({ force = false } = {}) {
   busyRefreshing = (async () => {
     let auth = await resolveAuth();
     const doFetch = async (path, { body }) => {
+      await ensureDeviceToken(5000);
       let res = await fetch(`${auth.endpoint}${path}`, {
         method: 'POST',
-        headers: buildCatalogHeaders(auth),
+        headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(BUSY_TIMEOUT_MS),
       });
@@ -13922,7 +14206,7 @@ function refreshBusyLevels({ force = false } = {}) {
           auth = refreshed;
           res = await fetch(`${auth.endpoint}${path}`, {
             method: 'POST',
-            headers: buildCatalogHeaders(auth),
+            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
             body: JSON.stringify(body),
             signal: AbortSignal.timeout(BUSY_TIMEOUT_MS),
           });
@@ -14201,11 +14485,14 @@ async function fetchCatalog(generation = catalogGeneration) {
 
     for (const path of catalogPathsFor()) {
       try {
-        const doFetch = () => fetch(`${auth.endpoint}${path}`, {
-          // 用外层 auth：刷新/同账号接管后会更新它；旧 auth 会继续 401。
-          headers: buildCatalogHeaders(auth),
-          signal: AbortSignal.timeout(8000),
-        });
+        const doFetch = async () => {
+          await ensureDeviceToken(5000);
+          return fetch(`${auth.endpoint}${path}`, {
+            // 用外层 auth：刷新/同账号接管后会更新它；旧 auth 会继续 401。
+            headers: { ...buildCatalogHeaders(auth), ...deviceTokenHeaders() },
+            signal: AbortSignal.timeout(8000),
+          });
+        };
         let res = await doFetch();
         /*
          * 401/403 不是「这个区域没有这个端点」，而是**令牌过期**（或会话失效）。
@@ -14345,8 +14632,9 @@ async function fetchCatalog(generation = catalogGeneration) {
      */
     if (auth.source === 'plugin' && PLUGIN_IDENTITY !== 'vscode') {
       try {
+        await ensureDeviceToken(5000);
         const res = await fetch(`${auth.endpoint}/v3/config`, {
-          headers: buildHeaders(auth, '', '', { flow: 'catalog' }),
+          headers: { ...buildHeaders(auth, '', '', { flow: 'catalog' }), ...deviceTokenHeaders() },
           signal: AbortSignal.timeout(8000),
         });
         if (res.ok) {
@@ -14815,6 +15103,13 @@ function billingHeaders(auth) {
     Authorization: `Bearer ${auth.access}`,
     Accept: 'application/json',
     'Content-Type': 'application/json',
+    'User-Agent': officialAppUserAgent(auth),
+    'X-IDE-Type': 'WorkBuddy',
+    'X-IDE-Name': 'WorkBuddy',
+    'X-IDE-Version': appVersion(),
+    'X-Product': 'WorkBuddy',
+    'X-Requested-With': 'XMLHttpRequest',
+    ...deviceTokenHeaders(),
     ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
     ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
   };
@@ -14828,6 +15123,7 @@ function billingHeaders(auth) {
  * 宽裕一点就把提交路径也拖成 15 秒。
  */
 async function billingPost(auth, path, body = {}, { timeoutMs = 15000 } = {}) {
+  await ensureDeviceToken(5000);
   const res = await fetch(`${billingBase(auth)}${path}`, {
     method: 'POST',
     headers: billingHeaders(auth),
@@ -15737,6 +16033,7 @@ const roundCredits = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100
  * @returns {Promise<{total:number, packages:Array<{packageCode:string, remain:number, size:number}>, subscriptionName:string}>}
  */
 async function fetchQuotaSummary(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
+  await ensureDeviceToken(5000);
   const res = await fetch(`${billingBase(auth)}/billing/meter/get-user-resource-summary`, {
     method: 'POST',
     headers: billingHeaders(auth),
@@ -15832,12 +16129,18 @@ async function fetchQuota(auth, { timeoutMs = QUOTA_TIMEOUT_MS } = {}) {
     + ` ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   const now = new Date();
 
+  await ensureDeviceToken(5000);
   const res = await fetch(`${billingBase(auth)}/v2/billing/meter/get-user-resource`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${auth.access}`,
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      'User-Agent': officialAppUserAgent(auth),
+      'X-IDE-Type': 'WorkBuddy',
+      'X-IDE-Name': 'WorkBuddy',
+      'X-Product': 'WorkBuddy',
+      ...deviceTokenHeaders(),
       ...(auth.userId ? { 'X-User-Id': auth.userId } : {}),
       ...(auth.enterpriseId ? { 'X-Enterprise-Id': auth.enterpriseId } : {}),
     },
@@ -17120,6 +17423,8 @@ async function handleRequest(req, res) {
          * 给控制台、插件和 doctor 一个统一的可观测入口（差距收敛 P1-2）。
          */
         renewal: { ...renewalState },
+        /* 设备令牌状态（仅本机管理钥匙可见；不含 token 本身，只含来源/长度/时间/错误）。 */
+        ...(isLocalCaller ? { deviceToken: deviceTokenProvider.status() } : {}),
       });
     }
 
@@ -19583,6 +19888,8 @@ server.listen(PORT, HOST, async () => {
   loadRateState();
   loadAccountHealth();
   startPoolRefreshTimer();
+  // 设备令牌后台预热：首请求前尽量就绪（失败会按退避重试，不阻塞启动/请求）。
+  deviceTokenProvider.warmUp();
   // 启动即扫描存档 + 监听登录目录变化：客户端换号会原地覆盖同名登录文件，
   // 必须赶在覆盖之前把旧账号的原始字节留下来。
   startLoginArchiveGuard();

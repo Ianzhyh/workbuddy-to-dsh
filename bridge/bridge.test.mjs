@@ -145,6 +145,14 @@ async function startBridge(env = {}, opts = {}) {
     'WORKBUDDY_IDENTITY',
     'WORKBUDDY_PLUGIN_IDENTITY',
     'WORKBUDDY_APP_EXECUTABLE',
+    'WORKBUDDY_DEVICE_TOKEN',
+    'WORKBUDDY_DEVICE_TOKEN_FILE',
+    'WORKBUDDY_TURING_SDK_DIR',
+    'WORKBUDDY_TURING_ENABLED',
+    'WORKBUDDY_TURING_CHANNEL_ID',
+    'WORKBUDDY_TURING_PRODUCT_NAME',
+    'WORKBUDDY_TURING_PRODUCT_VERSION',
+    'WORKBUDDY_LOGIN_UA',
   ]) delete inherited[key];
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     lastError = null;
@@ -181,6 +189,7 @@ async function startBridge(env = {}, opts = {}) {
         WORKBUDDY_ACCOUNT_HEALTH_FILE: join(dir, 'account-health.json'),
         WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0',
         WORKBUDDY_LOG: '0',
+        WORKBUDDY_DEVICE_TOKEN: 'off',
         ...env,
       },
     });
@@ -2954,6 +2963,70 @@ test('桥：刷新失败时不得把响应体写进日志（响应体可能带 a
     // 路径确实走到了（否则这条断言是空转）
     assert.match(bridge.out(), /refresh failed/, '应当记录了一次刷新失败（用例必须真的覆盖到目标路径）');
     assert.ok(!bridge.out().includes(SENTINEL), '日志里不得出现刷新响应体里的令牌（违反"不落盘令牌"）');
+    const fp = createHash('sha256').update('fake-refresh-token').digest('hex').slice(0, 12);
+    assert.ok(bridge.out().includes(`rt_fp12=${fp}`), '刷新失败日志应带 rt_fp12 指纹（#515 留痕口径）');
+    assert.ok(!bridge.out().includes('fake-refresh-token'), '日志不得包含 refresh token 明文');
+  } finally {
+    await bridge.stop();
+    try { upstream.close(); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：桌面刷新遇 12153 时采纳登录文件里刚轮换的新凭据并继续请求（#515 回读磁盘）', { timeout: 60_000 }, async () => {
+  const oldAccess = fakeJwt('adopt-sub', { jti: 'old' });
+  const newAccess = fakeJwt('adopt-sub', { jti: 'new-token-after-rotation' });
+  let refreshCalls = 0;
+  const chatAuths = [];
+  let authFile = '';
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v2/plugin/auth/token/refresh') {
+      refreshCalls += 1;
+      // 模拟官方桌面端在桥刷新期间刚完成续期：登录文件被原子替换成新凭据。
+      writeFileSync(authFile, JSON.stringify({
+        auth: {
+          accessToken: newAccess,
+          refreshToken: 'fresh-rotated-refresh-token',
+          domain: 'example.invalid',
+          expiresAt: Date.now() + 20 * 86_400_000,
+        },
+      }));
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ code: 12153, msg: '12153:refresh token failed: invalid_grant: refresh token revoked' }));
+    }
+    if (path === '/v2/chat/completions') {
+      chatAuths.push(String(req.headers.authorization || ''));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n');
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const nearExpiry = {
+    auth: {
+      accessToken: oldAccess,
+      refreshToken: 'old-refresh-token',
+      domain: 'example.invalid',
+      expiresAt: Date.now() + 60_000,
+    },
+  };
+  const bridge = await startBridge({ CODEBUDDY_ENDPOINT: upstreamBase, WORKBUDDY_LOG: '1' }, { auth: nearExpiry });
+  authFile = join(bridge.dir, 'fake-auth.info');
+  try {
+    const r = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+    assert.equal(refreshCalls, 1);
+    assert.equal(chatAuths.at(-1), `Bearer ${newAccess}`, '应采用登录文件里刚轮换的新令牌重试，而不是用旧令牌或直接失败');
+    assert.match(bridge.out(), /adopted refreshed desktop credential from login file/);
   } finally {
     await bridge.stop();
     try { upstream.close(); } catch { /* 忽略 */ }
@@ -3947,15 +4020,21 @@ test('桥：默认按本机桌面端版本伪装官方客户端（目录/聊天�
     await res.text();
 
     const chatHeaders = stub.seen.at(-1).headers;
-    assert.equal(chatHeaders['user-agent'], 'CLI/1.2.3 CodeBuddy/1.2.3',
-      '聊天通道应使用桌面端内置 CLI 的 UA 形状');
+    assert.equal(chatHeaders['user-agent'], 'WorkBuddy/7.8.9 WorkBuddy/7.8.9 CLI/1.2.3',
+      '聊天通道也应使用官方 5.13.2 的三段式桌面 UA（旧 CLI/… CodeBuddy/… 会被上游判成非官方形态）');
     assert.equal(chatHeaders['x-ide-name'], 'WorkBuddy');
     assert.equal(chatHeaders['x-ide-type'], 'WorkBuddy');
     assert.equal(chatHeaders['x-ide-version'], '7.8.9', '版本应来自 install-manifest.json');
     assert.equal(chatHeaders['x-product-version'], '7.8.9');
     assert.equal(chatHeaders['x-product'], 'WorkBuddy', 'Name/Type/Product 必须同值');
     assert.equal(chatHeaders['x-agent-purpose'], 'conversation');
+    assert.equal(chatHeaders['x-agent-intent'], 'craft');
     assert.equal(chatHeaders['accept-language'], 'zh-CN');
+    assert.equal(chatHeaders['x-client-version'], '7.8.9');
+    assert.equal(chatHeaders['x-client-platform'], process.platform);
+    assert.equal(chatHeaders['x-client-product'], 'WorkBuddy');
+    assert.ok(chatHeaders['x-root-request-id'], '缺 X-Root-Request-ID');
+    assert.match(chatHeaders.traceparent || '', /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 
     const config = stub.catalogSeen.find((s) => s.path === '/v3/config');
     assert.ok(config, `目录请求必须打到 /v3/config；实际目录请求=${JSON.stringify(stub.catalogSeen.map((s) => s.path))}；桥输出=${bridge.out().slice(-800)}`);
@@ -3969,6 +4048,122 @@ test('桥：默认按本机桌面端版本伪装官方客户端（目录/聊天�
     stub.close();
     rmSync(bridge.dir, { recursive: true, force: true });
     rmSync(installDir, { recursive: true, force: true });
+  }
+});
+
+test('桥：本机 Turing SDK 设备令牌进入聊天请求头，且 /health 暴露状态但不泄露 token', { timeout: 90_000 }, async () => {
+  const FAKE_TOKEN = `v3:fake-device-token-${'a'.repeat(1200)}`;
+  const sdkDir = mkdtempSync(join(tmpdir(), 'wb-fake-turing-'));
+  mkdirSync(join(sdkDir, 'build', 'Release'), { recursive: true });
+  writeFileSync(join(sdkDir, 'package.json'), JSON.stringify({ name: 'fake-turing', main: 'index.cjs' }));
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing_sdk.node'), '');
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json'), JSON.stringify({ variant: 'domestic' }));
+  writeFileSync(join(sdkDir, 'index.cjs'), `
+    module.exports = {
+      isSupported: () => true,
+      getLoadError: () => null,
+      configure: (...args) => { globalThis.__turingArgs = args; },
+      fetchDeviceToken: async () => ${JSON.stringify(FAKE_TOKEN)},
+    };
+  `);
+  const stub = await startStubUpstream(['id-model']);
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: stub.base,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_APP_VERSION: '5.13.2',
+      WORKBUDDY_CLI_VERSION: '2.185.0',
+      WORKBUDDY_DEVICE_TOKEN: 'on',
+      WORKBUDDY_TURING_SDK_DIR: sdkDir,
+    },
+    { auth: authFileFor('device-token-account', 'www.codebuddy.cn') },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'id-model', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const h = stub.seen.at(-1).headers;
+    assert.equal(h['x-device-token'], FAKE_TOKEN, '聊天请求必须带 Turing SDK 生成的 X-Device-Token');
+    assert.equal(h['user-agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
+    assert.equal(h['x-product'], 'WorkBuddy');
+    assert.equal(h['x-agent-purpose'], 'conversation');
+    assert.ok(h['x-root-request-id']);
+    assert.match(h.traceparent || '', /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+
+    const health = await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json();
+    assert.equal(health.deviceToken?.available, true, '/health 应显示设备令牌可用');
+    assert.equal(health.deviceToken?.tokenLength, FAKE_TOKEN.length);
+    assert.ok(!JSON.stringify(health).includes(FAKE_TOKEN), '/health 不能泄露设备令牌原文');
+  } finally {
+    await bridge.stop();
+    stub.close();
+    rmSync(bridge.dir, { recursive: true, force: true });
+    rmSync(sdkDir, { recursive: true, force: true });
+  }
+});
+
+test('桥：未设版本 env 时从 Turing SDK 布局的 product.json 反推桌面端/CLI 版本（UA 对齐官方 5.13.2）', { timeout: 90_000 }, async () => {
+  const FAKE_TOKEN = `v3:auto-version-token-${'b'.repeat(400)}`;
+  const root = mkdtempSync(join(tmpdir(), 'wb-fake-install-'));
+  const resDir = join(root, 'resources');
+  const sdkDir = join(resDir, 'app.asar.unpacked', 'native', 'turing-sdk');
+  const cliDir = join(resDir, 'app.asar.unpacked', 'cli');
+  mkdirSync(join(sdkDir, 'build', 'Release'), { recursive: true });
+  mkdirSync(cliDir, { recursive: true });
+  writeFileSync(join(sdkDir, 'package.json'), JSON.stringify({ name: 'fake-turing', main: 'index.cjs' }));
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing_sdk.node'), '');
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json'), JSON.stringify({ variant: 'domestic' }));
+  writeFileSync(join(sdkDir, 'index.cjs'), `
+    module.exports = {
+      isSupported: () => true,
+      getLoadError: () => null,
+      configure: () => {},
+      fetchDeviceToken: async () => ${JSON.stringify(FAKE_TOKEN)},
+    };
+  `);
+  writeFileSync(join(cliDir, 'product.json'), JSON.stringify({
+    applicationName: 'WorkBuddy', productName: 'WorkBuddy', genieVersion: '5.13.2',
+    config: { turingSdk: { channelId: 109144 } },
+  }));
+  writeFileSync(join(cliDir, 'package.json'), JSON.stringify({ name: 'cli', version: '2.185.0' }));
+  writeFileSync(join(resDir, 'install-manifest.json'), JSON.stringify({ appVersion: '5.13.2' }));
+  const stub = await startStubUpstream(['id-model']);
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: stub.base,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_DEVICE_TOKEN: 'on',
+      WORKBUDDY_TURING_SDK_DIR: sdkDir,
+    },
+    { auth: authFileFor('auto-version-account', 'www.codebuddy.cn') },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'id-model', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const h = stub.seen.at(-1).headers;
+    assert.equal(h['x-device-token'], FAKE_TOKEN);
+    assert.equal(h['user-agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0',
+      '没有显式版本 env 时，也应从 SDK 布局的 product.json / cli/package.json 反推出 5.13.2 / 2.185.0');
+    assert.equal(h['x-ide-version'], '5.13.2');
+    assert.equal(h['x-product-version'], '5.13.2');
+  } finally {
+    await bridge.stop();
+    stub.close();
+    rmSync(bridge.dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -5858,8 +6053,8 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
     assert.equal(pluginHeaders['x-ide-type'], 'WorkBuddy', '插件来源必须用 WorkBuddy 身份，而不是 VSCode');
     assert.equal(pluginHeaders['x-ide-name'], 'WorkBuddy');
     assert.equal(pluginHeaders['x-user-id'], 'uid-1');
-    assert.match(pluginHeaders['user-agent'], /^WorkBuddy\/5\.5\.6 WorkBuddy\/5\.5\.6/);
-    assert.equal(pluginHeaders['x-product'], 'SaaS');
+    assert.match(pluginHeaders['user-agent'], /^WorkBuddy\/[\d.]+ WorkBuddy\/[\d.]+ CLI\/[\d.]+$/);
+    assert.equal(pluginHeaders['x-product'], 'WorkBuddy');
     // 目录请求必须带插件凭据的 Authorization（否则模型列表永远 401）
     const deadline = Date.now() + 2000;
     while (!catalogAuths.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
@@ -5878,8 +6073,8 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
       '插件来源必须额外用桌面身份拿到 modelPromotions，否则夜间免费活动名会消失');
     assert.ok(catalogConfigUAs.some((ua) => /^WorkBuddy\//i.test(String(ua || ''))),
       '必须有一次桌面身份的 /v3/config 请求用于补促销');
-    assert.ok(catalogConfigUAs.some((ua) => /^CLI\//i.test(String(ua || ''))),
-      '模型清单仍应来自插件身份的目录请求');
+    assert.ok(catalogConfigUAs.every((ua) => /^WorkBuddy\/[\d.]+ .* CLI\/[\d.]+$/.test(String(ua || ''))),
+      '插件目录也应使用官方三段式桌面 UA（不再用旧的 CLI/… CodeBuddy/… 两段式）');
 
     assert.equal(refreshes, 1);
     assert.equal(refreshHeaders[0]['x-refresh-token'], 'plugin-refresh-1');
@@ -5967,8 +6162,8 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
     assert.equal((await chat(bridge3.baseUrl)).status, 200);
     assert.equal(chatAuths.at(-1), 'Bearer fake-access-token', 'auto 下请求应使用桌面端令牌');
     assert.equal(chatHeaders.at(-1)['x-ide-type'], 'WorkBuddy', '桌面来源默认用官方 WorkBuddy 身份');
-    assert.match(String(chatHeaders.at(-1)['user-agent'] || ''), /^CLI\/.* CodeBuddy\//,
-      '桌面聊天默认走内置 CLI 的 UA 形状');
+    assert.match(String(chatHeaders.at(-1)['user-agent'] || ''), /^WorkBuddy\/[\d.]+ WorkBuddy\/[\d.]+ CLI\/[\d.]+$/,
+      '桌面聊天默认走官方 5.13.2 的三段式桌面 UA');
 
     // ⑧ 显式 desktop 是硬锁：envPinned 必须为 true，且桌面优先
     bridge4 = await startBridge({ ...sharedEnv, WORKBUDDY_CREDENTIAL_SOURCE: 'desktop' }, { auth: READABLE_FAKE_AUTH });

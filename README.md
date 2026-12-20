@@ -708,8 +708,10 @@ copy .env.example .env
 | `WORKBUDDY_DATA_DIR` | `%USERPROFILE%\.workbuddy-bridge` | 运行期数据目录：state / 用量账本 / 本地令牌。**不要在安装目录里找它们**——换 tgz / 重装会丢 |
 | `DASHBOARD_PORT` | `8792` | 控制台端口 |
 | `WORKBUDDY_APP_EXECUTABLE` | 自动探测 | WorkBuddy 客户端路径 |
-| `WORKBUDDY_IDENTITY` | `auto` | 出站客户端身份。默认按本机桌面端自动探测版本并伪装官方桌面/CLI 形状；`legacy` = 退回旧的 VSCode 形状（上游收紧时的逃生门） |
+| `WORKBUDDY_IDENTITY` | `auto` | 出站客户端身份。默认按本机桌面端自动探测版本并伪装官方 5.13.2 桌面形状（目录与聊天都用 `WorkBuddy/<app> … CLI/<cli>` 三段式 UA + `X-Client-*` / `X-Root-Request-ID` / `traceparent`）；`legacy` = 退回旧的 VSCode 形状（上游收紧时的逃生门） |
 | `WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION` | 自动探测 | 手动覆盖桌面端 / 内置 CLI 版本（探测不到或做 A/B 时用） |
+| `WORKBUDDY_DEVICE_TOKEN` / `WORKBUDDY_TURING_SDK_DIR` | 自动 / 自动发现 | CN 5.13.2+ 设备校验：自动从本机 WorkBuddy 的 `native/turing-sdk` 以子进程取 `X-Device-Token`（约 5 分钟后台刷新，token 只留内存）；设为 `off` 可关闭，`*_SDK_DIR` 可显式指定 SDK 目录（仅真实环境变量） |
+| `WORKBUDDY_DEVICE_TOKEN_FILE` | 不设置 | 改从外部文件读设备令牌（裸 token 或 `{"token":"..."}`）；找不到本机 SDK 时的替代来源 |
 
 | `WORKBUDDY_AUTH_FILE` | 自动定位 | 登录文件；多账号时务必显式指定 |
 | `WORKBUDDY_CONTEXT_WINDOW` | 官方默认（多为 `300000`） | dsh 的上下文容量按模型解析。**推荐在插件「模型 → 详情 → 上下文窗口（Token）」里按模型单独调**（输入/输出改完自动保存；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算）；本变量作为面板「自动」时的桥端默认值，也供不使用面板的其它 OpenAI 客户端使用，可钉到 `600000` / `1000000`（不超过模型上限） |

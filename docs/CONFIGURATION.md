@@ -96,8 +96,12 @@ copy .env.example .env
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `WORKBUDDY_APP_EXECUTABLE` | 自动探测 | 客户端可执行文件。探测顺序见下 |
-| `WORKBUDDY_IDENTITY` | `auto` | 出站客户端身份。默认按本机桌面端自动探测版本并伪装官方桌面/CLI 形状（目录用桌面 App UA、聊天用内置 CLI UA）；`legacy` = 退回旧的 VSCode 形状（逃生门） |
+| `WORKBUDDY_IDENTITY` | `auto` | 出站客户端身份。默认按本机桌面端自动探测版本并伪装官方 5.13.2 桌面形状（目录与聊天都用 `WorkBuddy/<app> <WorkBuddy\|WorkBuddy AI>/<app> CLI/<cli>` 三段式 UA + `X-Client-*` / `X-Root-Request-ID` / `traceparent`）；`legacy` = 退回旧的 VSCode 形状（逃生门） |
 | `WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION` | 自动探测 | 手动覆盖桌面端 / 内置 CLI 版本；探测不到、或要做身份 A/B 时用 |
+| `WORKBUDDY_DEVICE_TOKEN` | 自动（开） | 设为 `off` 可关闭 `X-Device-Token`（排障 / A/B）。默认自动从本机 WorkBuddy 的 `native/turing-sdk` 以子进程取令牌，约 5 分钟后台刷新；token 只留内存、不写日志、不随包分发二进制 |
+| `WORKBUDDY_TURING_SDK_DIR` | 自动发现 | 显式指定 Turing SDK 目录（含 `index.cjs` 与 `build/Release/turing_sdk.node`）；**只接受真实环境变量**，写在 `.env` 会被拒绝。自动发现支持 `resources\app.asar.unpacked\native\turing-sdk`、`versions\<ver>\...` 与 Windows 卸载注册表（装在非默认盘也能找到） |
+| `WORKBUDDY_DEVICE_TOKEN_FILE` | 不设置 | 从外部工具维护的文件读设备令牌（裸 token 或 `{"token":"..."}`，≤16KB）；写在 `.env` 会按敏感配置警告来源 |
+| `WORKBUDDY_DEVICE_TOKEN_REFRESH_MS` / `WORKBUDDY_TURING_TIMEOUT_MS` | `300000` / `15000` | 后台刷新周期 / 单次取数看门狗（毫秒）；取不到时按 30s→5min 退避并退回旧行为 |
 | `WORKBUDDY_AUTH_FILE` | 自动定位 | 登录文件绝对路径。**多账号时务必显式指定** |
 | `WORKBUDDY_AUTH_DIR` | 平台默认 | 登录文件所在目录，仅在目录被移动时需要 |
 | `WORKBUDDY_CONTEXT_WINDOW` | 模型真实上限（自动 = 最高） | 上下文容量按模型解析。**推荐在控制台「可用模型 → 详情」或 dsh 面板「模型 → 详情」里按模型单独调**（输入上下文 / 输出上限改完自动保存，与所有客户端共用同一份 `<DSH_HOME>/workbuddy-model-prefs.json`；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算；留空 = 自动，优先于本变量）；本变量作为全局默认覆盖，也用于不使用面板的其它 OpenAI 客户端。可钉到 `600000` / `1000000`（不超过模型上限）；不设置则取模型上限（`maxInputTokens`），官方默认档仍保留在 `context_window_default` 字段 |
@@ -117,11 +121,11 @@ copy .env.example .env
 > 至少按敏感文件保管。
 | `WORKBUDDY_CREDENTIAL_DIR` | `%USERPROFILE%\.workbuddy-bridge\credentials` | 凭据目录（`store.key` / `*.cred` / `active.json` / `source.json`） |
 | `WORKBUDDY_LOGIN_REGION` | 自动建议 | 设备码登录默认区域：`cn` / `global`。不设置时桥按「现有插件账号 → 桌面账号域名（`.ai` → global）→ cn」给出建议，面板/控制台随环境预选；用户手动选过之后不再覆盖 |
-| `WORKBUDDY_LOGIN_UA` | `CLI/2.63.2 CodeBuddy/2.63.2` | 登录端点期望的 User-Agent；上游漂移时的逃生门 |
+| `WORKBUDDY_LOGIN_UA` | 官方三段式（跟随本机桌面端版本） | 登录端点 User-Agent 覆盖（逃生门）；默认与官方 5.13.2 桌面 UA 一致，不再用旧的 `CLI/2.63.2 CodeBuddy/2.63.2` |
 | `WORKBUDDY_LOGIN_BASE` / `WORKBUDDY_LOGIN_ORIGIN` | 按区域 | 仅测试 / 应急覆盖登录端点 |
 | `WORKBUDDY_CREDENTIAL_FAILOVER` | `same-account` | 鉴权失败（401/403）时另一条凭据是否接管：`same-account` = 只在桌面端与插件端 **uid 相同**时接管（钱包不变）；`any` = 任意账号接管（会切换账号/钱包，显式 opt-in）；`off` = 不接管 |
-| `WORKBUDDY_PLUGIN_IDENTITY` | `workbuddy` | 插件来源的 chat 身份：`workbuddy`（WorkBuddy 形状 UA / `X-IDE-*` / Origin，参考实现实测）/ `vscode`（退回旧头）。桌面来源不受影响 |
-| `WORKBUDDY_PLUGIN_APP_VERSION_CN` / `_GLOBAL` | `5.5.6` / `5.5.2` | 插件身份声明的桌面版本（进 UA 与 `X-IDE-Version`）；非法值自动回退 |
+| `WORKBUDDY_PLUGIN_IDENTITY` | `workbuddy` | 插件来源的 chat 身份：`workbuddy`（官方三段式 UA / `X-IDE-*` / `X-Product: WorkBuddy` / Origin）/ `vscode`（退回旧头）。桌面来源不受影响 |
+| `WORKBUDDY_PLUGIN_APP_VERSION_CN` / `_GLOBAL` | 跟随本机桌面端版本（回退 `5.9.3`） | 插件身份声明的桌面版本（进 UA 与 `X-IDE-Version`）；非法值自动回退；旧写死的 5.5.x 已移除 |
 
 > 未用环境变量锁定来源时，面板/控制台里的选择会持久化到 `source.json`；登录成功后
 > 自动切到 `plugin` 并在界面明示，可随时切回 `desktop` / `auto`。
