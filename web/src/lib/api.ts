@@ -10,6 +10,22 @@ export interface ApiResult<T> {
   error?: string;
 }
 
+/**
+ * 桥/代理有时把错误以结构化对象返回（典型：`{error:{message,type,code}}`）。
+ * 前端类型与渲染都按字符串处理；在 API 边界统一转成可读文本，避免对象直接
+ * 作为 React 子节点导致整页崩溃（#31，控制台正文空白）。
+ */
+export function normalizeApiError(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object') {
+    const message = (value as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message;
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
+  return String(value);
+}
+
 export async function api<T = Record<string, unknown>>(
   path: string,
   options: RequestInit & { timeoutMs?: number } = {},
@@ -34,6 +50,9 @@ export async function api<T = Record<string, unknown>>(
       parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     } catch {
       parsed = { error: text || `HTTP ${res.status}` };
+    }
+    if (parsed && typeof parsed.error === 'object' && parsed.error !== null) {
+      parsed = { ...parsed, error: normalizeApiError(parsed.error) };
     }
     return {
       ...parsed,
@@ -73,6 +92,13 @@ export async function connectRead<T = Record<string, unknown>>(
       body = text ? (JSON.parse(text) as T) : null;
     } catch {
       body = null;
+    }
+    if (body && typeof body === 'object' && (body as Record<string, unknown>).error
+      && typeof (body as Record<string, unknown>).error === 'object') {
+      body = {
+        ...(body as Record<string, unknown>),
+        error: normalizeApiError((body as Record<string, unknown>).error),
+      } as T;
     }
     return { status: res.status, ok: res.ok, body };
   } catch (err) {
