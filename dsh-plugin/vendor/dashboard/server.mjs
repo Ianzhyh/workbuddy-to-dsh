@@ -10,7 +10,7 @@ import { createServer } from 'node:http';
 import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import config, { bridgeEnv } from '../config.mjs';
+import config, { bridgeEnv, envSafetyReport } from '../config.mjs';
 import { waitDrain } from '../bridge/wait-drain.mjs';
 import { rotateLogIfNeeded } from '../lib/log-rotate.mjs';
 import {
@@ -3994,6 +3994,9 @@ function startConsoleServer() {
   server.listen(config.dashboard.port, config.dashboard.host, async () => {
     console.log(`WorkBuddy 控制台  ->  ${config.dashboard.url}`);
     console.log(`登录文件          ->  ${effectiveAuthFile()}`);
+    const envSafety = envSafetyReport();
+    if (envSafety.warning) console.warn(envSafety.warning);
+    console.log(envSafety.sources);
 
     // 地址以实际监听结果为准（.env 里的 DASHBOARD_PORT 已生效），不再由脚本猜端口
     if (config.dashboard.openBrowser) openBrowser(config.dashboard.url);

@@ -6,7 +6,7 @@
  * 因此两种启动方式的行为一致。
  */
 import { spawn } from 'node:child_process';
-import config, { bridgeEnv } from '../config.mjs';
+import config, { bridgeEnv, envSafetyReport } from '../config.mjs';
 import { effectiveAuthFile, readState } from '../lib/state.mjs';
 
 if (!config.paths.bridgeScript) {
@@ -27,6 +27,9 @@ const followUid = pinned && typeof state.authFileDesktopUid === 'string' ? state
 
 console.log(`WorkBuddy 桥  ->  ${config.bridge.url}/v1`);
 console.log(`登录文件      ->  ${authFile}${followAuthFile ? '（桌面换号时自动跟随）' : ''}`);
+const envSafety = envSafetyReport();
+if (envSafety.warning) console.warn(envSafety.warning);
+console.log(envSafety.sources);
 
 const child = spawn(process.execPath, [config.paths.bridgeScript], {
   cwd: config.paths.root,

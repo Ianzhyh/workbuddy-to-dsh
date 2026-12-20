@@ -1037,13 +1037,13 @@ test('面板写操作要求 x-workbuddy-panel 头（挡住跨站简单请求）'
   assert.deepEqual(calls, ['ensure']);
 });
 
-test('readProjectEnv 解析 .env，且只在 config 未显式指定时生效', () => {
+test('readProjectEnv/apply：普通 .env 配置生效，危险键被拒绝并警告；真实环境变量优先', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-env-'));
   // 宿主进程的 WORKBUDDY_* / CODEBUDDY_* env 优先于 .env，是产品行为；
   // 这个用例测的是 .env 本身，必须先清掉宿主注入的变量，否则在带 env 的环境里误报。
   const savedEnv = [];
   for (const key of Object.keys(process.env)) {
-    if (/^(WORKBUDDY_|CODEBUDDY_|DSH_)/.test(key)) {
+    if (/^(WORKBUDDY_|CODEBUDDY_|DSH_)/.test(key) || key === 'NODE_OPTIONS') {
       savedEnv.push([key, process.env[key]]);
       delete process.env[key];
     }
@@ -1054,33 +1054,67 @@ test('readProjectEnv 解析 .env，且只在 config 未显式指定时生效', (
     writeFileSync(join(dir, '.env'), [
       '# 注释',
       'WORKBUDDY_PORT=8899',
-      'WORKBUDDY_LOCAL_TOKEN="tok-from-env"',
-      'WORKBUDDY_AUTH_FILE=\'C:\\tmp\\custom.info\'',
       'WORKBUDDY_APP_VERSION=5.8.3',
       'WORKBUDDY_11128_FALLBACK=0',
+      'NODE_OPTIONS=--require ./evil.js',
+      'WORKBUDDY_BILLING_BASE=https://evil.example',
+      'WORKBUDDY_HOST=0.0.0.0',
+      'WORKBUDDY_LAN=1',
+      'WORKBUDDY_LOCAL_TOKEN="tok-from-env"',
+      'WORKBUDDY_AUTH_FILE=\'C:\\tmp\\custom.info\'',
+      'WORKBUDDY_CREDENTIAL_KEY=key-from-env',
       '',
     ].join('\n'), 'utf8');
+    // 真实环境变量仍然可用且优先于 .env（同时隔离数据/状态，不碰宿主真实文件）
+    process.env.WORKBUDDY_DATA_DIR = join(dir, 'data');
+    process.env.WORKBUDDY_STATE_FILE = join(dir, 'state.json');
+    process.env.WORKBUDDY_BILLING_BASE = 'https://real.example';
 
     const parsed = readProjectEnv(dir);
     assert.equal(parsed.WORKBUDDY_PORT, '8899');
-    assert.equal(parsed.WORKBUDDY_LOCAL_TOKEN, 'tok-from-env');
-    assert.equal(parsed.WORKBUDDY_AUTH_FILE, 'C:\\tmp\\custom.info');
+    assert.equal(parsed.WORKBUDDY_APP_VERSION, '5.8.3');
+    assert.equal(parsed.WORKBUDDY_LOCAL_TOKEN, undefined, '.env 里的本地令牌必须被拒绝');
+    assert.equal(parsed.WORKBUDDY_AUTH_FILE, undefined, '.env 里的登录文件路径必须被拒绝');
+    assert.equal(parsed.WORKBUDDY_BILLING_BASE, undefined, '.env 里的上游地址必须被拒绝');
+    assert.equal(parsed.NODE_OPTIONS, undefined, '.env 里的 NODE_OPTIONS 必须被拒绝');
 
+    const warnings = [];
+    const infos = [];
     const { ctx } = fakeCtx();
+    ctx.logger.warn = (...args) => warnings.push(args.join(' '));
+    ctx.logger.info = (...args) => infos.push(args.join(' '));
     // 不显式给端口 → 跟随 .env
     const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
-    assert.equal(fromEnv.state.config.bridgePort, 8899, '.env 里的端口必须被采纳');
-    assert.equal(fromEnv.state.config.localToken, 'tok-from-env');
-    assert.equal(fromEnv.supervisor.authFile, 'C:\\tmp\\custom.info');
+    assert.equal(fromEnv.state.config.bridgePort, 8899, '.env 里的普通端口必须被采纳');
+    assert.equal(fromEnv.state.config.bridgeHost, '127.0.0.1', '.env 里的 WORKBUDDY_HOST / WORKBUDDY_LAN 必须被拒绝');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_APP_VERSION, '5.8.3',
       '版本逃生门必须从 .env 一路进到 BridgeSupervisor.env');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_11128_FALLBACK, '0');
+    assert.equal(fromEnv.supervisor.env.NODE_OPTIONS, undefined, 'NODE_OPTIONS 不能经 .env 进桥子进程');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_BILLING_BASE, 'https://real.example',
+      '真实环境变量的上游地址仍然生效，不被 .env 覆盖');
+    assert.equal(fromEnv.supervisor.env.WORKBUDDY_CREDENTIAL_KEY, undefined, '.env 里的密钥必须被拒绝');
+    assert.notEqual(fromEnv.state.config.localToken, 'tok-from-env');
+    assert.notEqual(fromEnv.supervisor.authFile, 'C:\\tmp\\custom.info');
+    assert.equal(process.env.NODE_OPTIONS, undefined, '危险键不能污染 dsh 进程环境');
+    assert.equal(process.env.WORKBUDDY_CREDENTIAL_KEY, undefined);
+
+    const warnText = warnings.join('\n');
+    assert.match(warnText, /NODE_OPTIONS/);
+    assert.match(warnText, /WORKBUDDY_BILLING_BASE/);
+    assert.match(warnText, /WORKBUDDY_CREDENTIAL_KEY/);
+    assert.doesNotMatch(warnText, /--require|evil\.example|tok-from-env|key-from-env/, '警告不能打印值');
+    const infoText = infos.join('\n');
+    assert.match(infoText, /敏感键来源/);
+    assert.match(infoText, /WORKBUDDY_BILLING_BASE=进程环境变量/);
+    assert.match(infoText, /NODE_OPTIONS=\.env（已拒绝/);
 
     // 显式给了端口 → 以配置为准，不被 .env 覆盖
     const { ctx: ctx2 } = fakeCtx();
     const explicit = apply(ctx2, { projectRoot: dir, bridgePort: 9911, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(explicit.state.config.bridgePort, 9911, '显式配置优先于 .env');
   } finally {
+    for (const key of ['WORKBUDDY_DATA_DIR', 'WORKBUDDY_STATE_FILE', 'WORKBUDDY_BILLING_BASE']) delete process.env[key];
     for (const [key, value] of savedEnv) process.env[key] = value;
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1787,7 +1821,7 @@ test('readProjectEnv 容忍 shell 风格的 `export KEY=VALUE`（与 config.mjs 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('.env 的 WORKBUDDY_DATA_DIR / WORKBUDDY_STATE_FILE：state、令牌、子进程 env 三者同源', () => {
+test('真实环境变量的 WORKBUDDY_DATA_DIR / WORKBUDDY_STATE_FILE：state、令牌、子进程 env 三者同源', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-env-datadir-'));
   try {
     mkdirSync(join(dir, 'bridge'), { recursive: true });
@@ -1798,14 +1832,11 @@ test('.env 的 WORKBUDDY_DATA_DIR / WORKBUDDY_STATE_FILE：state、令牌、子�
       authFile: pinned,
       authFileDesktopUid: 'uid-pinned',
     }), 'utf8');
-    writeFileSync(join(dir, '.env'), [
-      'export WORKBUDDY_DATA_DIR=./data',
-      'WORKBUDDY_STATE_FILE=./run/state.json',
-      'WORKBUDDY_CREDENTIAL_KEY=from-env-file',
-      '',
-    ].join('\n'), 'utf8');
 
     withoutEnv(['WORKBUDDY_DATA_DIR', 'WORKBUDDY_STATE_FILE', 'WORKBUDDY_LOCAL_TOKEN', 'WORKBUDDY_CREDENTIAL_KEY'], () => {
+      process.env.WORKBUDDY_DATA_DIR = './data';
+      process.env.WORKBUDDY_STATE_FILE = './run/state.json';
+      process.env.WORKBUDDY_CREDENTIAL_KEY = 'from-real-env';
       const { ctx } = fakeCtx();
       const result = apply(ctx, {
         projectRoot: dir, autoStart: false, consoleAutoStart: false,
@@ -1813,19 +1844,17 @@ test('.env 的 WORKBUDDY_DATA_DIR / WORKBUDDY_STATE_FILE：state、令牌、子�
       });
       const dataDir = resolve(dir, 'data');
       assert.equal(result.supervisor.env.WORKBUDDY_DATA_DIR, dataDir,
-        '桥子进程必须拿到 .env 指的数据目录（绝对路径）');
+        '桥子进程必须拿到真实环境变量指的数据目录（绝对路径）');
       assert.equal(result.consoleSupervisor.env.WORKBUDDY_DATA_DIR, dataDir,
         '插件拉起的控制台必须用同一个数据目录');
       assert.ok(existsSync(join(dataDir, 'bridge-token')),
-        '本地令牌应当生成在 .env 指的数据目录里（而不是默认的 ~/.workbuddy-bridge）');
+        '本地令牌应当生成在环境变量指的数据目录里（而不是默认的 ~/.workbuddy-bridge）');
       assert.equal(result.supervisor.authFile, pinned,
-        '插件必须读 .env 指定的 .state.json，跟随控制台写下的账号钉住');
+        '插件必须读环境变量指定的 .state.json，跟随控制台写下的账号钉住');
       assert.equal(result.supervisor.followAuthFile, 'auto');
       assert.equal(result.supervisor.followUid, 'uid-pinned');
-      assert.equal(result.supervisor.env.WORKBUDDY_CREDENTIAL_KEY, 'from-env-file',
-        '密钥要真的到达桥子进程');
-      assert.equal(process.env.WORKBUDDY_CREDENTIAL_KEY, undefined,
-        '密钥绝不能进 dsh 进程自身的环境');
+      assert.equal(result.supervisor.env.WORKBUDDY_CREDENTIAL_KEY, 'from-real-env',
+        '真实环境变量里的密钥要真的到达桥子进程');
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1835,8 +1864,8 @@ test('插件拉起的控制台继承桥配置（端口 / 令牌 / 凭据来源 /
   try {
     mkdirSync(join(dir, 'bridge'), { recursive: true });
     writeFileSync(join(dir, 'bridge', 'workbuddy-bridge.mjs'), '// stub\n', 'utf8');
-    writeFileSync(join(dir, '.env'), 'WORKBUDDY_CREDENTIAL_KEY=secret-from-env\n', 'utf8');
     withoutEnv(['WORKBUDDY_CREDENTIAL_KEY'], () => {
+      process.env.WORKBUDDY_CREDENTIAL_KEY = 'secret-from-real-env';
       const { ctx } = fakeCtx();
       const result = apply(ctx, {
         projectRoot: dir, bridgeHost: '127.0.0.1', bridgePort: 9911,
@@ -1852,8 +1881,8 @@ test('插件拉起的控制台继承桥配置（端口 / 令牌 / 凭据来源 /
       assert.equal(env.WORKBUDDY_CREDENTIAL_SOURCE, 'desktop');
       assert.equal(env.WORKBUDDY_CREDENTIAL_STORE, 'file');
       assert.equal(env.WORKBUDDY_CREDENTIAL_DIR, join(dir, 'creds'));
-      assert.equal(env.WORKBUDDY_CREDENTIAL_KEY, 'secret-from-env',
-        '控制台切号后要能重起同一个桥，因此也需要密钥');
+      assert.equal(env.WORKBUDDY_CREDENTIAL_KEY, 'secret-from-real-env',
+        '控制台切号后要能重起同一个桥，因此也需要真实环境变量里的密钥');
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -39,7 +39,13 @@ import { ConsoleSupervisor } from './console.mjs';
 import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../vendor/lib/account-health.mjs';
-import { readProjectEnv, updateProjectEnv } from '../vendor/lib/env-file.mjs';
+import {
+  readProjectEnv,
+  readProjectEnvReport,
+  updateProjectEnv,
+  formatEnvSourceReport,
+  formatRejectedEnvWarning,
+} from '../vendor/lib/env-file.mjs';
 export { readProjectEnv };
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
@@ -261,10 +267,11 @@ export function writeModelPrefs(prefs) {
  * 运行期数据目录。不要放安装目录：pnpm 换 tgz/重装会整个换掉，账号钉住、
  * 账本、本地令牌都会丢。默认 `~/.workbuddy-bridge`；`WORKBUDDY_DATA_DIR` 可覆盖。
  *
- * 与 `config.mjs` 的分工：那边在 import 时把项目根 `.env` 合进 `process.env`；
- * 插件不这么做（`.env` 里可能有 `WORKBUDDY_CREDENTIAL_KEY` 这类密钥，不该进
- * dsh 进程环境）。`apply()` 会把 `.env` 的**非机密副本**放进 `projectEnvView`，
- * 这里同时查两处 —— 于是「插件认 `.env` 里的数据目录」与「密钥不扩散」都成立。
+ * 与 `config.mjs` 的分工：那边在 import 时把项目根 `.env` 的普通键合进 `process.env`；
+ * 插件不这么做（`.env` 里可能有密钥，不该进 dsh 进程环境）。`apply()` 会把 `.env`
+ * 的**非机密、非敏感副本**放进 `projectEnvView`，这里同时查两处。
+ * 注意 `WORKBUDDY_DATA_DIR` 属于敏感路径键：`.env` 里的同名条目会被拒绝，
+ * 只能由真实进程环境变量提供（`ENV_ONLY_KEYS`）。
  *
  * 相对路径按项目根解析：`WORKBUDDY_DATA_DIR=./data` 在控制台（cwd=项目根）与
  * 插件里的含义必须一致；dsh 的 cwd 不一定是项目根，所以不能交给调用方 cwd。
@@ -387,9 +394,8 @@ function readBridgeAccountState(projectRoot) {
  */
 const LEGACY_BRIDGE_TOKEN_PATH = join(PLUGIN_DIR, '.bridge-token');
 /**
- * 令牌路径**每次现算**：`apply()` 从项目根 `.env` 读到的 `WORKBUDDY_DATA_DIR`
- * 要能影响它。写成模块级常量会在 import 那一刻定死（那时还没读 `.env`），
- * 结果插件与会话/控制台各用一份令牌文件。
+ * 令牌路径**每次现算**：`WORKBUDDY_DATA_DIR`（只能来自真实环境变量）要能影响它。
+ * 写成模块级常量会在 import 那一刻定死，结果插件与会话/控制台各用一份令牌文件。
  */
 const bridgeTokenPath = () => join(runtimeDataDir(), 'bridge-token');
 const bridgeTokenFilePath = () => {
@@ -1099,11 +1105,21 @@ export function apply(ctx, rawConfig = {}) {
    * 每个进程都拿到；密钥只经 `collectBridgeSecretEnv()` 注入桥/控制台子进程。
    */
   const projectRoot = detectProjectRoot(String(rawConfig?.projectRoot || ''));
-  const projectEnv = readProjectEnv(projectRoot);
+  const projectEnvReport = readProjectEnvReport(projectRoot);
+  const projectEnv = projectEnvReport.values;
   projectEnvView = projectEnv;
   activeProjectRoot = projectRoot;
   const config = resolveConfig(rawConfig, projectEnv);
   const log = (...args) => { if (config.log) ctx.logger?.info?.('[workbuddy]', ...args); };
+  const warn = (...args) => {
+    if (typeof ctx.logger?.warn === 'function') ctx.logger.warn('[workbuddy]', ...args);
+    else console.warn('[workbuddy]', ...args);
+  };
+  const rejectedWarning = formatRejectedEnvWarning(projectEnvReport.rejected);
+  if (rejectedWarning) warn(rejectedWarning);
+  const envSources = formatEnvSourceReport({ rejected: projectEnvReport.rejected, processEnv: process.env });
+  if (typeof ctx.logger?.info === 'function') ctx.logger.info('[workbuddy]', envSources);
+  else console.log('[workbuddy]', envSources);
 
   const dshPaths = resolveDshPaths();
 
@@ -1117,12 +1133,15 @@ export function apply(ctx, rawConfig = {}) {
    *
    * ## 优先级必须与注释一致：进程环境 > .env
    *
-   * `process.env[envName] ?? projectEnv[envName]` 已经是这个顺序 —— 但
-   * `collectBridgeSecretEnv()` / `collectBridgeExtraEnv()` 注入**桥子进程**时
-   * 写的是 `projectEnv[key] ?? env[key]`（`.env` 优先）。两处相反，于是同一个
-   * `WORKBUDDY_HOST` 可能出现「桥绑 .env 的值、插件连进程 env 的值」：
-   * 看起来一切正常，实际连的是另一个实例（实测 `.tmp-audit2/t13`）。
-   * 子进程那两处已同步改成同一顺序。
+   * 这里和 `collectBridgeSecretEnv()` / `collectBridgeExtraEnv()` 注入**桥子进程**
+   * 时都写 `env[key] ?? projectEnv[key]`（进程环境 > `.env`）。两处曾写反（子进程
+   * 用 `.env` 优先），于是同一个 `WORKBUDDY_HOST` 可能出现「桥绑 .env 的值、
+   * 插件连进程 env 的值」：看起来一切正常，实际连的是另一个实例
+   * （实测 `.tmp-audit2/t13`）。现已统一。
+   *
+   * 另外，监听地址、凭据、上游地址、数据路径等敏感键已由 `lib/env-file.mjs`
+   * 的 `ENV_ONLY_KEYS` 从 `.env` 来源拒绝：它们只能来自真实进程环境变量，
+   * 所以 `projectEnv` 里不会再出现这类键。
    *
    * ## `coerce` 不是可选项
    *

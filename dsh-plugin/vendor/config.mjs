@@ -17,48 +17,46 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findWorkBuddyExe } from './lib/find-workbuddy.mjs';
 import { findDshRuntime } from './lib/find-dsh.mjs';
+import {
+  readEnvFile,
+  formatRejectedEnvWarning,
+  formatEnvSourceReport,
+} from './lib/env-file.mjs';
 
 /** 项目根目录。 */
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 
-// ── .env 加载（零依赖，不覆盖已存在的环境变量） ──────────────────────────
+// ── .env 加载（零依赖，不覆盖已存在的环境变量；敏感键只认真实环境变量） ──
 
+/**
+ * 加载 `.env` 到 `process.env`（普通键，真实环境变量优先）。
+ *
+ * 敏感/危险键（`NODE_OPTIONS`、代理/TLS、凭据、上游 base、监听地址、数据路径等）
+ * 由 `readEnvFile()` 过滤：只记录键名用于警告，绝不写入 `process.env`。
+ * 重复键以最后一条为准；真实进程环境变量始终优先。
+ */
 function loadDotEnv(file) {
-  if (!existsSync(file)) return;
-  /*
-   * 重复键：**以 `.env` 里最后一条为准**（dotenv / readProjectEnv / 用户追加一行的直觉），
-   * 但真实进程环境变量（外部显式设置）仍然优先，绝不被 `.env` 覆盖。
-   * 旧实现 `process.env[key] === undefined` 让 `.env` 内重复键变成**第一条**生效 ——
-   * 与控制台插件侧 readProjectEnv（最后一条生效）读出两个不同的端口/配置。
-   */
-  const fromFile = new Set();
-  for (const rawLine of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    // 容忍 shell 风格的 `export KEY=VALUE`：`.env` 与 shell 脚本写法相近，
-    // 用户从 README / 别处粘一行过来是常事。若不剥离 `export`，键名会变成
-    // "export KEY" —— 配置**静默失效**，且没有任何提示（最难排查的那类问题）。
-    const body = line.replace(/^export\s+/u, '');
-    const eq = body.indexOf('=');
-    if (eq <= 0) continue;
-    const key = body.slice(0, eq).trim();
-    let value = body.slice(eq + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"'))
-      || (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (fromFile.has(key)) {
-      process.env[key] = value;
-    } else if (process.env[key] === undefined) {
-      process.env[key] = value;
-      fromFile.add(key);
-    }
+  const parsed = readEnvFile(file);
+  for (const [key, value] of Object.entries(parsed.values)) {
+    if (process.env[key] === undefined) process.env[key] = value;
   }
+  return { file, rejected: parsed.rejected };
 }
 
-loadDotEnv(join(ROOT, '.env'));
+/** 启动时 `.env` 的加载结果（被拒绝的敏感键名等；不含值）。 */
+export const dotEnvReport = loadDotEnv(join(ROOT, '.env'));
+
+/**
+ * 敏感键来源摘要（启动时打印用；只列键名与来源，绝不包含值）。
+ * @param {NodeJS.ProcessEnv} [processEnv]
+ */
+export function envSafetyReport(processEnv = process.env) {
+  return {
+    rejected: [...dotEnvReport.rejected],
+    warning: formatRejectedEnvWarning(dotEnvReport.rejected),
+    sources: formatEnvSourceReport({ rejected: dotEnvReport.rejected, processEnv }),
+  };
+}
 
 const env = process.env;
 
