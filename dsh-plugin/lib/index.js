@@ -26,7 +26,7 @@
  */
 
 import {
-  existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync,
+  existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync, renameSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -292,6 +292,51 @@ function runtimeDataDir() {
   const explicit = lookupProjectEnv('WORKBUDDY_DATA_DIR');
   if (typeof explicit === 'string' && explicit.trim()) return resolveDataPath(explicit);
   return join(homedir(), '.workbuddy-bridge');
+}
+
+/**
+ * 上次成功积分缓存（跨进程重启）的落盘位置。
+ * 只存展示所需的 quota 值与取得时刻/账号，不含任何令牌；文件坏了当没有。
+ */
+function quotaCachePath() {
+  return join(runtimeDataDir(), 'quota-cache.json');
+}
+
+function readPersistedQuotaCache() {
+  try {
+    const raw = JSON.parse(readFileSync(quotaCachePath(), 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    const at = Number(raw.at);
+    const value = raw.value;
+    if (!Number.isFinite(at) || at <= 0 || !value || typeof value !== 'object') return null;
+    const account = typeof raw.account === 'string' && raw.account ? raw.account : null;
+    return { at, value, account };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedQuotaCache(cache) {
+  if (!cache || !cache.value || !Number.isFinite(cache.at) || cache.at <= 0) return;
+  const file = quotaCachePath();
+  let tmp = '';
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    writeFileSync(tmp, JSON.stringify({
+      version: 1,
+      at: cache.at,
+      value: cache.value,
+      account: cache.account || null,
+    }), 'utf8');
+    renameSync(tmp, file);
+  } catch {
+    if (tmp) { try { unlinkSync(tmp); } catch { /* 清临时文件失败不影响 */ } }
+  }
+}
+
+function clearPersistedQuotaCache() {
+  try { unlinkSync(quotaCachePath()); } catch { /* 文件本来就不存在等 */ }
 }
 
 /**
@@ -1341,7 +1386,12 @@ export function apply(ctx, rawConfig = {}) {
     readyPromise: null,
     lastEnsure: null,
     lastConsoleEnsure: null,
-    quotaCache: { at: 0, value: null, error: '', account: null },
+    quotaCache: (() => {
+      const persisted = readPersistedQuotaCache();
+      return persisted
+        ? { at: persisted.at, value: persisted.value, error: '', account: persisted.account, persisted: true }
+        : { at: 0, value: null, error: '', account: null };
+    })(),
     checkinCache: { at: 0, value: null, error: '', account: null, day: '' },
     checkinInflight: null,
     bridgeAccount: null,
@@ -1804,11 +1854,18 @@ export function apply(ctx, rawConfig = {}) {
     if (state.bridgeAccount === null) {
       // 首次观察到身份：只记录，不清缓存（缓存可能本来就是空的）
       state.bridgeAccount = account;
+      // 从磁盘恢复的积分缓存可能属于别的账号：首屏不能把旧账号积分挂到新账号头上。
+      if (state.quotaCache.value && state.quotaCache.account && state.quotaCache.account !== account) {
+        log('持久化积分缓存属于另一个账号：作废');
+        state.quotaCache = { at: 0, value: null, error: '', account: null };
+        clearPersistedQuotaCache();
+      }
       return { changed: false, account };
     }
     if (state.bridgeAccount !== account) {
       log(`桥的登录账号已变化（${state.bridgeAccount} → ${account}）：作废积分/签到缓存`);
       state.quotaCache = { at: 0, value: null, error: '', account: null };
+      clearPersistedQuotaCache();
       state.checkinCache = { at: 0, value: null, error: '', account: null, day: '' };
       // 模型目录也属于"账号视角"的数据（不同账号可见模型可能不同）。
       // 只作废并通知选择器；让 listModels 在 UI 需要时再取，避免在探测路径里
@@ -2092,11 +2149,20 @@ export function apply(ctx, rawConfig = {}) {
         const quotaAccount = value && typeof value.account === 'string' ? value.account : '';
         if (quotaAccount && account && quotaAccount !== account) return;
         if (state.bridgeAccount === account) {
-          state.quotaCache = { at: Date.now(), value, error: '', account: quotaAccount || account };
+          const next = { at: Date.now(), value, error: '', account: quotaAccount || account };
+          state.quotaCache = next;
+          writePersistedQuotaCache(next);
         }
       } catch (error) {
         if (state.bridgeAccount === account) {
-          state.quotaCache = { ...state.quotaCache, at: Date.now(), error: String(error?.message || error), account };
+          const prev = state.quotaCache;
+          state.quotaCache = {
+            ...prev,
+            at: prev.value ? prev.at : Date.now(),
+            error: String(error?.message || error),
+            account: account || prev.account,
+            persisted: false,
+          };
         }
       } finally {
         bgQuotaInflight = null;
@@ -2147,15 +2213,17 @@ export function apply(ctx, rawConfig = {}) {
     let quotaValue = state.quotaCache.value;
     let quotaError = state.quotaCache.error;
     const staleQuota = state.quotaCache.value && state.quotaCache.account !== state.bridgeAccount;
+    const persistedQuota = state.quotaCache.persisted === true;
     const expiredQuota = Boolean(state.quotaCache.value) && !staleQuota
       && Date.now() - state.quotaCache.at > QUOTA_TTL_MS;
     const wantQuota = quota
       || !state.quotaCache.value
       || staleQuota
-      || expiredQuota;
+      || expiredQuota
+      || persistedQuota;
     if (probe.state === 'running' && wantQuota) {
       const coldQuota = !state.quotaCache.value;
-      if ((expiredQuota || coldQuota) && !quota && !staleQuota) {
+      if ((expiredQuota || coldQuota || persistedQuota) && !quota && !staleQuota) {
         /*
          * 同账号 TTL 过期：stale-while-revalidate。先返回手里的旧值（带 quotaAt 给界面
          * 标注更新时间），后台去取新值，下一次轮询拿到；不再每 120 秒把 status 拖慢
@@ -2187,20 +2255,30 @@ export function apply(ctx, rawConfig = {}) {
             quotaValue = null;
             quotaError = '积分属于另一个账号，正在重新读取';
             state.quotaCache = { at: 0, value: null, error: quotaError, account: null };
+            clearPersistedQuotaCache();
           } else if (state.bridgeAccount === reconciliation.account) {
             // 身份没再变才入缓存（避免"取的是新账号、标记却是旧账号"的错位）
-            state.quotaCache = {
+            const next = {
               at: Date.now(),
               value: quotaValue,
               error: '',
               account: quotaAccount || reconciliation.account,
             };
+            state.quotaCache = next;
+            writePersistedQuotaCache(next);
             quotaError = '';
           }
         } catch (error) {
           quotaError = String(error?.message || error);
           if (state.bridgeAccount === reconciliation.account) {
-            state.quotaCache = { ...state.quotaCache, at: Date.now(), error: quotaError, account: reconciliation.account };
+            const prev = state.quotaCache;
+            state.quotaCache = {
+              ...prev,
+              at: prev.value ? prev.at : Date.now(),
+              error: quotaError,
+              account: reconciliation.account,
+              persisted: false,
+            };
           }
         }
       }
@@ -2492,7 +2570,8 @@ export function apply(ctx, rawConfig = {}) {
    * 没有它，面板在领取后最长 120 秒还显示旧余额（与换号 bug 同源的缓存一致性缺口）。
    */
   function invalidateUpstreamCaches() {
-    state.quotaCache = { ...state.quotaCache, at: 0, value: null };
+    state.quotaCache = { ...state.quotaCache, at: 0, value: null, persisted: false };
+    clearPersistedQuotaCache();
     state.checkinCache = { ...state.checkinCache, at: 0, value: null };
   }
 

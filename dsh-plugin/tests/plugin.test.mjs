@@ -498,6 +498,91 @@ test('冷启动 status：首次快照不等待慢积分上游；后台预热复�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('积分缓存持久化：重启后首屏先显示上次缓存并标注时间，后台预热完成后自动补刷', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-quota-persist-'));
+  const prevDataDir = process.env.WORKBUDDY_DATA_DIR;
+  process.env.WORKBUDDY_DATA_DIR = dir;
+  const makePlugin = (account) => {
+    const { ctx } = fakeCtx();
+    const result = apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false, routes: false,
+    });
+    result.supervisor.probe = async () => ({ state: 'running', health: { auth: { userId: account } } });
+    result.consoleSupervisor.probe = async () => ({ state: 'stopped' });
+    result.adapter.catalogCache = { at: Date.now(), models: [{ id: 'm-persist' }] };
+    result.client.requests = async () => ({ requests: [] });
+    result.client.checkin = async () => ({ ok: true, status: {}, auto: { auto: false } });
+    return result;
+  };
+  try {
+    // ── 第一次进程：拿到积分并落盘
+    const first = makePlugin('u-persist');
+    first.client.quota = async () => ({ ok: true, total: 111, packages: [], account: 'u-persist' });
+    const snap1 = await first.snapshot({});
+    assert.equal(snap1.quota?.total, 111);
+    const cachedAt = snap1.quotaAt;
+    assert.ok(cachedAt, '首次成功取到积分必须有 quotaAt 时间');
+    const persistFile = join(dir, 'quota-cache.json');
+    assert.ok(existsSync(persistFile), '积分缓存必须落盘到数据目录');
+    const saved = JSON.parse(readFileSync(persistFile, 'utf8'));
+    assert.equal(saved.value?.total, 111);
+    assert.equal(saved.account, 'u-persist');
+
+    // ── 模拟重启（新插件实例、同数据目录）：首屏立刻返回旧缓存并保留时间戳
+    const second = makePlugin('u-persist');
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let quotaCalls = 0;
+    second.client.quota = async () => {
+      quotaCalls += 1;
+      await gate;
+      return { ok: true, total: 222, packages: [], account: 'u-persist' };
+    };
+    const t0 = performance.now();
+    const snap2 = await second.snapshot({});
+    const firstMs = performance.now() - t0;
+    assert.ok(firstMs < 300, `有持久化缓存时首屏不能等慢上游（实际 ${Math.round(firstMs)}ms）`);
+    assert.equal(snap2.quota?.total, 111, '首屏先显示上次持久化的积分');
+    assert.equal(snap2.quotaAt, cachedAt, '首屏必须保留上次成功取分的 quotaAt 供界面标注时间');
+    assert.equal(quotaCalls, 1, '首屏同时应在后台发起补刷');
+
+    // ── 预热/后台刷新完成：下一次快照自动拿到新值，并更新落盘与时间戳
+    release();
+    await new Promise((r) => setTimeout(r, 40));
+    const snap3 = await second.snapshot({});
+    assert.equal(snap3.quota?.total, 222, '后台预热完成后应自动补刷新积分');
+    assert.notEqual(snap3.quotaAt, cachedAt, '补刷成功后 quotaAt 必须更新');
+    assert.equal(quotaCalls, 1, '预热结果必须复用，不能重复打上游');
+    const savedAfter = JSON.parse(readFileSync(persistFile, 'utf8'));
+    assert.equal(savedAfter.value?.total, 222, '补刷结果要写回持久化文件');
+    assert.equal(savedAfter.account, 'u-persist');
+
+    // ── 损坏的缓存文件不能让插件启动/快照报错
+    writeFileSync(persistFile, '{bad json');
+    const third = makePlugin('u-persist');
+    third.client.quota = async () => ({ ok: true, total: 333, packages: [], account: 'u-persist' });
+    const snap4 = await third.snapshot({});
+    assert.equal(snap4.quota?.total, 333, '坏缓存文件应被忽略并正常重新取分');
+
+    // ── 账号不匹配的持久化缓存不能显示给新账号
+    writeFileSync(persistFile, JSON.stringify({
+      at: Date.now() - 10_000,
+      value: { ok: true, total: 111, packages: [], account: 'account-A' },
+      account: 'account-A',
+    }));
+    const fourth = makePlugin('account-B');
+    fourth.client.quota = async () => ({ ok: true, total: 444, packages: [], account: 'account-B' });
+    const snap5 = await fourth.snapshot({});
+    assert.equal(snap5.quota?.total, 444, '持久化缓存属于其它账号时不能显示旧账号积分');
+    assert.equal(snap5.quotaAccount, 'account-B');
+  } finally {
+    if (prevDataDir === undefined) delete process.env.WORKBUDDY_DATA_DIR;
+    else process.env.WORKBUDDY_DATA_DIR = prevDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('web-search 就绪度必须核对真实令牌（回归：localToken 被同名变量遮蔽）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-search-status-'));
   try {
