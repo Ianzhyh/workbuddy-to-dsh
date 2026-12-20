@@ -17,6 +17,12 @@
 
 只支持最近 2 个 minor 版本。
 
+## [Unreleased]
+
+### Fixed
+
+- **CI 回归修复**：插件冷启动快照的有界等待定时器不再 `unref()`，修复 Node 22 下纯等待进程事件循环提前退出导致首个快照悬空（整文件后续用例被取消）；`find-workbuddy` 注册表信号路径解析接受 POSIX 绝对路径与 UNC，修复 Linux/macOS 上两条 `versions\` 布局用例失败。
+
 ## [1.27.0] - 2026-12-20
 
 ### Added
@@ -39,9 +45,15 @@
   - 账号池候选排序 `rankPoolCandidates`（`lib/failover.mjs`，桥内直接复用）：可用性 → 3 天内临期积分（更早到期 → 数量多）→ 总余额（`total<0` 不限量最高）→ 更晚过期 → 手动顺序；`fetchQuota` 每次成功读余额都会更新内存快照（不落盘），`/v1/quota/all` 一刷即可让池内排序生效。
   - 凭据后台续期参数可配：新增 `WORKBUDDY_RENEW_LEAD_MS` / `WORKBUDDY_RENEW_MAX_LEAD_MS`（默认均 10 分钟保持旧行为，可把上限调至 5 天等值）；`/health.renewal` 暴露 `enabled/lastTickAt/lastAttemptAt/lastSuccessAt/nextAttemptAt/failures/lastErrorKind/checked/refreshed/leadMs/maxLeadMs`（不含令牌），控制台令牌卡与诊断报告同步展示。
   - 11128 全降级失败时新增 `X-WorkBuddy-11128-Clue` 响应头：只含固定词表命中次数 + 字段 + 行号（如 `hits=2;message[2].content@1:2`），不输出任何正文，可安全贴进公开 issue。
+- **模型上下文 / 输出预算按模型共享（`lib/model-prefs.mjs`）**：桥 `/v1/models` 与一键接入统一使用生效预算（默认取最高：模型上限 / 官方输出上限；Claude 接入补 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`）；dsh 插件监听偏好文件变化自动重读；控制台「可用模型」详情可按模型编辑输入/输出预算（滑块松手吸附保存），并新增批量预算栏（套用/恢复最高）与「仅自定义预算」筛选；偏好读取按文件指纹缓存，批量更新一次读一次写、写入即失效。
+- **更新包完整性与续传**：发布资产旁生成并校验 `<asset>.sha256`（打包与发布门禁接入；下载返回 200 必须校验、不匹配拒绝；老版本资产缺 sidecar 仅警告并标注 `checksumVerified=false`，新版本缺 sidecar 直接报错）；下载校验 `Content-Length`、拒绝半包；curl 自动断点续传；跨进程下载缓存文件锁（URL/版本隔离、TTL 清理、坏包不复用、锁带启动标识与心跳、60s 过期回收）。
+- **`.env` 只读自检（`tools/doctor.mjs --env`）**：列出 `.env` 各键的分类与来源、给出迁移命令与退出码，不改任何配置。
+- **密钥获取识别 5.12.3+ 安装布局（PR #41）**：`lib/atrest.mjs` 与桥探测支持 `WorkBuddy-app.exe` 与 `versions\<版本>\` 布局（launcher + Electron 主程序），修复用 launcher 取密钥时输出 `activation-log` 文本而非 JSON 导致的 `Unexpected token`。
 
 ### Changed
 
+- **插件积分与签到**：冷启动桥就绪即后台预热积分，首次 `/workbuddy/status` 最多等 80ms 预热、慢上游在后台继续（670ms→163ms 单测口径）；积分缓存跨重启持久化（首屏先展示上次积分及时间，后台自动补刷），超 24 小时不再展示旧值并重新取分；卸载时清理定时器（`stopCleanup`）；`/api/checkin` 普通 GET 改为只读缓存，显式 `refresh` 或 POST 才触上游。
+- **账号池排序补强**：`rankPoolCandidates` 增加同区兜底过滤，随机属性测试钉死不选自己/不选过期/不选隐藏/不跨区等不变量；补 402 积分不足同请求透明换号 e2e。
 - **性能：热点路径去重复阻塞（同机前后实测，详见 `docs/perf-audit-2026-12-19.md`）**：
   - `selfUpdateCapability()` 缓存默认路径的 `git --version` 探测（`.git` 存在性仍现查；注入 `run` 不走缓存），函数级 **39.42 ms → 0.01 ms（≈3900×）**；`/api/upstream-commits`、`/api/upstream-commits/update/status` 不再每请求同步起 git 子进程。
   - 桥 `readQuotaHistory()` 按文件指纹（路径 + 字节数 + mtimeMs）缓存已解析的积分快照行，外部改写/追加/删除即失效；4000 行基准 `/v1/quota` 中位 **75.03 → 49.27 ms**，契约仍是完整 7 天历史。
@@ -61,8 +73,16 @@
     - 导入盘点摘要跨进程落盘（新增 `scan-cache.mjs`；原子写 + mtime/size 校验；导入模块 14→15 个）：新控制台进程首调 `/api/import` **8905 → 99–204 ms（≈40–90×）**，不再让「对话导入」区块卡骨架 8 秒；原有热扫描路径不变。
     - 真实页面首屏（无头 Chromium + CDP）：首批接口 TTFB **1030–1583 → 2–20 ms**，`load` **1.3–1.6 → 0.08–0.39 s**，可见骨架屏清空 **2.1–2.6 s → 0.36–0.90 s**（闲置退出后冷进程由 ≥8–10s 降到 ~0.9s）。整页 300× 不成立（解析/上游往返下限），瓶颈接口 40–500×；详见 `docs/perf-audit-2026-12-19.md` §6。
 
+### Security
+
+- **跨站请求防护补强**：浏览器跨站简单 GET（`Sec-Fetch-Site: cross-site`）访问 `/api/*` 一律 403，堵住无 Origin 也能触发 `/api/checkin*` 等上游副作用的路径；浏览器形态的 `/api/*` 写操作继续强制 `x-workbuddy-panel` 头（方案 B），静态资源与 CLI 调用不受影响。
+- **`.env` 配置分类**：敏感键（令牌/密钥类）只认真实环境变量，写进 `.env` 会被拒绝并提示迁移命令；危险键拒绝加载；`WORKBUDDY_LAN` / 本地令牌等用户配置可从 `.env` 生效，但启动时打印来源提示（不打印值）。
+
 ### Fixed
 
+- **控制台白屏修复**：上游/接口返回对象形态错误时归一化为可读文本，避免 React #31（对象不能作为子节点）整页白屏。
+- **上游更新检测与托盘**：更新提示显示真实落后提交数与列表（最多 10 条，超出截断）；本地已包含上游最新提交时自动推进检测基准，不再误报有更新；检测增加重试与 git 兜底、错误文案改为可读提示，结果改为持久显示。
+- **DSH Desktop 0.3 识别**：`lib/find-dsh.mjs` 识别 app.asar 打包布局，消除 profile bundles 误报。
 - **刷新失败留痕与「一次性 RT」竞态加固（workbuddy-manager #515/#516 对照）**：刷新日志带 `rt_fp12`（refresh token sha256 前 12 位，不落明文）；桌面/插件/保险箱刷新遇 12153/401/403 时先回读登录文件、桥续期缓存、插件凭据库与保险箱，若另一进程已轮换出更新凭据则采纳重试，不把旧令牌失败误记为吊销；已 `credential-rejected` 的同一凭据不再反复打刷新端点；前台 `refreshAuth` 与保险箱 `refreshPoolCredential` 对同 uid 共用正在进行的刷新结果；桌面端 12153 期间登录文件被官方客户端更新时同请求采纳新凭据继续。
 - **`.env` 安全分类补全**：`WORKBUDDY_TURING_SDK_DIR` 列入仅真实环境变量（可加载原生模块），`WORKBUDDY_DEVICE_TOKEN_FILE` 列入敏感配置（来自 `.env` 会警告来源）。
 - **旧 UI 测试债统一迁移到 React 控制台，并修掉迁移中暴露的真实产品缺陷**：`test:ui` 原有 28 个改版前失败用例（旧 DOM/旧全局函数/旧规格）迁移为当前 React DOM 与当前行为验收，不删断言、不跳过。迁移过程中按真实断言守住并修复：
@@ -75,8 +95,9 @@
 ### Tests
 
 - 新增 `bridge/turing-device.test.mjs` 9 例（注册表解析 / versions 布局发现 / 显式目录与 variant 校验 / token 文件 / 子进程单飞缓存刷新 / 测试上下文关闭）与 `bridge/bridge.test.mjs` 设备令牌、12153 回读磁盘、刷新留痕用例；`lib/self-update.test.mjs` 新增 5 例 `preserveLocal`；新增 UI 回归 `tools/dev/test-upstream-preserve-local.mjs`。
-- 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`dsh-plugin/tests/import-scan-cache.test.mjs`（摘要落盘/读回/已删文件过滤）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
-- 本轮门禁：vendor:check / check:pack / check:types / lint 通过，test:lib 346、test:bridge 450、verify:standalone、verify:github 通过；test:plugin 在**当前工作区**因本机环境变量（`WORKBUDDY_APP_VERSION`）与工作区 `.env`+运行中桥出现 2 个既有环境相关失败，干净工作树/清掉该变量后对应通过（详见性能记录 §3）。
+- 新增 `bridge/quota-history-cache.test.mjs`（外部改写/删除/重建失效）、`bridge/credit-sampling.test.mjs`、`bridge/model-budget-prefs.test.mjs`、`dsh-plugin/tests/import-scan-cache.test.mjs`（摘要落盘/读回/已删文件过滤）、`dsh-plugin/tests/overview-quota.test.mjs`、`dsh-plugin/tests/import-index-cache.test.mjs`、`dsh-plugin/tests/import-pairing.test.mjs`（重复 callId 游标/队列语义）、`dsh-plugin/tests/status-quota.test.mjs`、`dsh-plugin/tests/checkin-cache.test.mjs`、`dsh-plugin/tests/restart-console.test.mjs`（真实 git + HTTP 健康检查失败自动回滚）、`lib/model-prefs.test.mjs`、`lib/env-doctor.test.mjs`、`lib/release-checksum.test.mjs`、`lib/upstream-watch.test.mjs`、`lib/find-dsh.test.mjs`（DSH 0.3 app.asar 布局）；`lib/self-update.test.mjs` 增探测缓存与注入不走缓存用例；`bridge/bridge.test.mjs` 增「同 assistant 重复 callId 队列配对」「OpenAI 流式长工具名逐段还原」2 例。`vendor/` 已同步（`bridge`、`events.mjs` 等镜像）。
+- `test:plugin` 解除对宿主 env 与本地 8790 真桥的隐式依赖，任意环境可复现；解除 `limit-anchors` 跳过并同步当前倒计时规格。新增零依赖开发工具：四项基准 `tools/dev/bench.mjs`、死代码扫描器 `tools/dev/dead-code.mjs`、发版演练与 `release:checksum` sidecar 门禁；删除 21 个无引用开发脚本、9 个无引用导出与重复实现（`busy.mjs`、`readProjectEnv`，共 -726 行）；`web:build` 构建后自动同步 vendor，积分快照裁剪合并为共享 `quota-view.mjs`。
+- 发版门禁通过：vendor:check / check:pack / check:types / lint / test:lib 395、test:bridge 471、test:plugin 490（489 通过 / 1 跳过：需本机 DSH 外部环境的用例）、test:ui 45/45、panel:check、verify:standalone、verify:github、release:drill 全部通过；`verify-release.mjs v1.27.0 --refresh` 通过。
 
 ## [1.26.1] - 2026-12-19
 
