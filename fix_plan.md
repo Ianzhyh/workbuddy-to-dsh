@@ -255,3 +255,15 @@
   - 截图文件（均在 `.tmp-bench/`）：`ui-round5-{overview,accounts,settings,checkin}-{normal,upstream-error,empty,unreachable}.png`，共 16 张。
   - 重点引用：正常总览 `ui-round5-overview-normal.png`（KPI/账号/套餐/积分等完整渲染）、上游错误账号页 `ui-round5-accounts-upstream-error.png`（账号空态“未找到账号快照” + 用量上限红条“上游返回 HTTP 502…”）、正常设置页 `ui-round5-settings-normal.png`（上游更新/开机自启动两块）、上游不可达签到页 `ui-round5-checkin-unreachable.png`（签到与账号签到均显示 `Failed to fetch`，页面完整无白屏）。
   - 结论：当前 React 控制台四关键页在正常与三类异常态下渲染健康；旧 `test:ui` 28 项失败属于改版后未迁移的历史测试债，未发现新的页面崩溃/白屏 bug。 | ⚠️ 部分完成（panel:check 全绿/截图 16/16；旧 test:ui 14/42，28 项过期测试债如实记录） |
+
+### 3. 9 个 skipped 审计与处理
+
+用 `node --test --test-reporter=tap dsh-plugin/tests/*.test.mjs` 列名，9 个 skip 全部来自两处：
+
+| 来源 | 数量 | 原因/触发条件 | 审计结论与处理 |
+|---|---|---|---|
+| `dsh-plugin/tests/limit-anchors.test.mjs` | 8（client bundle 导出 1 + 锚点算法 5 + 倒计时文案 2） | 旧 `loadExports()` 直接 `require('../lib/client.js')`；该文件是 dsh 懒加载 CJS bundle，加载时必须先有 `window.__ModuleLoader__.load`，于是抛 `Cannot read properties of undefined (reading 'load')`，`T = test.skip` 把整组静默跳过 | **不是合理外部依赖，属于能修没修，且真的藏了漂移**。改为按真实宿主约定：vm 沙箱提供 `window.__ModuleLoader__` 捕获 factory，再用最小 React 桩取 `module.exports`；取消跳过后立刻暴露 5 个旧断言过期（旧测试仍用已删除的锚点 Map API `{raw,at,now,anchors}`；`fmtCountdown` 早已改为“2 分钟内显示秒”），对应当前规格 `c4f9392`（README 535 行明确“倒计时就是恢复时间−现在，锚点算法已删除”）与 `client.js:3752` 现状，已把 8 条用例改写为当前接口/文案规格（不掩盖旧接口），全部真实执行通过。 |
+| `dsh-plugin/tests/workbuddy-import-flow.test.mjs`（`importSessions：真实布局…可被 DSH 原生后端发现并完整读回`） | 1 | 需要本机安装 DSH：环境变量 `DSH_NODE_EXECUTABLE`（Electron 可执行文件，且 `ELECTRON_RUN_AS_NODE=1`）+ `DSH_INSTALL_DIR`（其 `@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js` 或 `app.asar` 存在）；当前机器未设置这两个变量，条件不满足主动 `t.skip` | **合理的外部条件跳过**，缺的是本机 DSH 应用安装与上述两个环境变量；同文件其余纯导入器用例全部运行通过，未把失败藏成 skip。 |
+
+- 审计后 `npm run test:plugin`：**484 通过 / 0 失败 / 1 跳过**（总 485；原先 476 通过 / 0 失败 / 9 跳过）。`restart-console.test.mjs` 两条端到端回滚用例在 git 可用时正常执行，不在 skip 里。
+- 额外发现并记录：这 8 条被 skip 的用例此前若真跑会红，但红因是**测试过期**（锚点 Map 接口删除、倒计时改秒级），不是产品回归；已按当前 README/源码规格更新。 | ✅ 完成 |
