@@ -39,6 +39,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { parseChecksumFile } from '../../dsh-plugin/lib/release-update.mjs';
+import { decideMissingSidecar } from './release-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -81,8 +82,10 @@ const bad = (s) => { console.error('✗ ' + s); failures += 1; };
  * （`gh release create` 每次都成）。只留直连的话，这个工具会因为网络而随机失败。
  */
 async function download(directUrl, dest, { owner, repo, tag: tg, asset: name }) {
+  let directStatus = 0;
   try {
     const res = await fetch(directUrl, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
+    directStatus = res.status;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
   } catch (err) {
@@ -90,7 +93,13 @@ async function download(directUrl, dest, { owner, repo, tag: tg, asset: name }) 
   }
   const r = spawnSync('gh', ['release', 'download', tg, '--repo', `${owner}/${repo}`, '--pattern', name, '--dir', CACHE, '--clobber'], { stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.status !== 0) {
-    throw new Error(`直连与 gh 都失败：gh exit=${r.status} ${String(r.stderr || '').slice(0, 200)}`);
+    const stderr = String(r.stderr || '');
+    const err = new Error(`直连与 gh 都失败：gh exit=${r.status} ${stderr.slice(0, 200)}`);
+    // 明确“该资产不存在”才能走老版本兼容；网络故障/gh 不可用必须失败。
+    if (directStatus === 404 || /not found|could not find|no assets match|no asset|不存在/i.test(stderr)) {
+      err.notFound = true;
+    }
+    throw err;
   }
   const viaGh = join(CACHE, name);
   if (!existsSync(viaGh)) throw new Error(`gh 报告成功但没找到文件：${viaGh}`);
@@ -172,8 +181,9 @@ if (!existsSync(localPath)) {
 
 // ── 2b. Release 必须附带 <asset>.sha256，且校验值与产物一致 ──────────────
 /*
- * 客户端会优先校验这个 sidecar；缺失时虽然按旧包放行，但新版本发版必须带上，
- * 否则用户拿到的包等于没有完整性校验。这里对「已发布」状态做硬性检查。
+ * 客户端会优先校验这个 sidecar；新版本发版必须带上，否则用户拿到的包等于没有
+ * 完整性校验。但已发布的老资产（<= v1.26.1，校验文件机制上线前）确实没有 sidecar：
+ * 明确 404 按老版本兼容仅警告放行；新版本缺少 sidecar 或读取失败都必须报错。
  */
 {
   const sidecarName = `${asset}.sha256`;
@@ -195,7 +205,14 @@ if (!existsSync(localPath)) {
       ok(`Release 附带 ${sidecarName} 且 SHA256 与产物一致`);
     }
   } catch (err) {
-    bad(`Release 缺少或无法读取 ${sidecarName} —— 新版本必须上传校验值（${err.message}）`);
+    const notFound = err?.notFound === true || err?.status === 404 || /HTTP 404\b/.test(String(err?.message || ''));
+    if (notFound) {
+      const decision = decideMissingSidecar(version, sidecarName);
+      if (decision.allowed) console.warn(`⚠ ${decision.message}`);
+      else bad(decision.message);
+    } else {
+      bad(`无法读取 Release 的 ${sidecarName}（不是明确的“资产不存在”，不能按老版本放行）：${err.message}`);
+    }
   }
 }
 
