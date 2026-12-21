@@ -337,6 +337,58 @@ test('重新登录后旧红标作废：12153 记 credential-rejected → 更晚�
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });
 
+test('刷新已判吊销 + 网关 HTML 401：单请求透明换号仍救回（提升 session_dead，issue #43）', { timeout: 90_000 }, async () => {
+  /*
+   * 刷新跳已返回 401/12153（记入 credentialRevokedIdentities），随后聊天被网关边缘
+   * 返回 HTML 401。旧逻辑把它当 gateway_auth（不在 SWITCH_WORTHY）直接放弃换号。
+   * 修后：gateway_auth 对已吊销身份提升为 session_dead → 同请求换到 a2 成功。
+   */
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-revoked-html-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '401-html', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    const r = await chat(bridge.baseUrl);
+    const bodyText = await r.text();
+    assert.equal(r.status, 200, `刷新吊销后的网关 HTML 401 应提升 session_dead 并在同请求换号成功；实际 ${r.status}: ${bodyText.slice(0, 300)}\n${bridge.out().slice(-1200)}`);
+    assert.deepEqual(upstream.chatSeen.map((x) => x.who).slice(0, 2), ['a1', 'a2'], '先打 a1，确认吊销后应换到同区 a2');
+    assert.equal(r.headers.get('x-workbuddy-failover'), '2', '换号后响应头应如实写尝试次数（含首次）');
+    const hs = await healthStoreOf(bridge.baseUrl);
+    const a1 = hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a1.uid));
+    assert.equal(a1?.outcome, 'credential-rejected', `已吊销账号不能被写成瞬时 gateway-auth：${JSON.stringify(a1)}`);
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('刷新已判吊销 + 网关 HTML 401：手动账号探测 kind/outcome 必须是 session_dead / credential-rejected（issue #43）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-probe-revoked-html-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '401-html', a2: 'ok', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, { WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3', WORKBUDDY_FAILOVER_GAP_MS: '10', WORKBUDDY_AUTH_FILE: accounts.a1.file, WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0' });
+  const bridge = await startBridge(home, env);
+  try {
+    // 让桥先取一次目录，再显式确认收费探测 a1（与已有逐账号探测用例同路径）
+    await fetch(bridge.baseUrl + '/v1/models?all=1', { headers: authHdr, signal: AbortSignal.timeout(8000) }).catch(() => null);
+    await sleep(150);
+    const r = await fetch(bridge.baseUrl + '/v1/accounts/health', {
+      method: 'POST', headers: { ...authHdr, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'probe', uid: accounts.a1.uid, model: 'deepseek-v4.1-flash', confirmCharged: true, inputTokens: 1000 }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const b = await r.json();
+    assert.equal(b.ok, false);
+    assert.equal(b.kind, 'session_dead', `手动探测必须提升为 session_dead 而不是 gateway_auth：${JSON.stringify(b)}`);
+    assert.equal(b.outcome, 'credential-rejected', `outcome 必须是 credential-rejected：${JSON.stringify(b)}`);
+    const hs = await healthStoreOf(bridge.baseUrl);
+    const a1 = hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a1.uid));
+    assert.equal(a1?.outcome, 'credential-rejected', `健康记录不能被 gateway-auth 覆盖：${JSON.stringify(a1)}`);
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
 test('旧快照不误清：同账号旧签发时间的快照重写文件，不会清掉新凭据下的吊销结论', { timeout: 90_000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'wb-pool-oldsnap-'));
   const accounts = writeAccounts(home);

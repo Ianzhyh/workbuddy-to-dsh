@@ -7946,6 +7946,106 @@ test('桥：钉在旧目录、跟随到新目录的账号，存档也必须带�
 });
 
 /**
+ * issue #44：启动时共享目录没有登录文件（桌面端刚退出登录）→ 只能选到旧目录
+ * CodeBuddyExtension 的过期副本；随后桌面端重新登录把新文件写回共享目录。
+ * 桥必须能自动切回共享目录，不能永久锁死在旧副本上报 12153。
+ */
+test('桥：启动时共享目录为空落到旧目录副本 → 桌面端重新登录写回共享目录后自动切回（issue #44）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-auth-shared-relogin-'));
+  const sharedDir = join(home, '.workbuddy', 'auth');
+  const legacyDir = process.platform === 'win32'
+    ? join(home, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+    : process.platform === 'darwin'
+      ? join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+      : join(home, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  const writeInfo = (file, uid) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r-' + uid, domain: 'www.workbuddy.cn', expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '100' + uid.slice(0, 4), nickname: uid },
+    }));
+  };
+  writeInfo(join(legacyDir, 'workbuddy-desktop.info'), 'uid-legacy');
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: '',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+    WORKBUDDY_LOG: '1',
+  }, { auth: authFileFor('uid-never-used') });
+  const health = async () => (await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json());
+  try {
+    const before = await health();
+    assert.equal(before.auth?.userId, 'uid-legacy', `启动时共享目录为空应回退旧目录副本：${JSON.stringify(before.auth)}`);
+    assert.match(String(before.authFile), /CodeBuddyExtension[\\/]Data[\\/]Public[\\/]auth[\\/]workbuddy-desktop\.info$/);
+    // 桌面端重新登录：共享目录出现新的活动登录文件（旧目录过期副本仍留在盘上）
+    writeInfo(join(sharedDir, 'workbuddy-desktop.info'), 'uid-relogin');
+    const after = await health();
+    assert.equal(after.auth?.userId, 'uid-relogin', `共享目录出现新登录文件后必须自动切回：${JSON.stringify(after.auth)}`);
+    assert.equal(after.authFile, join(sharedDir, 'workbuddy-desktop.info'));
+    assert.match(bridge.out(), /shared auth file appeared; switched from legacy auth path/);
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
+/**
+ * issue #44 第二段：钉住的是某个桌面快照，`WORKBUDDY_AUTH_FILE_FOLLOW=auto`。
+ * 启动时共享目录为空 → FOLLOW 解析成旧目录活动文件；桌面端重新登录写回共享目录后
+ * 跟随路径必须改跟共享目录的新文件（钉住的 authFilePinned 保持原快照不变）。
+ */
+test('桥：钉住旧快照 + FOLLOW=auto 启动落在旧目录 → 共享目录重新登录后跟随切到新文件（issue #44）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-auth-follow-shared-relogin-'));
+  const sharedDir = join(home, '.workbuddy', 'auth');
+  const legacyDir = process.platform === 'win32'
+    ? join(home, 'AppData', 'Local', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+    : process.platform === 'darwin'
+      ? join(home, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth')
+      : join(home, '.local', 'share', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  const writeInfo = (file, uid) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r-' + uid, domain: 'www.workbuddy.cn', expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '100' + uid.slice(0, 4), nickname: uid },
+    }));
+  };
+  const pinned = join(legacyDir, 'workbuddy-desktop.2026-12-20T00-00-00-000Z.snapshot.info');
+  writeInfo(pinned, 'uid-pinned');
+  writeInfo(join(legacyDir, 'workbuddy-desktop.info'), 'uid-old-desktop');
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: pinned,
+    WORKBUDDY_AUTH_FILE_FOLLOW: 'auto',
+    WORKBUDDY_AUTH_FOLLOW_UID: 'uid-old-desktop',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: authFileFor('uid-never-used') });
+  const health = async () => (await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json());
+  try {
+    const before = await health();
+    assert.equal(before.auth?.userId, 'uid-pinned', `桌面账号未变时应继续用钉住快照：${JSON.stringify(before.auth)}`);
+    writeInfo(join(sharedDir, 'workbuddy-desktop.info'), 'uid-new-desktop');
+    const after = await health();
+    assert.equal(after.auth?.userId, 'uid-new-desktop', `共享目录出现新桌面登录后跟随必须切到它：${JSON.stringify(after.auth)}`);
+    assert.equal(after.authFile, join(sharedDir, 'workbuddy-desktop.info'));
+    assert.equal(after.authFilePinned, pinned, '显式钉住的快照仍应如实报告为 pinned');
+    assert.equal(after.authFollow, true);
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
+/**
  * 自动签到必须**按账号**判定（issue #32）。
  *
  * ## 现场

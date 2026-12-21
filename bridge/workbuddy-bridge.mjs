@@ -1310,8 +1310,8 @@ const ACTIVE_AUTH_NAMES = ['workbuddy-desktop.info', 'workbuddy-desktop-ai.info'
  * 客户端后台刷新令牌（mtime 更新）压住 —— 与 config.mjs 的 resolveAuthFile()
  * 必须同一判据。
  */
-function pickActiveAuthFile() {
-  for (const dir of AUTH_DIRS) {
+function pickActiveAuthFile(dirs = AUTH_DIRS) {
+  for (const dir of dirs) {
     let best = '';
     let bestAt = -1;
     for (const name of ACTIVE_AUTH_NAMES) {
@@ -1360,28 +1360,35 @@ function resolveAuthPath() {
  * 桥自动改读它；账号没变（只是令牌刷新）则继续用用户显式选的快照。
  * 没给 FOLLOW_UID（旧状态）时按"快照账号 ≠ 桌面账号"迁移一次。
  */
-const AUTH_FILE_FOLLOW = (() => {
-  const raw = String(process.env.WORKBUDDY_AUTH_FILE_FOLLOW || '').trim();
-  if (!raw) return '';
+const AUTH_FILE_FOLLOW_RAW = String(process.env.WORKBUDDY_AUTH_FILE_FOLLOW || '').trim();
+/** FOLLOW 是 `auto`（不是固定路径）：启动时落到旧目录的话，运行期要能改跟共享目录新文件。 */
+const AUTH_FILE_FOLLOW_IS_AUTO = AUTH_FILE_FOLLOW_RAW.toLowerCase() === 'auto';
+let AUTH_FILE_FOLLOW = (() => {
+  if (!AUTH_FILE_FOLLOW_RAW) return '';
   /*
    * `auto` = 跟随客户端自己的默认登录文件。
    *
    * 插件拉起桥时只知道 `.state.json` 里的钉住快照，不应该自己再复制一份
    * 「默认登录文件在哪」的探测逻辑（两套规则迟早漂移）。让桥在这里解析，
-   * 与控制台/配置共用同一套 AUTH_DIRS 顺序。只在启动时解析一次。
+   * 与控制台/配置共用同一套 AUTH_DIRS 顺序。
    */
-  if (raw.toLowerCase() === 'auto') return defaultAuthPath();
-  return isAbsolute(raw) ? raw : '';
+  if (AUTH_FILE_FOLLOW_IS_AUTO) return defaultAuthPath();
+  return isAbsolute(AUTH_FILE_FOLLOW_RAW) ? AUTH_FILE_FOLLOW_RAW : '';
 })();
 const AUTH_FOLLOW_UID = String(process.env.WORKBUDDY_AUTH_FOLLOW_UID || '').trim();
 /**
  * 显式指定了登录文件 = 用户/面板的钉住选择；否则启动时取“当前活动客户端”的文件。
  *
- * 只在**启动时**选一次，运行中不随另一个客户端的令牌刷新来回切 —— 两个
- * 客户端同时装着时，后台刷新会让 mtime 互相追超，动态跟着切会把钱包切来
- * 切去。客户端内换号（同一个文件被重写）由 readStoredAuth 的文件指纹处理。
+ * 启动后不随另一个客户端的令牌刷新来回切 —— 两个客户端同时装着时，后台刷新
+ * 会让 mtime 互相追超，动态跟着切会把钱包切来切去。客户端内换号（同一个文件
+ * 被重写）由 readStoredAuth 的文件指纹处理。
+ *
+ * 唯一的动态调整（issue #44）：启动那一刻新版共享目录为空（桌面端刚登出），
+ * 只选到旧目录 CodeBuddyExtension 的过期副本；之后桌面端重新登录写回共享目录
+ * 活动文件时自动切回。只向上切（旧→新），且显式钉住（WORKBUDDY_AUTH_FILE）不动。
  */
-const AUTH_PINNED_PATH = resolveAuthPath();
+const AUTH_PINNED_EXPLICIT = Boolean(String(process.env.WORKBUDDY_AUTH_FILE || '').trim());
+let AUTH_PINNED_PATH = resolveAuthPath();
 let AUTH_PATH = AUTH_PINNED_PATH;
 /**
  * 自动恢复出来的登录快照（代替丢失的原钉住文件被读取）。
@@ -2478,6 +2485,53 @@ async function fileAccountUid(path) {
   return (await fileAccountState(path)).uid;
 }
 
+const normAuthPathForCompare = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const sameAuthPath = (a, b) => normAuthPathForCompare(a) === normAuthPathForCompare(b);
+function isUnderAuthDir(file, dir) {
+  const f = normAuthPathForCompare(file);
+  const d = normAuthPathForCompare(dir);
+  return Boolean(d) && (f === d || f.startsWith(d + '/'));
+}
+const isLegacyAuthPath = (p) => LEGACY_AUTH_DIRS.some((d) => isUnderAuthDir(p, d));
+
+/**
+ * issue #44：启动时共享目录没有活动文件 → 选到了旧目录副本；桌面端重新登录后
+ * 共享目录出现活动文件，必须能自己切回，而不是永久锁死在过期副本上。
+ * 只做旧目录 → 共享目录的向上切换；不反向切、也不在同级目录之间追 mtime。
+ */
+function upgradeLegacyAuthSelection() {
+  const needPinned = !AUTH_PINNED_EXPLICIT && isLegacyAuthPath(AUTH_PINNED_PATH);
+  const needFollow = AUTH_FILE_FOLLOW_IS_AUTO && isLegacyAuthPath(AUTH_FILE_FOLLOW);
+  if (!needPinned && !needFollow) return;
+  const shared = pickActiveAuthFile(SHARED_AUTH_DIRS);
+  if (!shared) return;
+  if (needPinned) {
+    AUTH_PINNED_PATH = shared;
+    AUTH_PATH = shared;
+    AUTH_AUTO_RESTORED_PATH = '';
+    memoryAuth = null;
+    authFileCache = null;
+    authFollowProbe.path = '';
+    authPinnedProbe.mtimeMs = -1;
+    invalidateCatalogCache();
+    log('shared auth file appeared; switched from legacy auth path', shared);
+    if (needFollow) AUTH_FILE_FOLLOW = shared;
+    return;
+  }
+  const previousFollow = AUTH_FILE_FOLLOW;
+  AUTH_FILE_FOLLOW = shared;
+  if (sameAuthPath(AUTH_PATH, previousFollow)) {
+    AUTH_PATH = shared;
+    AUTH_AUTO_RESTORED_PATH = '';
+    memoryAuth = null;
+    authFileCache = null;
+    authFollowProbe.path = '';
+    authPinnedProbe.mtimeMs = -1;
+    invalidateCatalogCache();
+  }
+  log('desktop follow file switched to shared auth path', shared);
+}
+
 /**
  * 桌面端换号检测：只做 stat + （文件变了才）解密 accessToken。
  *
@@ -2485,6 +2539,7 @@ async function fileAccountUid(path) {
  * 解密失败（另一个 build 写的信封 / 文件正在替换）时**不切换**，保持原位。
  */
 async function syncAuthPathFollow() {
+  upgradeLegacyAuthSelection();
   /*
    * 自动恢复覆盖：原钉住文件丢失后桥临时改读自动恢复出的快照（AUTH_AUTO_RESTORED_PATH）。
    * 如果原文件又出现了且重新可读，就释放覆盖回到正常选择逻辑；否则保持读恢复快照。
@@ -5191,8 +5246,10 @@ async function credentialStatus() {
         : null,
     };
     if (status.effective.expired === true) {
-      status.effective.hint = 'workbuddy-bridge: upstream login expired — re-login in the '
-        + 'WorkBuddy desktop app (or use the plugin login in the panel), then retry';
+      status.effective.hint = auth.source === 'plugin'
+        ? 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy plugin panel, then retry'
+        : 'workbuddy-bridge: upstream login expired — re-login in the '
+          + 'WorkBuddy desktop app (or use the plugin login in the panel), then retry';
     }
   } catch (e) { status.error = String(e?.message || e).slice(0, 400); }
   // 读取凭据时才真正加载密钥：字段在对象字面量里可能还是空，这里补齐
@@ -7783,7 +7840,9 @@ async function workbuddySearch({ query, maxResults = SEARCH_DEFAULT_MAX_RESULTS,
     const err = /** @type {Error & { code?: string, status?: number }} */ (new Error(
       auth.source === 'api-key'
         ? 'workbuddy search rejected the API key — check WORKBUDDY_SEARCH_BASE / credentials'
-        : 'workbuddy search login expired — re-login in the WorkBuddy desktop app',
+        : auth.source === 'plugin'
+          ? 'workbuddy search login expired — re-login in the WorkBuddy plugin panel'
+          : 'workbuddy search login expired — re-login in the WorkBuddy desktop app',
     ));
     err.code = 'WEB_SEARCH_AUTH';
     err.status = 502;
@@ -8280,6 +8339,7 @@ let rateLimitIdentity = '';
 const credentialInvalidStats = new Map();
 /** 刷新跳已确认吊销的账号身份（`source:uid`）：随后网关 HTML 401 也按结论性 session_dead 处理。 */
 const credentialRevokedIdentities = new Set();
+const rateLimitKey = (auth, model) => `${auth?.source || ''}:${auth?.uid || auth?.userId || ''}\0${model || ''}`;
 
 /* ── 账号健康存储 + 凭据保险箱（持久化）───────────────────────────────────
  * 对齐 dsh-connect-workbuddy：每个账号的最近一次测量（ok/限流/耗尽/登录被拒…）落盘，
@@ -8617,6 +8677,7 @@ async function refreshPoolCredential(cred, region) {
             }
           } catch { /* ignore */ }
           recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', credSource: cred.source || 'desktop', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { auth: cred });
+          { const gk = rateLimitKey(cred, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
           refreshFailedAt.set(key, Date.now());
         }
         return null;
@@ -8836,6 +8897,8 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
     let kind = status === 0 ? 'network' : verdict.kind;
     if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
     else if (kind === 'auth') kind = 'gateway_auth';
+    // 刷新跳已确认吊销（12153）的账号，随后网关 HTML 401 也按结论性 session_dead 归（issue #43）
+    kind = liftKindForRevokedCredential(kind, cred);
     const mapped = outcomeFromKind(kind, { verdict, model: targetModel });
     if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160), issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { manual: true, auth: cred });
     return { ok: false, uid, region, modelId: targetModel, status, kind, outcome: mapped?.outcome || 'failed', message: redactSecrets(text).slice(0, 200), ms: Date.now() - started };
@@ -8853,7 +8916,20 @@ async function getCatalogCachedOrFetch() {
 }
 
 
-const rateLimitKey = (auth, model) => `${auth?.source || ''}:${auth?.uid || auth?.userId || ''}\0${model || ''}`;
+/**
+ * 刷新跳已经明确判定吊销（`credentialRevokedIdentities`）的账号，随后请求被网关
+ * 边缘返回 HTML 401/403 时，仍按结论性 `session_dead` 归类 —— 否则
+ *  · 单请求透明换号会把它当 `gateway_auth`（不在 SWITCH_WORTHY）而放弃换号；
+ *  · 手动探测/健康记录会写成瞬时 `gateway-auth`，覆盖/弱化已吊销结论（issue #43）。
+ * 只命中已知吊销身份，不影响真正的网关边缘错误。
+ */
+function liftKindForRevokedCredential(kind, auth) {
+  if (kind !== 'gateway_auth' && kind !== 'auth') return kind;
+  const ident = rateLimitKey(auth, '').split('\0')[0];
+  if (ident && credentialRevokedIdentities.has(ident)) return 'session_dead';
+  // 也认已经落盘的结论性吊销（桥重启后进程内集合为空，但 health 仍记着 credential-rejected）
+  return credentialKnownRejected(auth) ? 'session_dead' : kind;
+}
 
 /*
  * ── 限流 / 触顶状态的落盘（用户：「账号触顶为什么我退出应用就没了」）──
@@ -9115,8 +9191,7 @@ function noteFailureStats(auth, model, attempt) {
     region: upstreamRegion(auth),
   });
   /* 刷新跳已确认吊销（12153/401 on refresh）：即使网关随后回 HTML 401，也按结论性 session_dead 记。 */
-  let effectiveKind = verdict.kind;
-  if ((effectiveKind === 'gateway_auth' || effectiveKind === 'auth') && credentialRevokedIdentities.has(rateLimitKey(auth, '').split('\0')[0])) effectiveKind = 'session_dead';
+  const effectiveKind = liftKindForRevokedCredential(verdict.kind, auth);
   const verdictForStats = { ...verdict, kind: effectiveKind };
   /* 统一写入逐账号健康存储（仅账号级、脱敏原因；手动测试/凭据更换/正余额才清结论性失败）。 */
   try {
@@ -9976,9 +10051,11 @@ function classifyUpstreamFailure({ status = 0, parsed = null, text = '', region 
 }
 
 /** 上面的错误原文里保留上游 msg，同时给出“是 WorkBuddy 登录过期”的可操作说明。 */
-function upstreamAuthMessage(parsed) {
+function upstreamAuthMessage(parsed, source = '') {
   const detail = String(parsed?.msg || parsed?.message || '').trim();
-  return 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy desktop app, then retry'
+  /* 当前生效的是插件 OAuth 凭据时提示去插件面板重登；桌面凭据才提示桌面端（issue #43 附带建议） */
+  const where = source === 'plugin' ? 'the WorkBuddy plugin panel' : 'the WorkBuddy desktop app';
+  return `workbuddy-bridge: upstream login expired — re-login in ${where}, then retry`
     + (detail ? ` (${shortError(detail, 160)})` : '');
 }
 
@@ -10064,6 +10141,8 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
     let kind = status === 0 ? 'network' : verdict.kind;
     if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
     else if (kind === 'auth') kind = 'gateway_auth';
+    // 刷新跳已确认吊销（12153）的账号，随后网关 HTML 401 也按结论性 session_dead 归（issue #43）
+    kind = liftKindForRevokedCredential(kind, authUsed);
     const previousUid = String(authUsed?.userId || authUsed?.uid || '');
     failures.push({ uid: previousUid, kind, status });
     // 每次失败立即写健康记录（live-request）：下一轮排序天然避开坏号，无需等看门狗。
@@ -10325,7 +10404,7 @@ function responsesErrorCodeForVerdict(verdict, extCode) {
 
 /** 失败文案：保留上游原话 + 业务码，便于用户对照和 adapter 分类。 */
 function failureMessage(verdict, status, { authFailure = false, channelRejected = false, attempt = null } = {}) {
-  if (authFailure) return upstreamAuthMessage(attempt?.parsed);
+  if (authFailure) return upstreamAuthMessage(attempt?.parsed, attempt?.auth?.source);
   if (channelRejected) return channelRejectedMessage(attempt);
   const code = verdict.code ? ` (code ${verdict.code})` : '';
   return `workbuddy-bridge: upstream ${status}${code}: ${verdict.message}`;
@@ -17223,8 +17302,10 @@ async function handleRequest(req, res) {
             : false,
           ...(typeof a.expiresAt === 'number' && a.expiresAt > 0 && Date.now() >= a.expiresAt - 60_000
             ? {
-              hint: 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy desktop app '
-                + '(or use the plugin login in the panel), then retry',
+              hint: a.source === 'plugin'
+                ? 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy plugin panel, then retry'
+                : 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy desktop app '
+                  + '(or use the plugin login in the panel), then retry',
             }
             : {}),
           changedAt: authIdentity.changedAt ? new Date(authIdentity.changedAt).toISOString() : '',

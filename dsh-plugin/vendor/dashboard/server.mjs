@@ -501,6 +501,12 @@ function readLogSince(offset) {
 }
 
 function startBridge(opts = {}) {
+  /*
+   * 只有"显式钉住的快照"才作为 WORKBUDDY_AUTH_FILE 传给桥：面板选中的 .state.json
+   * authFile 或调用方明确传入的 opts.authFile。没钉住时让桥自己动态解析默认登录文件
+   * （否则启动时若共享目录为空，会把旧目录副本钉死，桌面端重新登录后也切不回，issue #44）。
+   */
+  const pinnedAuth = String(opts.authFile || readState().authFile || '').trim();
   const authFile = opts.authFile || effectiveAuthFile();
   const script = config.paths.bridgeScript;
   if (!existsSync(script)) return { started: false, error: `找不到桥脚本：${script}` };
@@ -536,7 +542,7 @@ function startBridge(opts = {}) {
   const child = spawn(process.execPath, [script], {
     cwd: config.paths.root,
     // 自动签到的开关随启动注入一次 —— 桥侧读 env，改了要重启桥才生效
-    env: bridgeEnv({ authFile, autoCheckin: readCheckinState().auto, followAuthFile, followUid }),
+    env: bridgeEnv({ authFile: pinnedAuth, autoCheckin: readCheckinState().auto, followAuthFile, followUid }),
     detached: true,
     stdio: ['ignore', logFd, logFd],
     windowsHide: true,

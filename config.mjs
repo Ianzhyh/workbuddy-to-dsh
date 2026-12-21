@@ -797,7 +797,15 @@ export function bridgeEnv(overrides = {}) {
     // 避免 `.env` 里写了个空行就把桥侧判据喂成空串。
     ...(config.bridge.modelsDefault ? { WORKBUDDY_MODELS_DEFAULT: config.bridge.modelsDefault } : {}),
     WORKBUDDY_CLIENT_KEYS: config.bridge.clientKeys,
-    WORKBUDDY_AUTH_FILE: overrides.authFile || config.workbuddy.authFile,
+    /*
+     * 自动探测到的默认登录文件**不注入**：桥自己按同一套 AUTH_DIRS 顺序解析，
+     * 并在共享目录重新出现活动文件时自动从旧目录副本切回（issue #44）。若在这里
+     * 把启动那一刻探测到的旧路径写进 WORKBUDDY_AUTH_FILE，桥会把它当成用户显式
+     * 钉住的快照，永远不再切回。只透传真正显式指定的值（环境变量/.env/面板快照）。
+     */
+    ...(overrides.authFile || env.WORKBUDDY_AUTH_FILE
+      ? { WORKBUDDY_AUTH_FILE: overrides.authFile || env.WORKBUDDY_AUTH_FILE }
+      : {}),
     // 钉住某个账号快照时，再告诉桥"桌面端当前登录文件 + 钉住时的账号 uid"：
     // 桌面端换号后桥自动跟随，避免面板一直显示旧账号。
     ...(overrides.followAuthFile ? { WORKBUDDY_AUTH_FILE_FOLLOW: overrides.followAuthFile } : {}),

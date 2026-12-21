@@ -33,7 +33,8 @@ console.log(envSafety.sources);
 
 const child = spawn(process.execPath, [config.paths.bridgeScript], {
   cwd: config.paths.root,
-  env: bridgeEnv({ authFile, followAuthFile, followUid }),
+  // 只传真正钉住的快照（state.authFile）；未钉住时让桥自己解析并在共享目录出现后自动切回。
+  env: bridgeEnv({ authFile: pinned, followAuthFile, followUid }),
   stdio: 'inherit',
 });
 
