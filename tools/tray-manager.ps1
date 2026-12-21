@@ -1266,18 +1266,47 @@ function Start-UpdateAsync {
   Start-NodeAsync @($Actions, 'update') { param($o, $e) Handle-UpdateResult $o $e } 45000
 }
 function Check-Updates {
-  # 不再同步阻塞 UI：先给轻提示，node helper 在后台查，结果经 pollTimer 回到 UI 线程。
-  # 检测可能经历 curl 重试 + git 兜底（最长 ~35s），轻提示要一直留到结果弹窗出现。
-  Show-Toast '正在检测更新' '正在检查上游仓库的新提交…' 'info' 45000
-  if (-not (Test-Server)) {
-    Start-Server
-    if (-not (Wait-ServerReady 10000)) {
-      Hide-Toast
-      [void](Show-Dialog '检测更新失败' '控制台服务启动失败，暂时无法检查更新。' @('知道了') -Tone 'fail' -Icon 'error' -Rows @("日志文件|$Root\dashboard\server.err.log"))
-      return
-    }
+  $wasUp = Test-Server
+  Start-Server
+  if (-not $wasUp -and -not (Wait-ServerReady 10000)) {
+    [System.Windows.Forms.MessageBox]::Show(
+      "控制台服务启动失败，请查看日志：`n$Root\dashboard\server.err.log",
+      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
+    return
   }
-  Start-NodeAsync @($Actions, 'check-update') { param($o, $e) Handle-UpdateCheckResult $o $e } 70000
+  $raw = Invoke-NodeClean -NodeArgs @($Actions, 'check-update')
+  Write-TrayTrace ('check-update raw: ' + $raw)
+  $info = $null
+  if ($raw) {
+    try { $info = $raw | ConvertFrom-Json } catch { $info = $null }
+  }
+  if (-not $info) {
+    [System.Windows.Forms.MessageBox]::Show(
+      '检测更新失败：控制台服务未就绪或返回数据无法解析。请先点「重启服务」后重试。',
+      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
+    return
+  }
+  $disc = [string]$info.disclaimer
+  if (-not $info.ok) {
+    $err = if ($info.error) { [string]$info.error } else { '未知错误' }
+    [System.Windows.Forms.MessageBox]::Show(
+      ('检测更新失败：' + $err + "`n`n" + $disc),
+      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
+    return
+  }
+  if ($info.hasUpdate -and $info.commit) {
+    # 托盘只检测；有新提交时打开控制台网页版提醒，不再弹原生对话框。
+    [void](Invoke-NodeClean -NodeArgs @($Actions, 'open-updates'))
+    Write-TrayTrace ('open-updates: hasUpdate=true sha=' + [string]$info.commit.sha)
+    Show-Balloon '发现上游新提交' '已打开控制台网页版提醒，请在网页中查看并决定是否更新。'
+  } else {
+    $sha = ''
+    if ($info.commit -and $info.commit.sha) {
+      $sha = ([string]$info.commit.sha).Substring(0, [Math]::Min(8, ([string]$info.commit.sha).Length))
+    }
+    Write-TrayTrace ('check-update: up-to-date sha=' + $sha)
+    Show-Balloon '当前已是最新版本' ('最近提交：' + $sha + '  检查时间：' + [string]$info.checkedAt)
+  }
 }
 function Handle-ServiceResult {
   param([string]$action, [string]$out, [string]$err)
