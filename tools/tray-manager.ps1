@@ -1298,14 +1298,14 @@ function Check-Updates {
     # 托盘只检测；有新提交时打开控制台网页版提醒，不再弹原生对话框。
     [void](Invoke-NodeClean -NodeArgs @($Actions, 'open-updates'))
     Write-TrayTrace ('open-updates: hasUpdate=true sha=' + [string]$info.commit.sha)
-    Show-Balloon '发现上游新提交' '已打开控制台网页版提醒，请在网页中查看并决定是否更新。'
+    Show-Toast '发现上游新提交' '已打开控制台网页版提醒，请在网页中查看并决定是否更新。'
   } else {
     $sha = ''
     if ($info.commit -and $info.commit.sha) {
       $sha = ([string]$info.commit.sha).Substring(0, [Math]::Min(8, ([string]$info.commit.sha).Length))
     }
     Write-TrayTrace ('check-update: up-to-date sha=' + $sha)
-    Show-Balloon '当前已是最新版本' ('最近提交：' + $sha + '  检查时间：' + [string]$info.checkedAt)
+    Show-Toast '当前已是最新版本' ('最近提交：' + $sha + '  检查时间：' + [string]$info.checkedAt)
   }
 }
 function Handle-ServiceResult {
@@ -1375,10 +1375,15 @@ $trayXaml = @'
         SnapsToDevicePixels="True" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType">
   <Grid Name="Root" Background="Transparent" Width="346">
-    <Border Name="Card" Margin="14" CornerRadius="12" BorderThickness="1" Opacity="0" RenderTransformOrigin="0.5,0.85">
+    <!-- 阴影独立成层并缓存为位图：AllowsTransparency=True 走软件渲染，
+         若阴影 Effect 挂在参与动画的 Card 上，悬浮每帧都要重算 22px 模糊。
+         分离后卡片内容变化只重绘卡片本体，阴影直接复用缓存位图。 -->
+    <Border Margin="14" CornerRadius="12" Background="Transparent" IsHitTestVisible="False" CacheMode="BitmapCache">
       <Border.Effect>
         <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.24" Color="#000000"/>
       </Border.Effect>
+    </Border>
+    <Border Name="Card" Margin="14" CornerRadius="12" BorderThickness="1" Opacity="0" RenderTransformOrigin="0.5,0.85">
       <Border.RenderTransform>
         <TransformGroup>
           <ScaleTransform x:Name="CardScale" ScaleX="0.96" ScaleY="0.96"/>
@@ -1704,31 +1709,21 @@ function Set-DrawerExpanded([bool]$expand, [bool]$instant = $false) {
 }
 
 function Move-HoverPill($row) {
+  # 悬浮高亮改为即时定位：菜单窗口 AllowsTransparency=True，逐帧动画会触发
+  # 整个分层窗口的软件重绘（含阴影），这是"鼠标悬浮卡顿"的主因。
+  # 直接写 RenderTransform.Y / Height / Opacity，无每帧重绘；卡片外观零变化。
   try {
     $pt = $row.TransformToAncestor($script:uiItemsArea).Transform([System.Windows.Point]::new(0, 0))
-    $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(125))
-    $ease = New-Ease 3 $true
-    if ($script:uiHoverPill.Opacity -lt 0.08) {
-      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
-      $script:uiPillTrans.Y = $pt.Y
-      $script:uiHoverPill.Height = $row.ActualHeight
-      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(95)))
-      $oa.EasingFunction = $ease
-      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
-    } else {
-      $ya = New-Object System.Windows.Media.Animation.DoubleAnimation($pt.Y, $dur); $ya.EasingFunction = $ease
-      $ha = New-Object System.Windows.Media.Animation.DoubleAnimation($row.ActualHeight, $dur); $ha.EasingFunction = $ease
-      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $oa.EasingFunction = $ease
-      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $ya)
-      $script:uiHoverPill.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $ha)
-      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
-    }
+    $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+    $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    $script:uiPillTrans.Y = $pt.Y
+    $script:uiHoverPill.Height = $row.ActualHeight
+    $script:uiHoverPill.Opacity = 1.0
   } catch { }
 }
 function Hide-HoverPill {
-  $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(110)))
-  $oa.EasingFunction = New-Ease 3 $true
-  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+  $script:uiHoverPill.Opacity = 0.0
 }
 
 foreach ($r in $script:actionRows) {
