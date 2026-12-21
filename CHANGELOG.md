@@ -26,6 +26,8 @@
   - `find-workbuddy` 注册表信号路径解析接受 POSIX 绝对路径与 UNC，修复 Linux/macOS 上两条 `versions\` 布局用例失败；`bridge/turing-device.mjs` 的注册表路径解析改用 `win32.dirname`，修复 Linux/macOS 上 `parseRegQueryInstallRoots` 用例失败；
   - `tools/dev/release-checksum.mjs` / `pack-release.mjs` 入口判断两侧取 realpath，修复 macOS 符号链接临时目录下脚本静默不执行（退出码 0、无输出）；
   - `lib/self-update.test.mjs` 临时仓库配置本地 git 身份（CI runner 无全局身份时 merge 报 `Committer identity unknown`）；`lib/env-doctor.test.mjs` 敏感值改用可辨识字符串，避免随机临时路径含 `1` 触发误报。
+- **旧目录登录文件锁死（issue #44）**：启动时共享目录（`~/.workbuddy/auth`）无活动登录文件 → 桥回落到旧目录 `CodeBuddyExtension` 的过期副本；之后桌面端重新登录把新文件写回共享目录，桥现在会自动切回共享目录并清掉内存/文件缓存（不必重启桥）。只做「旧目录 → 共享目录」向上切换；显式 `WORKBUDDY_AUTH_FILE` 钉住的快照不动，`WORKBUDDY_AUTH_FILE_FOLLOW=auto` 在启动落入旧目录时也会改跟共享目录新文件。控制台与独立启动（`config.bridgeEnv` / `dashboard/server.mjs` / `bridge/launch.mjs`）不再把自动探测到的默认登录文件写成 `WORKBUDDY_AUTH_FILE` 钉死，只透传真正显式钉住的路径。
+- **刷新已确认吊销后的网关 HTML 401 口径统一（issue #43）**：刷新跳已返回 12153/401（已确认吊销）的账号，随后被网关边缘返回 HTML 401/403 时，单请求透明换号与手动账号探测统一提升为 `session_dead` / `credential-rejected`（此前误归 `gateway_auth` 导致换号直接放弃、健康记录写成瞬时 `gateway-auth`）。保险箱刷新路径同样记入吊销身份；提升判断同时认可已落盘的 `credential-rejected` 结论（桥重启后仍生效）；当前生效为插件 OAuth 凭据时，聊天/网页搜索/健康提示明确提示在 WorkBuddy 插件面板重新登录（桌面凭据才提示桌面端）。
 
 ## [1.27.0] - 2026-12-20
 
