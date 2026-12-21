@@ -294,50 +294,43 @@ Many of the fixes in this project came from users who did not just report sympto
       <a href="https://github.com/Ianzhyh" title="Ianzhyh: Creator &amp; maintainer (bridge, AtRest decryption, Web Console, DSH plugin, collaborative pool)">
         <img src="https://github.com/Ianzhyh.png?size=96&amp;s=96" width="54" height="54" alt="@Ianzhyh" style="border-radius: 50%;" /><br />
         <sub><b>@Ianzhyh</b></sub>
-      </a><br />
-      <sub>490 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/BOIEN227" title="BOIEN227: PR #38 / #40: Windows system tray, silent launcher, autostart, and update notifications">
         <img src="https://github.com/BOIEN227.png?size=96&amp;s=96" width="54" height="54" alt="@BOIEN227" style="border-radius: 50%;" /><br />
         <sub><b>@BOIEN227</b></sub>
-      </a><br />
-      <sub>14 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/CherishLJ" title="CherishLJ: PR #22 / #23: Enterprise/edu account quota endpoint support and hardening">
         <img src="https://github.com/CherishLJ.png?size=96&amp;s=96" width="54" height="54" alt="@CherishLJ" style="border-radius: 50%;" /><br />
         <sub><b>@CherishLJ</b></sub>
-      </a><br />
-      <sub>2 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31: Reversible aliasing for &gt;64-char MCP tool names across all three APIs">
         <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
         <sub><b>@fanyinghao</b></sub>
-      </a><br />
-      <sub>1 commit</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/lenychang520" title="lenychang520: PR #2: Add `imageRequestPricing` / `imageRequestTarget`, fix compact crash">
         <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
         <sub><b>@lenychang520</b></sub>
-      </a><br />
-      <sub>1 commit</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/liugangnhm" title="liugangnhm: PR #19 (via PR #20): Claude Code `[1m]` suffix and 1M context beta header">
         <img src="https://github.com/liugangnhm.png?size=96&amp;s=96" width="54" height="54" alt="@liugangnhm" style="border-radius: 50%;" /><br />
         <sub><b>@liugangnhm</b></sub>
-      </a><br />
-      <sub>1 commit</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/secretZZy" title="secretZZy: PR #29: README punctuation cleanup">
         <img src="https://github.com/secretZZy.png?size=96&amp;s=96" width="54" height="54" alt="@secretZZy" style="border-radius: 50%;" /><br />
         <sub><b>@secretZZy</b></sub>
-      </a><br />
-      <sub>1 commit</sub>
+      </a>
     </td>
   </tr>
   <tr>
@@ -345,8 +338,7 @@ Many of the fixes in this project came from users who did not just report sympto
       <a href="https://github.com/sti-233" title="sti-233: PR #41: Detect WorkBuddy 5.12.3+ `WorkBuddy-app.exe` and `versions/` layout for AtRest key extraction">
         <img src="https://github.com/sti-233.png?size=96&amp;s=96" width="54" height="54" alt="@sti-233" style="border-radius: 50%;" /><br />
         <sub><b>@sti-233</b></sub>
-      </a><br />
-      <sub>1 commit</sub>
+      </a>
     </td>
   </tr>
 </table>

@@ -3,15 +3,14 @@ name: Sync Contributors
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '.github/workflows/contributors.yml'
   schedule:
-    # Weekly refresh so newly linked GitHub emails or merged PR counts stay current.
+    # Weekly refresh so newly linked GitHub emails or merged PRs stay current.
     - cron: '17 4 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   sync:
@@ -34,14 +33,33 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: node tools/sync-contributors.mjs
 
-      - name: Commit updated contributor list
+      - name: Sync updated contributor list via branch / PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if git diff --quiet README.md README.en.md; then
             echo "Contributors already up to date."
             exit 0
           fi
+          BRANCH="chore/sync-contributors"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
           git add README.md README.en.md
           git commit -m "chore(docs): sync contributors list"
-          git push
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          OPEN_PR="$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url' 2>/dev/null || true)"
+          if [ -n "$OPEN_PR" ]; then
+            echo "Updated existing PR: $OPEN_PR"
+            echo "Updated existing contributors PR: $OPEN_PR" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if PR_URL="$(gh pr create --base main --head "$BRANCH" --title "chore(docs): sync contributors list" --body "Automatically synced new GitHub contributors into \`README.md\` and \`README.en.md\`." 2>&1)"; then
+            echo "Created PR: $PR_URL"
+            echo "Created contributors PR: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            COMPARE_URL="https://github.com/${{ github.repository }}/compare/main...${BRANCH}?expand=1"
+            echo "Updated branch $BRANCH (auto-PR disabled by repo policy). Open PR manually: $COMPARE_URL"
+            echo "### Contributors updated on \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "GitHub Actions PR creation is disabled in repo settings. [Create PR from \`$BRANCH\`]($COMPARE_URL)" >> "$GITHUB_STEP_SUMMARY"
+          fi

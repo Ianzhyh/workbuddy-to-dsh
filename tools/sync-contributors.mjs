@@ -97,13 +97,12 @@ export function renderContributorsBlock(contributors, lang = 'zh') {
     const avatar = escapeHtml(c.avatarUrl.includes('?') ? `${c.avatarUrl}&s=96` : `${c.avatarUrl}?s=96`);
     const url = escapeHtml(c.htmlUrl);
     const roleHint = CONTRIBUTOR_NOTES[c.login]?.[isEn ? 'en' : 'zh']
-      || (isEn ? `${c.contributions} commits` : `${c.contributions} 次提交`);
+      || (isEn ? 'Contributor' : '代码贡献者');
     return `    <td align="center" valign="top" width="120">\n`
       + `      <a href="${url}" title="${label}: ${escapeHtml(roleHint)}">\n`
       + `        <img src="${avatar}" width="54" height="54" alt="@${label}" style="border-radius: 50%;" /><br />\n`
       + `        <sub><b>@${label}</b></sub>\n`
-      + `      </a><br />\n`
-      + `      <sub>${c.contributions} ${isEn ? (c.contributions === 1 ? 'commit' : 'commits') : 'commits'}</sub>\n`
+      + `      </a>\n`
       + `    </td>`;
   });
 
@@ -114,7 +113,7 @@ export function renderContributorsBlock(contributors, lang = 'zh') {
 
   const tableLines = rows.map((c) => {
     const note = CONTRIBUTOR_NOTES[c.login]?.[isEn ? 'en' : 'zh']
-      || (isEn ? `Code contributions (${c.contributions} commits merged into \`main\`)` : `代码贡献（已并入 \`main\` 分支 ${c.contributions} 次提交）`);
+      || (isEn ? 'Code contributions merged into `main`' : '代码贡献（已并入 `main` 分支）');
     return `| [@${c.login}](${c.htmlUrl}) | ${note} |`;
   });
 

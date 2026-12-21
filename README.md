@@ -862,50 +862,43 @@ docs/                      架构、配置、排错、安全、接入链路审�
       <a href="https://github.com/Ianzhyh" title="Ianzhyh: 项目作者与维护者（协议转换、AtRest 桥、控制台、DSH 插件与多号协同池）">
         <img src="https://github.com/Ianzhyh.png?size=96&amp;s=96" width="54" height="54" alt="@Ianzhyh" style="border-radius: 50%;" /><br />
         <sub><b>@Ianzhyh</b></sub>
-      </a><br />
-      <sub>490 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/BOIEN227" title="BOIEN227: PR #38 / #40：Windows 系统托盘、静默后台启动、开机自启与上游更新提醒设计">
         <img src="https://github.com/BOIEN227.png?size=96&amp;s=96" width="54" height="54" alt="@BOIEN227" style="border-radius: 50%;" /><br />
         <sub><b>@BOIEN227</b></sub>
-      </a><br />
-      <sub>14 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/CherishLJ" title="CherishLJ: PR #22 / #23：企业/教育账号配额接口对齐与链路加固（+406/−17）">
         <img src="https://github.com/CherishLJ.png?size=96&amp;s=96" width="54" height="54" alt="@CherishLJ" style="border-radius: 50%;" /><br />
         <sub><b>@CherishLJ</b></sub>
-      </a><br />
-      <sub>2 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56）">
         <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
         <sub><b>@fanyinghao</b></sub>
-      </a><br />
-      <sub>1 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/lenychang520" title="lenychang520: PR #2：补齐 `imageRequestPricing` / `imageRequestTarget`，修复 compact 崩溃（+175/−2）">
         <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
         <sub><b>@lenychang520</b></sub>
-      </a><br />
-      <sub>1 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/liugangnhm" title="liugangnhm: PR #19（经 PR #20 并入）：Claude Code 的 `[1m]` 后缀与 1M beta 头">
         <img src="https://github.com/liugangnhm.png?size=96&amp;s=96" width="54" height="54" alt="@liugangnhm" style="border-radius: 50%;" /><br />
         <sub><b>@liugangnhm</b></sub>
-      </a><br />
-      <sub>1 commits</sub>
+      </a>
     </td>
     <td align="center" valign="top" width="120">
       <a href="https://github.com/secretZZy" title="secretZZy: PR #29：README 标点与排版清理">
         <img src="https://github.com/secretZZy.png?size=96&amp;s=96" width="54" height="54" alt="@secretZZy" style="border-radius: 50%;" /><br />
         <sub><b>@secretZZy</b></sub>
-      </a><br />
-      <sub>1 commits</sub>
+      </a>
     </td>
   </tr>
   <tr>
@@ -913,8 +906,7 @@ docs/                      架构、配置、排错、安全、接入链路审�
       <a href="https://github.com/sti-233" title="sti-233: PR #41：识别 WorkBuddy 5.12.3+ `WorkBuddy-app.exe` 与 `versions/` 布局修复 AtRest 密钥获取">
         <img src="https://github.com/sti-233.png?size=96&amp;s=96" width="54" height="54" alt="@sti-233" style="border-radius: 50%;" /><br />
         <sub><b>@sti-233</b></sub>
-      </a><br />
-      <sub>1 commits</sub>
+      </a>
     </td>
   </tr>
 </table>
