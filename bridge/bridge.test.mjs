@@ -8045,6 +8045,79 @@ test('桥：钉住旧快照 + FOLLOW=auto 启动落在旧目录 → 共享目录
   }
 });
 
+test('桥：启动时共享目录仅有历史快照（无活动文件）→ 桌面重新登录写回 workbuddy-desktop.info 后自动切回（issue #44 扩展）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-auth-shared-snap-upgrade-'));
+  const sharedDir = join(home, '.workbuddy', 'auth');
+  const writeInfo = (file, uid) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r-' + uid, domain: 'www.workbuddy.cn', expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '100' + uid.slice(0, 4), nickname: uid },
+    }));
+  };
+  const staleSnap = join(sharedDir, 'workbuddy-desktop.20261216T104052.restored-1.info');
+  writeInfo(staleSnap, 'uid-stale-snap');
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: '',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: authFileFor('uid-never-used') });
+  const health = async () => (await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json());
+  try {
+    const before = await health();
+    assert.equal(before.auth?.userId, 'uid-stale-snap');
+    assert.equal(before.authFile, staleSnap);
+    // 桌面重新登录写回共享目录活动文件：必须从历史快照升级到活动文件
+    writeInfo(join(sharedDir, 'workbuddy-desktop.info'), 'uid-fresh-active');
+    const after = await health();
+    assert.equal(after.auth?.userId, 'uid-fresh-active', `必须从共享目录历史快照切到新活动文件：${JSON.stringify(after)}`);
+    assert.equal(after.authFile, join(sharedDir, 'workbuddy-desktop.info'));
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
+test('桥：空目录启动（尚无任何登录文件）→ 用户登录国际版 workbuddy-desktop-ai.info 后自动切换（issue #44 扩展）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-auth-empty-to-ai-'));
+  const sharedDir = join(home, '.workbuddy', 'auth');
+  const writeInfo = (file, uid) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({
+      auth: { accessToken: fakeJwt(uid), refreshToken: 'r-' + uid, domain: 'www.workbuddy.ai', expiresAt: Date.now() + 20 * 86_400_000 },
+      account: { uid, uin: '200' + uid.slice(0, 4), nickname: uid },
+    }));
+  };
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: '',
+    WORKBUDDY_AUTH_DIR: '',
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_ACCOUNT_ARCHIVE_DIR: join(home, 'archive'),
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: authFileFor('uid-never-used') });
+  const health = async () => (await (await fetch(bridge.baseUrl + '/health', { headers: auth })).json());
+  try {
+    const before = await health();
+    assert.equal(before.ok, false, '启动时尚无任何登录文件应如实未就绪');
+    writeInfo(join(sharedDir, 'workbuddy-desktop-ai.info'), 'uid-fresh-ai');
+    const after = await health();
+    assert.equal(after.ok, true, `登录后应自动识别 workbuddy-desktop-ai.info：${JSON.stringify(after)}`);
+    assert.equal(after.auth?.userId, 'uid-fresh-ai');
+    assert.equal(after.authFile, join(sharedDir, 'workbuddy-desktop-ai.info'));
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
 /**
  * 自动签到必须**按账号**判定（issue #32）。
  *

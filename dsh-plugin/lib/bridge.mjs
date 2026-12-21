@@ -801,11 +801,6 @@ export class BridgeSupervisor {
 
     const env = {
       ...process.env,
-      // 显式确保以 node 模式运行：本插件的宿主是 DSH Desktop（Electron），
-      // nodePath 默认取 process.execPath —— 那是 Electron 二进制，没有这个
-      // 变量会以"应用模式"启动（弹一个 DSH 窗口而不是跑桥脚本）。手动用
-      // 真 node 跑插件时该变量无害（node 会忽略它）。
-      ELECTRON_RUN_AS_NODE: '1',
       WORKBUDDY_HOST: this.host,
       WORKBUDDY_PORT: String(this.port),
       WORKBUDDY_LOCAL_TOKEN: this.token,
@@ -815,6 +810,8 @@ export class BridgeSupervisor {
       ...(this.followUid ? { WORKBUDDY_AUTH_FOLLOW_UID: this.followUid } : {}),
       ...(this.autoCheckin === undefined ? {} : { WORKBUDDY_AUTO_CHECKIN: this.autoCheckin ? '1' : '0' }),
       ...this.env,
+      // 放在 ...this.env 之后：绝不允许调用方 env 意外把 ELECTRON_RUN_AS_NODE 抹成 undefined/0（issue #45）。
+      ELECTRON_RUN_AS_NODE: '1',
     };
 
     try {

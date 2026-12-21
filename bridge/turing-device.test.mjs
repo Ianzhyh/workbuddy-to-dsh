@@ -269,3 +269,149 @@ test('provider：测试运行器上下文默认关闭（避免本机真实 SDK �
   }
   assert.ok(!existsSync(join(tmpdir(), '__never_exists__')));
 });
+
+test('provider：worker 保留 ELECTRON_RUN_AS_NODE 且在 Electron 宿主下强制设为 1（issue #45），仍隔离无关环境变量', async () => {
+  const { EventEmitter } = await import('node:events');
+  const seen = [];
+  const makeFakeSpawn = () => (cmd, args, options) => {
+    seen.push({ cmd, args, env: options?.env || {}, windowsHide: options?.windowsHide });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stdout.setEncoding = () => {};
+    child.stderr = new EventEmitter();
+    child.stderr.setEncoding = () => {};
+    child.kill = () => {};
+    queueMicrotask(() => {
+      child.stdout.emit('data', `${JSON.stringify({ ok: true, token: 'v3:electron-safe' })}\n`);
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const fakeSdk = { dir: '/fake/turing-sdk', channelId: 109144, productName: 'WorkBuddy', productVersion: '5.13.2', variant: 'domestic' };
+
+  // 1) 父环境带 ELECTRON_RUN_AS_NODE=1（DSH 插件拉桥场景）：必须透传给 worker，同时继续剥离无关密钥 / NODE_OPTIONS
+  const p1 = createTuringDeviceTokenProvider({
+    env: {
+      WORKBUDDY_DEVICE_TOKEN: 'on',
+      ELECTRON_RUN_AS_NODE: '1',
+      OPENAI_API_KEY: 'sk-should-not-leak',
+      NODE_OPTIONS: '--require evil.js',
+    },
+    execPath: 'C:\\DeepSeek Harness\\DeepSeek Harness.exe',
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: makeFakeSpawn(),
+    refreshIntervalMs: 600_000,
+  });
+  try {
+    assert.equal(await p1.ensure(2000), 'v3:electron-safe');
+  } finally {
+    p1.stop();
+  }
+  assert.equal(seen[0].cmd, 'C:\\DeepSeek Harness\\DeepSeek Harness.exe');
+  assert.equal(seen[0].windowsHide, true);
+  assert.equal(seen[0].env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(seen[0].env.OPENAI_API_KEY, undefined);
+  assert.equal(seen[0].env.NODE_OPTIONS, undefined);
+
+  // 2) 宿主是 Electron 但 env 丢失或显式置 0：仍强制注入 ELECTRON_RUN_AS_NODE=1，避免弹 GUI 窗抢焦点
+  const p2 = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_DEVICE_TOKEN: 'on', ELECTRON_RUN_AS_NODE: '0' },
+    isElectron: true,
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: makeFakeSpawn(),
+    refreshIntervalMs: 600_000,
+  });
+  try {
+    assert.equal(await p2.ensure(2000), 'v3:electron-safe');
+  } finally {
+    p2.stop();
+  }
+  assert.equal(seen[1].env.ELECTRON_RUN_AS_NODE, '1');
+
+  // 3) 普通 Node 且未设 ELECTRON_RUN_AS_NODE：不凭空注入
+  const p3 = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_DEVICE_TOKEN: 'on' },
+    isElectron: false,
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: makeFakeSpawn(),
+    refreshIntervalMs: 600_000,
+  });
+  try {
+    assert.equal(await p3.ensure(2000), 'v3:electron-safe');
+  } finally {
+    p3.stop();
+  }
+  assert.equal(seen[2].env.ELECTRON_RUN_AS_NODE, undefined);
+
+  // 4) Windows 混合大小写键名（ProgramFiles / Electron_Run_As_Node）必须大小写不敏感匹配；Electron 下归一化为 ELECTRON_RUN_AS_NODE=1
+  const p4 = createTuringDeviceTokenProvider({
+    env: {
+      WORKBUDDY_DEVICE_TOKEN: 'on',
+      ProgramFiles: 'C:\\Program Files',
+      'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+      Electron_Run_As_Node: '0',
+      Secret_Token: 'must-drop',
+    },
+    isElectron: true,
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: makeFakeSpawn(),
+    refreshIntervalMs: 600_000,
+  });
+  try {
+    assert.equal(await p4.ensure(2000), 'v3:electron-safe');
+  } finally {
+    p4.stop();
+  }
+  assert.equal(seen[3].env.ProgramFiles, 'C:\\Program Files');
+  assert.equal(seen[3].env['ProgramFiles(x86)'], 'C:\\Program Files (x86)');
+  assert.equal(seen[3].env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(seen[3].env.Electron_Run_As_Node, undefined);
+  assert.equal(seen[3].env.Secret_Token, undefined);
+});
+
+test('provider：stop() 会终止在途 worker 子进程，且 Chromium GUI 缓存报错给出明确提示', async () => {
+  const { EventEmitter } = await import('node:events');
+  const fakeSdk = { dir: '/fake/turing-sdk', channelId: 109144, productName: 'WorkBuddy', productVersion: '5.13.2', variant: 'domestic' };
+  const killed = [];
+  const pStop = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_DEVICE_TOKEN: 'on' },
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = (sig) => { killed.push(sig); child.emit('close', 1); };
+      return child;
+    },
+    refreshIntervalMs: 600_000,
+  });
+  const inflight = pStop.ensure(5000);
+  await sleep(20);
+  pStop.stop();
+  await inflight;
+  assert.deepEqual(killed, ['SIGKILL'], 'stop() 必须立即杀掉在途 worker 防止残留孤儿进程');
+
+  const pGui = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_DEVICE_TOKEN: 'on' },
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      queueMicrotask(() => {
+        child.stderr.emit('data', 'ERROR:cache_util_win.cc: Unable to move the cache: Access is denied.');
+        child.emit('close', 0);
+      });
+      return child;
+    },
+    retryBaseMs: 60_000,
+    retryMaxMs: 60_000,
+  });
+  try {
+    assert.equal(await pGui.ensure(2000), '');
+    assert.match(pGui.status().lastError, /ELECTRON_RUN_AS_NODE=1/);
+  } finally {
+    pGui.stop();
+  }
+});

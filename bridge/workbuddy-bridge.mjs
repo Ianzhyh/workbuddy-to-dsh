@@ -2493,19 +2493,35 @@ function isUnderAuthDir(file, dir) {
   return Boolean(d) && (f === d || f.startsWith(d + '/'));
 }
 const isLegacyAuthPath = (p) => LEGACY_AUTH_DIRS.some((d) => isUnderAuthDir(p, d));
+const isActiveAuthName = (p) => ACTIVE_AUTH_NAMES.includes(basename(String(p || '')).toLowerCase());
+/**
+ * 是否处于“启动兜底态”（未命中共享目录里真正存在的活动登录文件）：
+ *   1. 落到旧目录 CodeBuddyExtension 的副本（issue #44 原场景）；
+ *   2. 落到共享/旧目录里的历史快照（`workbuddy-desktop.<ts>.info`，非活动文件名）；
+ *   3. 启动时没有任何 `.info`，指向一个尚不存在的默认路径（如用户稍后登录国际版 `workbuddy-desktop-ai.info`）。
+ * 只要已经指向共享目录里真实存在的活动文件，就返回 false，绝不在两个活动客户端间来回追 mtime。
+ */
+function isUpgradeableFallbackAuthPath(p) {
+  if (!p) return true;
+  if (isLegacyAuthPath(p)) return true;
+  if (!isActiveAuthName(p)) return true;
+  return !existsSync(p);
+}
 
 /**
- * issue #44：启动时共享目录没有活动文件 → 选到了旧目录副本；桌面端重新登录后
- * 共享目录出现活动文件，必须能自己切回，而不是永久锁死在过期副本上。
- * 只做旧目录 → 共享目录的向上切换；不反向切、也不在同级目录之间追 mtime。
+ * issue #44（含共享目录历史快照 / 空启动兜底场景）：
+ * 启动时共享目录没有活动文件 → 选到了旧目录副本、历史快照或尚不存在的默认路径；
+ * 桌面端重新登录后共享目录出现活动文件时自动切回，不再锁死。
+ * 只做「兜底态 → 共享目录活动文件」向上切换；不反向切、不在两个活动文件间追 mtime、不动显式 WORKBUDDY_AUTH_FILE。
  */
 function upgradeLegacyAuthSelection() {
-  const needPinned = !AUTH_PINNED_EXPLICIT && isLegacyAuthPath(AUTH_PINNED_PATH);
-  const needFollow = AUTH_FILE_FOLLOW_IS_AUTO && isLegacyAuthPath(AUTH_FILE_FOLLOW);
+  const needPinned = !AUTH_PINNED_EXPLICIT && isUpgradeableFallbackAuthPath(AUTH_PINNED_PATH);
+  const needFollow = AUTH_FILE_FOLLOW_IS_AUTO && isUpgradeableFallbackAuthPath(AUTH_FILE_FOLLOW);
   if (!needPinned && !needFollow) return;
   const shared = pickActiveAuthFile(SHARED_AUTH_DIRS);
   if (!shared) return;
-  if (needPinned) {
+  if (needPinned && !sameAuthPath(shared, AUTH_PINNED_PATH)) {
+    const wasLegacy = isLegacyAuthPath(AUTH_PINNED_PATH);
     AUTH_PINNED_PATH = shared;
     AUTH_PATH = shared;
     AUTH_AUTO_RESTORED_PATH = '';
@@ -2514,22 +2530,29 @@ function upgradeLegacyAuthSelection() {
     authFollowProbe.path = '';
     authPinnedProbe.mtimeMs = -1;
     invalidateCatalogCache();
-    log('shared auth file appeared; switched from legacy auth path', shared);
+    log(
+      wasLegacy
+        ? 'shared auth file appeared; switched from legacy auth path'
+        : 'shared auth file appeared; switched from fallback auth path',
+      shared,
+    );
     if (needFollow) AUTH_FILE_FOLLOW = shared;
     return;
   }
-  const previousFollow = AUTH_FILE_FOLLOW;
-  AUTH_FILE_FOLLOW = shared;
-  if (sameAuthPath(AUTH_PATH, previousFollow)) {
-    AUTH_PATH = shared;
-    AUTH_AUTO_RESTORED_PATH = '';
-    memoryAuth = null;
-    authFileCache = null;
-    authFollowProbe.path = '';
-    authPinnedProbe.mtimeMs = -1;
-    invalidateCatalogCache();
+  if (needFollow && !sameAuthPath(shared, AUTH_FILE_FOLLOW)) {
+    const previousFollow = AUTH_FILE_FOLLOW;
+    AUTH_FILE_FOLLOW = shared;
+    if (sameAuthPath(AUTH_PATH, previousFollow)) {
+      AUTH_PATH = shared;
+      AUTH_AUTO_RESTORED_PATH = '';
+      memoryAuth = null;
+      authFileCache = null;
+      authFollowProbe.path = '';
+      authPinnedProbe.mtimeMs = -1;
+      invalidateCatalogCache();
+    }
+    log('desktop follow file switched to shared auth path', shared);
   }
-  log('desktop follow file switched to shared auth path', shared);
 }
 
 /**
@@ -2907,8 +2930,9 @@ async function readStoredAuth() {
     const hRegion = upstreamRegion(finalAuth) === 'intl' ? 'global' : 'cn';
     const hKey = accountHealthKey(hRegion, finalAuth.userId || '');
     if (shouldClearHealthForNewCredential(healthStore.accounts[hKey], finalAuth.issuedAt)) {
-      delete healthStore.accounts[hKey];
-      saveAccountHealthSoon();
+      // 同时清掉 healthStore、credentialInvalidStats 与进程内 credentialRevokedIdentities，
+      // 避免重新登录同账号后遇到瞬时网关 HTML 401 被旧吊销集合误杀成新吊销。
+      clearAccountHealthOnNewCredential(hRegion, finalAuth.userId || '');
       log('account health cleared: newer credential', hRegion, String(finalAuth.userId || '').slice(0, 8), finalAuth.vaulted ? 'vault' : 'desktop');
     }
   } catch { /* 健康清理失败不影响鉴权 */ }
@@ -5749,8 +5773,8 @@ async function doRefreshAuth(auth) {
           return adopted;
         }
         recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', auth?.userId || auth?.uid || '', { outcome: 'credential-rejected', source: 'refresh', credSource: auth?.source || 'desktop', message: (reason || ('HTTP ' + res.status)).slice(0, 160), issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0 }, { auth });
-        // 刷新跳已确认吊销：记入本次进程的吊销身份，随后网关 HTML 401 也按结论性 session_dead 处理（session_dead 分支写 credentialInvalid）。
-        { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
+        // 刷新跳已确认吊销：记入本次进程的吊销身份（含签发时刻基线），随后网关 HTML 401 也按结论性 session_dead 处理。
+        markCredentialRevoked(auth);
 
       }
       return null;
@@ -5949,7 +5973,7 @@ async function doRefreshPluginAuth(auth) {
         message: (reason || ('HTTP ' + res.status)).slice(0, 160),
         issuedAt: Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0,
       }, { auth });
-      { const gk = rateLimitKey(auth, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
+      markCredentialRevoked(auth);
     }
     return null;
   }
@@ -8337,9 +8361,34 @@ let rateLimitIdentity = '';
  * 同一账号一旦有请求成功也立即清掉 —— 那说明上游已经认它了（例如重新登录）。
  */
 const credentialInvalidStats = new Map();
-/** 刷新跳已确认吊销的账号身份（`source:uid`）：随后网关 HTML 401 也按结论性 session_dead 处理。 */
-const credentialRevokedIdentities = new Set();
+/**
+ * 刷新跳已确认吊销的账号身份（`source:uid` → 做出吊销结论时凭据的签发毫秒 `issuedAt`，未知记 0）。
+ * 挂签发时刻基线而不是裸 Set：同一账号重新登录得到更晚签发的新令牌时，旧吊销记录自动失效，
+ * 绝不会把新会话的瞬时网关 HTML 401 误杀成 session_dead。
+ */
+const credentialRevokedIdentities = new Map();
 const rateLimitKey = (auth, model) => `${auth?.source || ''}:${auth?.uid || auth?.userId || ''}\0${model || ''}`;
+function authIssuedAtMs(auth) {
+  return Number(auth?.issuedAt) || Number(decodeJwt(auth?.access || '').iat || 0) * 1000 || 0;
+}
+function markCredentialRevoked(auth) {
+  const ident = rateLimitKey(auth, '').split('\0')[0];
+  if (!ident) return;
+  const issued = authIssuedAtMs(auth);
+  const prev = Number(credentialRevokedIdentities.get(ident)) || 0;
+  credentialRevokedIdentities.set(ident, issued > prev ? issued : prev);
+}
+function isCredentialRevokedInMemory(auth) {
+  const ident = rateLimitKey(auth, '').split('\0')[0];
+  if (!ident || !credentialRevokedIdentities.has(ident)) return false;
+  const revokedIssuedAt = Number(credentialRevokedIdentities.get(ident)) || 0;
+  const curIssuedAt = authIssuedAtMs(auth);
+  if (revokedIssuedAt > 0 && curIssuedAt > revokedIssuedAt) {
+    credentialRevokedIdentities.delete(ident);
+    return false;
+  }
+  return true;
+}
 
 /* ── 账号健康存储 + 凭据保险箱（持久化）───────────────────────────────────
  * 对齐 dsh-connect-workbuddy：每个账号的最近一次测量（ok/限流/耗尽/登录被拒…）落盘，
@@ -8373,7 +8422,7 @@ function recordAccountHealth(region, uid, update, authOrOpts = {}) {
   const updateEntry = {
     ...update,
     atMs: update.atMs || Date.now(),
-    region: region === 'global' ? 'global' : 'cn',
+    region: (region === 'global' || region === 'intl') ? 'global' : 'cn',
     ...(credSource ? { credSource } : {}),
   };
   const existing = healthStore.accounts[key];
@@ -8415,7 +8464,7 @@ function clearAccountHealthOnNewCredential(region, uid) {
       if (String(key2).split('\0')[0].endsWith(':' + id)) { credentialInvalidStats.delete(key2); changed = true; }
     }
     if (changed) saveRateStateSoon();
-    for (const ident of [...credentialRevokedIdentities]) if (String(ident).endsWith(':' + id)) credentialRevokedIdentities.delete(ident);
+    for (const ident of [...credentialRevokedIdentities.keys()]) if (String(ident).endsWith(':' + id)) credentialRevokedIdentities.delete(ident);
   }
 }
 
@@ -8677,7 +8726,7 @@ async function refreshPoolCredential(cred, region) {
             }
           } catch { /* ignore */ }
           recordAccountHealth(region || cred.region || 'cn', cred.uid, { outcome: 'credential-rejected', credSource: cred.source || 'desktop', message: msg, source: 'refresh', issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { auth: cred });
-          { const gk = rateLimitKey(cred, '').split('\0')[0]; if (gk) credentialRevokedIdentities.add(gk); }
+          markCredentialRevoked(cred);
           refreshFailedAt.set(key, Date.now());
         }
         return null;
@@ -8886,21 +8935,23 @@ async function probeAccountByUid(uid, { model: wantModel = '', inputTokens = 250
   const payload = { model: targetModel, stream: false, max_tokens: 8, messages: [{ role: 'system', content: 'You are a helpful assistant.' }, { role: 'user', content: filler }] };
   const started = Date.now();
   try {
-    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: { ...cred, source: cred.source || 'desktop', poolOwned: true } });
+    const usedCred = { ...cred, source: cred.source || 'desktop', poolOwned: true };
+    const attempt = await callUpstreamWithChannelFallback(payload, targetModel, 'probe-' + randomUUID(), AbortSignal.timeout(60000), { eligible: false, usedAuth: usedCred });
     const status = Number(attempt.res?.status) || 0;
     if (attempt.res?.ok) {
       recordAccountHealth(region, uid, { outcome: 'ok', source: 'manual-test', modelId: targetModel }, { manual: true });
       return { ok: true, uid, region, modelId: targetModel, charged: charged === true, status, ms: Date.now() - started };
     }
+    const authUsed = attempt.auth || usedCred;
     const text = String(attempt.bodyText || '');
-    const verdict = classifyUpstreamFailure({ status, parsed: attempt.parsed, text, region: upstreamRegion(cred) });
+    const verdict = classifyUpstreamFailure({ status, parsed: attempt.parsed, text, region: upstreamRegion(authUsed) });
     let kind = status === 0 ? 'network' : verdict.kind;
     if ((status === 401 || status === 403) && isGatewayEdgeAuth(status, text)) kind = 'gateway_auth';
     else if (kind === 'auth') kind = 'gateway_auth';
     // 刷新跳已确认吊销（12153）的账号，随后网关 HTML 401 也按结论性 session_dead 归（issue #43）
-    kind = liftKindForRevokedCredential(kind, cred);
+    kind = liftKindForRevokedCredential(kind, authUsed);
     const mapped = outcomeFromKind(kind, { verdict, model: targetModel });
-    if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160), issuedAt: Number(cred.issuedAt) || Number(decodeJwt(cred.access || '').iat || 0) * 1000 || 0 }, { manual: true, auth: cred });
+    if (mapped) recordAccountHealth(region, uid, { ...mapped, source: 'manual-test', modelId: targetModel, message: redactSecrets(text).slice(0, 160), issuedAt: Number(authUsed.issuedAt) || Number(decodeJwt(authUsed.access || '').iat || 0) * 1000 || 0 }, { manual: true, auth: authUsed });
     return { ok: false, uid, region, modelId: targetModel, status, kind, outcome: mapped?.outcome || 'failed', message: redactSecrets(text).slice(0, 200), ms: Date.now() - started };
   } catch (e) {
     return { ok: false, uid, region, modelId: targetModel, error: 'probe-failed', message: String(e?.message || e).slice(0, 200), ms: Date.now() - started };
@@ -8925,10 +8976,14 @@ async function getCatalogCachedOrFetch() {
  */
 function liftKindForRevokedCredential(kind, auth) {
   if (kind !== 'gateway_auth' && kind !== 'auth') return kind;
-  const ident = rateLimitKey(auth, '').split('\0')[0];
-  if (ident && credentialRevokedIdentities.has(ident)) return 'session_dead';
-  // 也认已经落盘的结论性吊销（桥重启后进程内集合为空，但 health 仍记着 credential-rejected）
+  if (isCredentialRevokedInMemory(auth)) return 'session_dead';
+  // 也认已经落盘的结论性吊销（桥重启后进程内记录为空，但 health 仍记着 credential-rejected）
   return credentialKnownRejected(auth) ? 'session_dead' : kind;
+}
+function liftVerdictForRevokedCredential(verdict, auth) {
+  if (!verdict) return verdict;
+  const nextKind = liftKindForRevokedCredential(verdict.kind, auth);
+  return nextKind === verdict.kind ? verdict : { ...verdict, kind: nextKind, retryable: false, accountSwitchable: true };
 }
 
 /*
@@ -9198,7 +9253,7 @@ function noteFailureStats(auth, model, attempt) {
     const hUid = String(auth.uid || auth.userId || '');
     const mapped = outcomeFromKind(effectiveKind, { verdict: verdictForStats, now: Date.now(), model });
     if (mapped && hUid) {
-      recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', hUid, { ...mapped, source: 'live-request', modelId: model, ...(text ? { message: text.slice(0, 180) } : {}) }, { auth });
+      recordAccountHealth(upstreamRegion(auth) === 'intl' ? 'global' : 'cn', hUid, { ...mapped, source: 'live-request', modelId: model, ...(text ? { message: redactSecrets(text).slice(0, 180) } : {}) }, { auth });
     }
   } catch { /* 健康记录失败不影响统计 */ }
   switch (effectiveKind) {
@@ -18705,12 +18760,12 @@ if (url.pathname === '/v1/quota') {
           log('upstream error', up.status, redactSecrets(text).slice(0, 300));
           const channelRejected = attempt.channelRejected === true;
           const authFailure = upstreamAuthFailure(up, parsed);
-          const verdict = classifyUpstreamFailure({
+          const verdict = liftVerdictForRevokedCredential(classifyUpstreamFailure({
             status: up.status,
             parsed,
             text,
             region: attempt.auth ? upstreamRegion(attempt.auth) : 'intl',
-          });
+          }), attempt.auth);
           const extCode = upstreamDetailCode(parsed);
           const message = failureMessage(verdict, up.status, { authFailure, channelRejected, attempt });
           recordRequest({
@@ -19366,12 +19421,12 @@ if (url.pathname === '/v1/quota') {
         if (!up.ok) {
           const authFailure = upstreamAuthFailure(up, parsed);
           const channelRejected = attempt.channelRejected === true;
-          const verdict = classifyUpstreamFailure({
+          const verdict = liftVerdictForRevokedCredential(classifyUpstreamFailure({
             status: up.status,
             parsed,
             text,
             region: attempt.auth ? upstreamRegion(attempt.auth) : 'intl',
-          });
+          }), attempt.auth);
           const extCode = upstreamDetailCode(parsed);
           const message = failureMessage(verdict, up.status, { authFailure, channelRejected, attempt });
           log('upstream error (anthropic)', up.status, redactSecrets(text).slice(0, 300));
@@ -19664,12 +19719,12 @@ if (url.pathname === '/v1/quota') {
           log('upstream error (responses)', up.status, redactSecrets(text).slice(0, 300));
           const authFailure = upstreamAuthFailure(up, parsed);
           const channelRejected = attempt.channelRejected === true;
-          const verdict = classifyUpstreamFailure({
+          const verdict = liftVerdictForRevokedCredential(classifyUpstreamFailure({
             status: up.status,
             parsed,
             text,
             region: attempt.auth ? upstreamRegion(attempt.auth) : 'intl',
-          });
+          }), attempt.auth);
           const message = failureMessage(verdict, up.status, { authFailure, channelRejected, attempt });
           const errorCode = authFailure
             ? 'upstream_auth_error'

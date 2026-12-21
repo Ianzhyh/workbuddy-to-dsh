@@ -30,7 +30,7 @@ const errFd = openSync(errLog, 'a');
  * 会继承指向客户端版本化 shim 的 --require 路径，客户端升级后该路径失效，
  * 之后任何用 node 拉起的子进程都会启动即失败。代理变量保留（上游 curl 需要）。
  */
-const cleanEnv = { ...process.env };
+const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
 delete cleanEnv.NODE_OPTIONS;
 
 const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {

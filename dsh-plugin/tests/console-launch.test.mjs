@@ -93,3 +93,14 @@ test('② 但**不能**因此误杀无关进程（安全边界仍在）', () => 
   assert.doesNotMatch(src, /if \(expected && actual\) return \{ ok: true/,
     '不能仅凭"上报了 build"就认（那会误杀别人的服务）');
 });
+
+test('③ Electron 宿主下 bridge / console 子进程在 ...this.env 之后仍强制保留 ELECTRON_RUN_AS_NODE=1（issue #45）', () => {
+  for (const rel of ['dsh-plugin/lib/bridge.mjs', 'dsh-plugin/lib/console.mjs']) {
+    const src = read(rel);
+    const spreadIdx = src.indexOf('...this.env');
+    assert.ok(spreadIdx > 0, `${rel} 应展开 ...this.env`);
+    const afterSpread = src.slice(spreadIdx, spreadIdx + 400);
+    assert.match(afterSpread, /ELECTRON_RUN_AS_NODE:\s*'1'/,
+      `${rel} 必须在 ...this.env 之后再次钉死 ELECTRON_RUN_AS_NODE: '1'`);
+  }
+});

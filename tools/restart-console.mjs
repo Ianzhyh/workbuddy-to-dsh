@@ -71,7 +71,7 @@ try {
 } catch { /* 日志打不开就丢弃输出，不能挡住重启 */ }
 
 function cleanEnv() {
-  const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' };
+  const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0', ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
   delete e.NODE_OPTIONS;
   return e;
 }

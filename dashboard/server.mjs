@@ -1977,7 +1977,7 @@ function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = ''
         '--to', to,
         '--rollback-sha', from,
       ];
-      const env = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' };
+      const env = { ...process.env, DASHBOARD_OPEN_BROWSER: '0', ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
       delete env.NODE_OPTIONS;
       const child = spawn(process.execPath, args, {
         cwd: config.paths.root,

@@ -28,7 +28,7 @@ const host = join(ROOT, 'tools', 'tray-host.mjs');
 // Detached children inherit no file handle, so the launcher window can
 // close normally; the tray host and ps1 own their own logs (tray.log /
 // tray.trace.log) for diagnostics.
-const cleanEnv = { ...process.env };
+const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
 delete cleanEnv.NODE_OPTIONS; // 同 launch-detached：不继承会话的版本化 shim
 const child = spawn(process.execPath, [host], {
   cwd: ROOT,

@@ -13,7 +13,7 @@
  * 只写 HKCU（当前用户），不需要管理员权限；非 Windows 返回 supported:false。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 export const AUTOSTART_RUN_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const AUTOSTART_VALUE_NAME = 'WorkBuddyBridgeTray';
@@ -23,6 +23,39 @@ const trim = (s) => String(s || '').trim().slice(0, 300);
 /** 开机自启命令：与 tray-manager.ps1 的 Get-AutoStartCommand 同格式。 */
 export function autostartCommand(nodePath, root) {
   return `"${nodePath}" "${join(root, 'tools', 'autostart.mjs')}"`;
+}
+
+/**
+ * Windows 登录自启由 Explorer 直接执行 HKCU\...\Run 命令，没有 ELECTRON_RUN_AS_NODE=1。
+ * 若控制台由 Electron 宿主（如 DeepSeek Harness.exe）拉起，直接把 process.execPath 写进
+ * Run 键会在每次开机弹宿主 GUI 窗口而不是跑托盘脚本。此处优先解析独立的 node.exe。
+ */
+export function resolveAutostartNodePath(nodePath, {
+  platform = process.platform,
+  isElectron = Boolean(process.versions?.electron),
+  run = spawnSync,
+} = {}) {
+  const raw = String(nodePath || '').trim();
+  const base = basename(raw.replace(/\\/g, '/')).toLowerCase();
+  const looksLikeNode = base === 'node' || base === 'node.exe';
+  if (platform !== 'win32' || (looksLikeNode && !isElectron)) {
+    return { ok: true, nodePath: raw };
+  }
+  try {
+    const r = run('where.exe', ['node'], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+    if (r && r.status === 0) {
+      const hit = String(r.stdout || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find((p) => p && /node\.exe$/i.test(p));
+      if (hit) return { ok: true, nodePath: hit };
+    }
+  } catch { /* ignore */ }
+  return {
+    ok: false,
+    nodePath: '',
+    error: '当前控制台运行在 Electron 宿主下且未找到独立的 node.exe，不能把宿主程序写入开机自启动（否则开机只会拉起宿主窗口）；请安装 Node.js 或通过 启动.cmd 设置开机自启。',
+  };
 }
 
 function runPs(script, env, { run = spawnSync, platform = process.platform } = {}) {
@@ -177,11 +210,15 @@ export async function readAutostartAsync({
  * 开启 / 关闭开机自启。
  * @returns {{supported:boolean, enabled:boolean, command?:string, error?:string}}
  */
-export function setAutostart(enabled, { platform = process.platform, root = '', nodePath = process.execPath, run = spawnSync } = {}) {
+export function setAutostart(enabled, { platform = process.platform, root = '', nodePath = process.execPath, isElectron = Boolean(process.versions?.electron), run = spawnSync } = {}) {
   if (platform !== 'win32') return { supported: false, enabled: false, error: '仅 Windows 支持开机自启动' };
   if (enabled) {
     if (!root) return { supported: true, enabled: false, error: '缺少项目目录' };
-    const command = autostartCommand(nodePath, root);
+    const resolved = resolveAutostartNodePath(nodePath, { platform, isElectron, run });
+    if (!resolved.ok) {
+      return { supported: true, enabled: readAutostart({ platform, run }).enabled, error: resolved.error };
+    }
+    const command = autostartCommand(resolved.nodePath, root);
     const r = runPs(ENABLE_SCRIPT, { WB_AUTOSTART_CMD: command }, { run, platform });
     if (!r || r.status !== 0) {
       return { supported: true, enabled: readAutostart({ platform, run }).enabled, error: trim(r?.stderr || r?.stdout || '写入开机自启动失败') };

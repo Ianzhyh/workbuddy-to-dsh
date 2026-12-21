@@ -764,6 +764,8 @@ config.dashboard.url = `http://${config.dashboard.host}:${config.dashboard.port}
 export function bridgeEnv(overrides = {}) {
   return {
     ...process.env,
+    // 控制台本身由 Electron 宿主（DSH Desktop）拉起时，确保桥子进程也始终以 Node 模式运行（issue #45）。
+    ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
     WORKBUDDY_HOST: config.bridge.host,
     WORKBUDDY_PORT: String(config.bridge.port),
     WORKBUDDY_DATA_DIR: config.paths.data,

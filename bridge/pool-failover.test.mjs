@@ -389,6 +389,91 @@ test('刷新已判吊销 + 网关 HTML 401：手动账号探测 kind/outcome 必
   } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
 });
 
+test('刷新已判吊销 + 网关 HTML 401（无备号可换）：三条协议最终出口仍应提升 session_dead 并返回 x-should-retry: false（issue #43）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-revoked-noretries-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '401-html', a2: '401-html', gl: '401-html' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3',
+    WORKBUDDY_FAILOVER_GAP_MS: '10',
+    WORKBUDDY_FAILOVER_MAX_HOPS: '0',
+    WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    const rChat = await chat(bridge.baseUrl);
+    await rChat.text();
+    assert.equal(rChat.status, 502);
+    assert.equal(rChat.headers.get('x-should-retry'), 'false', '/v1/chat/completions 必须带 x-should-retry: false');
+    assert.equal(rChat.headers.get('retry-after'), '0');
+
+    const rMsg = await fetch(bridge.baseUrl + '/v1/messages', {
+      method: 'POST',
+      headers: { ...authHdr, 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    await rMsg.text();
+    assert.equal(rMsg.status, 502);
+    assert.equal(rMsg.headers.get('x-should-retry'), 'false', '/v1/messages 必须带 x-should-retry: false');
+    assert.equal(rMsg.headers.get('retry-after'), '0');
+
+    const rResp = await fetch(bridge.baseUrl + '/v1/responses', {
+      method: 'POST',
+      headers: { ...authHdr, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', input: 'hi' }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    await rResp.text();
+    assert.equal(rResp.status, 502);
+    assert.equal(rResp.headers.get('x-should-retry'), 'false', '/v1/responses 必须带 x-should-retry: false');
+    assert.equal(rResp.headers.get('retry-after'), '0');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
+test('同账号重新登录后遇瞬时网关 HTML 401：旧进程内吊销记录不得误杀新会话（issue #43 + #44 交叉场景）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-pool-relogin-html401-'));
+  const accounts = writeAccounts(home);
+  const byToken = new Map([[accounts.a1.token, 'a1'], [accounts.a2.token, 'a2'], [accounts.gl.token, 'gl']]);
+  const behaviors = { a1: '401-html', a2: '401-html', gl: 'ok' };
+  const upstream = await startUpstream((token) => { const who = byToken.get(token); return who ? { who, behavior: behaviors[who] } : null; });
+  const env = isolatedEnv(home, upstream.base, {
+    WORKBUDDY_ACCOUNT_FAILOVER_AFTER: '3',
+    WORKBUDDY_FAILOVER_GAP_MS: '10',
+    WORKBUDDY_FAILOVER_MAX_HOPS: '0',
+    WORKBUDDY_AUTH_FILE: accounts.a1.file,
+    WORKBUDDY_ACCOUNT_VAULT_REFRESH: '0',
+  });
+  const bridge = await startBridge(home, env);
+  try {
+    // 1) 旧令牌触发 refresh 12153 吊销（进入进程内 credentialRevokedIdentities + 落盘 credential-rejected）
+    const r1 = await chat(bridge.baseUrl);
+    await r1.text();
+    const key = accountHealthKey('cn', accounts.a1.uid);
+    let hs = await healthStoreOf(bridge.baseUrl);
+    assert.equal(hs.accounts.find((x) => x.key === key)?.outcome, 'credential-rejected');
+
+    // 2) 用户重新登录同一账号 a1（更晚签发的新令牌），随后恰好撞上一次瞬时 APISIX 网关 HTML 401
+    const freshTok = reloginDesktop(accounts.a1.file, accounts.a1.uid);
+    byToken.set(freshTok, 'a1');
+    behaviors.a1 = '401-html';
+    const r2 = await chat(bridge.baseUrl);
+    await r2.text();
+    hs = await healthStoreOf(bridge.baseUrl);
+    const afterTransient = hs.accounts.find((x) => x.key === key);
+    assert.notEqual(
+      afterTransient?.outcome,
+      'credential-rejected',
+      `重新登录后新令牌遇到瞬时网关 HTML 401 不得被旧吊销集合误杀：${JSON.stringify(afterTransient)}`,
+    );
+    assert.equal(afterTransient?.outcome, 'gateway-auth');
+    assert.equal(r2.headers.get('x-should-retry'), null, '新会话的瞬时网关 401 不应被标成确定性不可重试');
+  } finally { await bridge.stop(); await upstream.close(); try { rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ } }
+});
+
 test('旧快照不误清：同账号旧签发时间的快照重写文件，不会清掉新凭据下的吊销结论', { timeout: 90_000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'wb-pool-oldsnap-'));
   const accounts = writeAccounts(home);

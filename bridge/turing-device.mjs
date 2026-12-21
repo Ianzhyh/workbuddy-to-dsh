@@ -46,7 +46,12 @@ const WORKER_ENV_ALLOW = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  // DSH 桌面端以 Electron 作为 process.execPath 跑桥（dsh-plugin/lib/bridge.mjs 传 ELECTRON_RUN_AS_NODE=1）；
+  // 子进程丢掉该标志会按 GUI 模式拉起 Electron，报缓存错误并反复抢焦点（issue #45）。
+  'ELECTRON_RUN_AS_NODE',
 ];
+const WORKER_ENV_ALLOW_LC = new Set(WORKER_ENV_ALLOW.map((k) => k.toLowerCase()));
+const CHROMIUM_GUI_RE = /Unable to (?:move|create) the cache|Passthrough is not supported|gpu_process|second-instance/i;
 
 function envOff(value) {
   return /^(?:0|false|off|no)$/i.test(String(value == null ? '' : value).trim());
@@ -306,6 +311,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   const now = opts.now || Date.now;
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnImpl = opts.spawn || spawnChild;
+  const execPath = opts.execPath || process.execPath;
+  const isElectron = Boolean(opts.isElectron ?? process.versions?.electron);
   const workerPath = opts.workerPath || DEFAULT_WORKER;
   const defaultProductVersion = typeof opts.defaultProductVersion === 'function'
     ? opts.defaultProductVersion
@@ -341,6 +348,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
   let inflight = null;
   let timer = null;
   let stopped = false;
+  /** 追踪在途 worker 子进程，stop() 时立即清理，避免桥重启/退出后残留孤儿 Electron/Node 进程。 */
+  const activeChildren = new Set();
 
   const resolveSdk = () => {
     if (sdkChecked) return sdkMeta;
@@ -379,12 +388,23 @@ export function createTuringDeviceTokenProvider(opts = {}) {
      * 系统路径与代理/TLS 变量（SDK 要加载同目录 DLL 并访问 Turing 服务）。
      */
     const workerEnv = {};
-    for (const key of WORKER_ENV_ALLOW) {
-      if (env[key] !== undefined) workerEnv[key] = env[key];
+    // Windows 环境变量名大小写不敏感（如 ProgramFiles / CommonProgramFiles / Electron_Run_As_Node）；
+    // 传入普通对象副本时按小写白名单匹配，避免只写全大写键名导致静默漏传。
+    for (const [key, val] of Object.entries(env)) {
+      if (val !== undefined && WORKER_ENV_ALLOW_LC.has(key.toLowerCase())) {
+        workerEnv[key] = val;
+      }
+    }
+    // 宿主本身运行在 Electron 下时，无论父环境是否保留/覆盖了该标志（含不同大小写键），都强制以 Node 模式拉起 worker（issue #45）。
+    if (isElectron) {
+      for (const key of Object.keys(workerEnv)) {
+        if (key.toLowerCase() === 'electron_run_as_node' && key !== 'ELECTRON_RUN_AS_NODE') delete workerEnv[key];
+      }
+      workerEnv.ELECTRON_RUN_AS_NODE = '1';
     }
     const productVersion = meta.productVersion || String(defaultProductVersion() || '') || '5.9.3';
     try {
-      child = spawnImpl(process.execPath, [workerPath, mode], {
+      child = spawnImpl(execPath, [workerPath, mode], {
         env: {
           ...workerEnv,
           TURING_SDK_DIR: meta.dir,
@@ -401,12 +421,14 @@ export function createTuringDeviceTokenProvider(opts = {}) {
       resolve({ ok: false, reason: 'spawn-failed', message: String(error?.message || error) });
       return;
     }
+    activeChildren.add(child);
     let stdout = '';
     let stderr = '';
     let done = false;
     const finish = (value) => {
       if (done) return;
       done = true;
+      activeChildren.delete(child);
       clearTimeout(killTimer);
       resolve(value);
     };
@@ -415,6 +437,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
       finish({ ok: false, reason: 'timeout', message: `worker timeout after ${requestTimeoutMs + 2500}ms` });
     }, requestTimeoutMs + 2500);
     killTimer.unref?.();
+    child.stdout?.setEncoding?.('utf8');
+    child.stderr?.setEncoding?.('utf8');
     child.stdout?.on('data', (chunk) => { if (stdout.length < 32 * 1024) stdout += chunk; });
     child.stderr?.on('data', (chunk) => { if (stderr.length < 4096) stderr += chunk; });
     child.on('error', (error) => finish({ ok: false, reason: 'spawn-failed', message: String(error?.message || error) }));
@@ -436,10 +460,12 @@ export function createTuringDeviceTokenProvider(opts = {}) {
         }
         return;
       }
+      const rawErr = (stderr || stdout || `worker exited ${code}`).replace(/\s+/g, ' ').slice(0, 200);
+      const hint = CHROMIUM_GUI_RE.test(rawErr) ? ' (Electron host booted in GUI mode; ensure ELECTRON_RUN_AS_NODE=1)' : '';
       finish({
         ok: false,
         reason: 'bad-output',
-        message: (stderr || stdout || `worker exited ${code}`).replace(/\s+/g, ' ').slice(0, 200),
+        message: `${rawErr}${hint}`.slice(0, 240),
       });
     });
   });
@@ -586,6 +612,10 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     stop() {
       stopped = true;
       if (timer) { clearTimeout(timer); timer = null; }
+      for (const child of [...activeChildren]) {
+        activeChildren.delete(child);
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
     },
   };
 }

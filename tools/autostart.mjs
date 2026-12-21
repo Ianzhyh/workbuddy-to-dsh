@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const log = openSync(join(ROOT, 'dashboard', 'autostart.log'), 'a');
 
-const cleanEnv = { ...process.env };
+const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
 delete cleanEnv.NODE_OPTIONS; // 登录自启不应继承会话级 shim 路径
 for (const script of ['launch-detached.mjs', 'launch-tray.mjs']) {
   const child = spawn(process.execPath, [join(ROOT, 'tools', script)], {
