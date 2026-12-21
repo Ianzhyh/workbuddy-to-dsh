@@ -17,6 +17,24 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.27.2] - 2026-12-21
+
+### Fixed
+
+- **Windows 下 DSH Electron 宿主运行 Turing 设备校验反复抢焦点（issue #45）**：
+  - `bridge/turing-device.mjs` 的 `WORKER_ENV_ALLOW` 加入 `ELECTRON_RUN_AS_NODE` 并改为大小写不敏感匹配（兼容 Windows 混合大小写环境变量如 `ProgramFiles` / `Electron_Run_As_Node`）；宿主处于 Electron 环境（`process.versions.electron`）时无论父环境如何都强制注入 `ELECTRON_RUN_AS_NODE=1`，彻底消除子进程按 GUI 模式拉起 `DeepSeek Harness.exe` 导致的 Chromium 缓存报错（`bad-output`）与 `second-instance` 抢焦点。
+  - `turing-device` 追踪在途 worker 子进程，`stop()` 时立即终止，避免桥重启或退出后残留孤儿 Electron/Node 进程；`stdout`/`stderr` 显式设 UTF-8 解码，并在命中 Chromium GUI 缓存报错特征时输出明确排查提示。
+  - 全仓库 Electron 子进程拉起入口统一封口：`dsh-plugin/lib/bridge.mjs` 与 `dsh-plugin/lib/console.mjs` 将 `ELECTRON_RUN_AS_NODE: '1'` 放在 `...this.env` 之后防止被调用方覆盖；`config.mjs`（`bridgeEnv`）、`dashboard/server.mjs` 与 `tools/{restart-console,launch-detached,launch-tray,autostart}.mjs` 在 Electron 宿主下统一强制保留 `ELECTRON_RUN_AS_NODE=1`。
+- **Electron 宿主下 Windows 开机自启防护**：`lib/autostart.mjs` 新增 `resolveAutostartNodePath`，当控制台由 Electron 宿主拉起时优先解析独立的 `node.exe` 写入 `HKCU\...\Run`；找不到独立 Node 时明确拒绝写入，避免每次开机直接弹宿主 GUI 窗口。
+- **登录目录自动恢复边界补全（issue #44 扩展）**：`upgradeLegacyAuthSelection` 扩展为兜底态升级（`isUpgradeableFallbackAuthPath`）——不仅覆盖旧目录 `CodeBuddyExtension` 副本，也覆盖启动时共享目录仅有历史快照（`workbuddy-desktop.<ts>.info`）以及空目录启动后登录国际版（`workbuddy-desktop-ai.info`）的场景；仍严格保持「已指向共享目录有效活动文件时不跨客户端来回切、显式 `WORKBUDDY_AUTH_FILE` 不动」的不变量。
+- **已吊销账号的同账号重登防误杀与协议出口对齐（issue #43 扩展）**：
+  - 进程内 `credentialRevokedIdentities` 由裸 `Set` 升级为带 `issuedAt` 基线的 `Map`，且 `readStoredAuth` 读到更晚签发的新凭据时统一调用 `clearAccountHealthOnNewCredential`（一并清空健康记录、`credentialInvalidStats` 与进程内吊销记录），避免同账号重登后遇到瞬时网关 HTML 401 被旧吊销记录误判为 `session_dead` / `credential-rejected`。
+  - `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 三条最终失败出口统一经 `liftVerdictForRevokedCredential` 提升，补齐确定性响应头 `x-should-retry: false` 与 `retry-after: 0`；修复 `probeAccountByUid` 在 `cred.source` 缺失时的身份键不一致、`recordAccountHealth` 将 `intl` 误记为 `cn`，以及 `noteFailureStats` 落盘消息脱敏。
+
+### Tests
+
+- 新增回归用例：`bridge/turing-device.test.mjs`（`ELECTRON_RUN_AS_NODE` 透传、大小写不敏感匹配与 Electron 强制注入、`stop()` 清理在途子进程、Chromium 缓存报错提示）、`bridge/bridge.test.mjs`（共享目录历史快照升级、空目录启动后登录国际版自动切换）、`bridge/pool-failover.test.mjs`（三条协议出口 `x-should-retry: false`、同账号重登后遇瞬时网关 HTML 401 不误杀）、`lib/autostart.test.mjs`（Electron 宿主解析独立 `node.exe` / 无 Node 拒绝写入）、`dsh-plugin/tests/console-launch.test.mjs`（`...this.env` 之后强制保留 `ELECTRON_RUN_AS_NODE: '1'`）。
+
 ## [1.27.1] - 2026-12-21
 
 ### Fixed
