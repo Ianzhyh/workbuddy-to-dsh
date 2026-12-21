@@ -58,14 +58,18 @@ export const TooltipLayer: React.FC = () => {
       if (to && cur.el.contains(to)) return;
       hide();
     };
+    const onScroll = () => {
+      if (!activeRef.current) return;
+      hide();
+    };
     document.addEventListener('mouseover', onOver, true);
     document.addEventListener('mouseout', onOut, true);
-    window.addEventListener('scroll', hide, true);
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('blur', hide);
     return () => {
       document.removeEventListener('mouseover', onOver, true);
       document.removeEventListener('mouseout', onOut, true);
-      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('blur', hide);
       restore();
     };

@@ -52,7 +52,7 @@ import { configureSubmissionStore, isFailedMediaStatus, isTerminalMediaStatus, p
 import { pickAutoRestoreTargets, chooseAuthPathAfterAutoRestore, AUTO_RESTORE_COOLDOWN_MS } from './account-auto-restore.mjs';
 import { createTuringDeviceTokenProvider } from './turing-device.mjs';
 import { accountHealthKey, normalizeHealthStore, normalizeHealthEntry, mergeProbe, exclusionOf, outcomeFromKind, isGatewayEdgeAuth, healthOutcomeLabel, recoversAtOf, shouldClearHealthForNewCredential } from '../lib/account-health.mjs';
-import { rankPoolCandidates } from '../lib/failover.mjs';
+import { rankPoolCandidates, selectCollaborativeAccount } from '../lib/failover.mjs';
 import { readModelPrefs as readSharedModelPrefs } from '../lib/model-prefs.mjs';
 
 /**
@@ -1505,9 +1505,76 @@ function wbExeInDir(dir) {
 }
 
 /** 磁盘浅扫描：盘根 → {App | Program Files | Tencent | …} → {含 workbuddy 的目录} → exe。 */
+const WB_LINUX_BIN_RE = /^(?:workbuddy(?:\s*|-)?ai|workbuddy|codebuddy(?:\s*|-)?ai|codebuddy)(?:-[A-Za-z0-9._-]+)?(?:\.AppImage)?$/i;
+
+function wbParseLinuxDesktopExec(content) {
+  const m = /^\s*Exec\s*=\s*(.+?)\s*$/mu.exec(String(content || ''));
+  if (!m) return '';
+  const line = m[1].trim();
+  if (/workbuddy-bridge|dashboard\/server\.mjs|\.m?js\b/i.test(line)) return '';
+  let raw = line;
+  if (raw.startsWith('"')) {
+    const end = raw.indexOf('"', 1);
+    if (end > 1) raw = raw.slice(1, end);
+  } else {
+    raw = raw.replace(/\s+%[fFuUdDnNickvm]\b/gu, '').trim().split(/\s+/)[0] || '';
+  }
+  if (!raw || !/(?:workbuddy|codebuddy)/i.test(basename(raw))) return '';
+  return raw;
+}
+
+function wbLinuxScan() {
+  const home = HOME_FOR_AUTH;
+  const out = [];
+  const push = (p) => { if (p && !out.includes(p)) out.push(p); };
+  const desktopDirs = [
+    join(String(process.env.XDG_DATA_HOME || join(home, '.local', 'share')), 'applications'),
+    '/usr/share/applications',
+    '/usr/local/share/applications',
+  ];
+  for (const dir of desktopDirs) {
+    try {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isFile() || !e.name.endsWith('.desktop') || !WB_DIR_KEYWORD_RE.test(e.name)) continue;
+        try {
+          const exe = wbParseLinuxDesktopExec(readFileSync(join(dir, e.name), 'utf8'));
+          if (exe && existsSync(exe)) push(exe);
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+  for (const root of ['/opt', '/usr/lib', join(home, '.local', 'opt'), join(home, 'Applications')]) {
+    try {
+      for (const e of readdirSync(root, { withFileTypes: true })) {
+        const full = join(root, e.name);
+        if (!WB_DIR_KEYWORD_RE.test(e.name)) continue;
+        if (!e.isDirectory()) {
+          if (/\.AppImage$/i.test(e.name) && !/bridge/i.test(e.name) && WB_LINUX_BIN_RE.test(e.name) && existsSync(full)) push(full);
+          continue;
+        }
+        for (const v of wbVersionedInstallExes(full)) push(v);
+        for (const name of ['workbuddy', 'workbuddy-ai', 'WorkBuddy', 'WorkBuddyAI', 'codebuddy']) {
+          const p = join(full, name);
+          if (existsSync(p)) push(p);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  for (const binDir of [join(home, '.local', 'bin'), '/usr/local/bin', '/usr/bin']) {
+    try {
+      for (const e of readdirSync(binDir, { withFileTypes: true })) {
+        if (e.isDirectory() || /bridge/i.test(e.name) || !WB_LINUX_BIN_RE.test(e.name)) continue;
+        const p = join(binDir, e.name);
+        if (existsSync(p)) push(p);
+      }
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
 function wbScan() {
   if (process.platform === 'darwin') {
-    // 包名可能被改：按名字找 .app，再读 plist
+    // 包名可能被改，或放在子目录（如 /Applications/Tencent/WorkBuddy.app）
     const found = [];
     for (const app of wbMacAppDirs()) {
       for (const p of wbMacAppExeCandidates(app)) {
@@ -1515,6 +1582,9 @@ function wbScan() {
       }
     }
     return found;
+  }
+  if (process.platform === 'linux') {
+    return wbLinuxScan();
   }
   if (process.platform !== 'win32') return [];
   const found = [];
@@ -1749,9 +1819,19 @@ function wbMacAppDirs() {
   for (const root of ['/Applications', join(homedir(), 'Applications')]) {
     try {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory() && /\.app$/i.test(entry.name) && WB_DIR_KEYWORD_RE.test(entry.name)) {
-          out.push(join(root, entry.name));
+        if (!entry.isDirectory()) continue;
+        const full = join(root, entry.name);
+        if (/\.app$/i.test(entry.name) && WB_DIR_KEYWORD_RE.test(entry.name)) {
+          out.push(full);
+          continue;
         }
+        try {
+          for (const sub of readdirSync(full, { withFileTypes: true })) {
+            if (sub.isDirectory() && /\.app$/i.test(sub.name) && WB_DIR_KEYWORD_RE.test(sub.name)) {
+              out.push(join(full, sub.name));
+            }
+          }
+        } catch { /* ignore */ }
       }
     } catch {
       /* 目录不存在 / 无权限 */
@@ -1862,7 +1942,18 @@ function workBuddyStaticCandidates() {
       out.push(...wbMacAppExeCandidates(app));
     }
   } else {
-    out.push('/opt/WorkBuddy/workbuddy');
+    for (const p of [
+      '/opt/WorkBuddy/workbuddy',
+      '/opt/WorkBuddy AI/workbuddy-ai',
+      '/opt/WorkBuddyAI/workbuddy-ai',
+      '/opt/CodeBuddy/codebuddy',
+      '/usr/lib/workbuddy/workbuddy',
+      '/usr/local/bin/workbuddy',
+      join(HOME_FOR_AUTH, '.local', 'bin', 'workbuddy'),
+      join(HOME_FOR_AUTH, '.local', 'opt', 'WorkBuddy', 'workbuddy'),
+    ]) {
+      out.push(p);
+    }
   }
   return out;
 }
@@ -2090,12 +2181,46 @@ function wbExtractExePaths(signal) {
 }
 
 /** 系统信号兜底（Windows）。成功缓存；失败 2 分钟内不重试；任何异常静默返回 []。 */
+async function wbProbePosixSystemSignals() {
+  const hits = [];
+  const push = (p) => {
+    const clean = String(p || '').trim();
+    if (!clean || clean.includes('workbuddy-bridge') || /\.m?js$/i.test(clean)) return;
+    if (!hits.includes(clean) && existsSync(clean)) hits.push(clean);
+  };
+  if (process.platform === 'darwin') {
+    const rMd = await runChild('mdfind', ["kMDItemKind == 'Application' && (kMDItemFSName == '*WorkBuddy*' || kMDItemFSName == '*CodeBuddy*')"], { timeout: 8000 });
+    for (const line of String(rMd.stdout || '').split(/\r?\n/)) {
+      const app = line.trim();
+      if (/\.app$/i.test(app) && WB_DIR_KEYWORD_RE.test(app)) {
+        for (const p of wbMacAppExeCandidates(app)) push(p);
+      }
+    }
+    const rPs = await runChild('ps', ['-axo', 'comm='], { timeout: 4000 });
+    for (const line of String(rPs.stdout || '').split(/\r?\n/)) {
+      const m = /(\/[^\n]*?\.app\/Contents\/MacOS\/[^\s]+)/i.exec(line.trim());
+      if (m && WB_DIR_KEYWORD_RE.test(m[1])) push(m[1]);
+    }
+  } else if (process.platform === 'linux') {
+    const rPs = await runChild('ps', ['-eo', 'args='], { timeout: 4000 });
+    for (const line of String(rPs.stdout || '').split(/\r?\n/)) {
+      const m = /(\/[^\s]*(?:workbuddy|codebuddy)[^\s]*)/i.exec(line.trim());
+      if (m && WB_LINUX_BIN_RE.test(basename(m[1]))) push(m[1]);
+    }
+  }
+  if (hits.length) wbSysHits = hits;
+  return hits;
+}
+
 async function wbProbeSystemSignals() {
   if (wbSysHits && wbSysHits.some((p) => existsSync(p))) return wbSysHits;
   wbSysHits = null; // 陈旧：命中都已不存在 → 允许重探（由防抖限制频率）
-  if (process.platform !== 'win32') return [];
   if (Date.now() - wbSysProbeAt < WB_SYS_PROBE_MIN_INTERVAL_MS) return [];
   wbSysProbeAt = Date.now();
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    return wbProbePosixSystemSignals();
+  }
+  if (process.platform !== 'win32') return [];
 
   let signal;
   try {
@@ -2985,17 +3110,34 @@ const CREDENTIAL_FAILOVER = (() => {
 })();
 /** 未用 env 锁定时的运行时选择（登录成功后切到 plugin，面板可切回）。 */
 let credentialSourcePreference = null;
+function hasExecutableInPath(cmd, extraPaths = []) {
+  for (const p of extraPaths) {
+    try { if (p && existsSync(p)) return true; } catch { /* ignore */ }
+  }
+  const pathVal = String(process.env.PATH || '');
+  for (const dir of pathVal.split(process.platform === 'win32' ? ';' : ':').filter(Boolean)) {
+    try { if (existsSync(join(dir, cmd))) return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+
+const CREDENTIAL_STORE_EXPLICIT = String(process.env.WORKBUDDY_CREDENTIAL_STORE || '').trim().toLowerCase();
+let credentialStoreAutoMode = '';
 const CREDENTIAL_STORE_MODE = (() => {
-  const raw = String(process.env.WORKBUDDY_CREDENTIAL_STORE || '').trim().toLowerCase();
-  if (raw === 'memory' || raw === 'dpapi' || raw === 'file') return raw;
-  return process.platform === 'win32' ? 'dpapi' : 'file';
+  const raw = CREDENTIAL_STORE_EXPLICIT;
+  if (raw === 'memory' || raw === 'dpapi' || raw === 'keychain' || raw === 'secret-service' || raw === 'file') return raw;
+  if (process.platform === 'win32') return 'dpapi';
+  if (process.platform === 'darwin' && existsSync('/usr/bin/security')) return 'keychain';
+  if (process.platform === 'linux' && process.env.DBUS_SESSION_BUS_ADDRESS && hasExecutableInPath('secret-tool', ['/usr/bin/secret-tool', '/usr/local/bin/secret-tool'])) {
+    return 'secret-service';
+  }
+  return 'file';
 })();
 /**
- * file 模式的密钥来源：优先环境变量（不落盘），否则用 store.key。
- * 环境变量支持 64 位 hex / base64(32B) 原始密钥，其余按口令经 scrypt 派生。
+ * 密钥来源：优先环境变量（不落盘），否则按平台选用 DPAPI / macOS Keychain / Linux Secret Service / store.key。
  */
 const CREDENTIAL_KEY_ENV = String(process.env.WORKBUDDY_CREDENTIAL_KEY || '').trim();
-let credentialKeySource = ''; // env | file | dpapi | ''
+let credentialKeySource = ''; // env | file | dpapi | keychain | secret-service | ''
 const CREDENTIAL_DIR = (() => {
   const raw = String(process.env.WORKBUDDY_CREDENTIAL_DIR || '').trim();
   if (raw) return isAbsolute(raw) ? raw : join(process.cwd(), raw);
@@ -3087,7 +3229,7 @@ function invalidatePluginAuthCache() {
 }
 let credentialLockTail = Promise.resolve();
 
-const credentialStoreMode = () => (credentialStoreFallback ? 'memory' : CREDENTIAL_STORE_MODE);
+const credentialStoreMode = () => (credentialStoreFallback ? 'memory' : (credentialStoreAutoMode || CREDENTIAL_STORE_MODE));
 /**
  * 降级是否**已到期**、该重新试一次磁盘了。
  *
@@ -3320,19 +3462,86 @@ async function loadOrCreateCredentialKey() {
   credentialKeyPending = (async () => {
     ensureCredentialDir();
     const file = credentialKeyFile();
-    /*
-     * file 模式：Windows 之外的默认。优先用环境变量密钥（推荐容器部署：
-     * 密钥不进持久卷，换机器也不会跟着被拷走），否则生成 0600 的 store.key。
-     */
-    if (CREDENTIAL_STORE_MODE === 'file') {
-      if (CREDENTIAL_KEY_ENV) {
-        const fromEnv = parseCredentialKey(CREDENTIAL_KEY_ENV);
-        if (!fromEnv || fromEnv.length !== 32) throw new Error('WORKBUDDY_CREDENTIAL_KEY is not a valid key');
-        credentialKey = fromEnv;
-        credentialKeySource = 'env';
-        credentialKeyPrint = 'env';
-        return credentialKey;
+    const keyringTag = () => createHash('sha256').update(CREDENTIAL_DIR).digest('hex').slice(0, 16);
+    const readKeychainSecret = async () => {
+      const r = await runChild('/usr/bin/security', ['find-generic-password', '-a', keyringTag(), '-s', 'workbuddy-bridge-store-key', '-w'], { timeout: 10000 });
+      if (r.error || r.code !== 0) return null;
+      const k = parseCredentialKey(r.stdout);
+      return k && k.length === 32 ? k : null;
+    };
+    const writeKeychainSecret = async (hexKey) => {
+      // 通过 -i 从 stdin 送指令，密钥不会出现在 ps / 命令行参数里
+      const cmd = `add-generic-password -U -a "${keyringTag()}" -s "workbuddy-bridge-store-key" -w "${hexKey}"\n`;
+      const r = await runChild('/usr/bin/security', ['-i'], { input: cmd, stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000 });
+      if (r.error || r.code !== 0) throw new Error(`macOS Keychain write failed: ${r.error?.message || r.stderr || r.code}`);
+    };
+    const readSecretService = async () => {
+      const r = await runChild('secret-tool', ['lookup', 'service', 'workbuddy-bridge', 'tag', keyringTag()], { timeout: 8000 });
+      if (r.error || r.code !== 0) return null;
+      const k = parseCredentialKey(r.stdout);
+      return k && k.length === 32 ? k : null;
+    };
+    const writeSecretService = async (hexKey) => {
+      const r = await runChild('secret-tool', ['store', '--label=WorkBuddy Bridge Store Key', 'service', 'workbuddy-bridge', 'tag', keyringTag()], {
+        input: hexKey, stdio: ['pipe', 'pipe', 'pipe'], timeout: 8000,
+      });
+      if (r.error || r.code !== 0) throw new Error(`Linux Secret Service write failed: ${r.error?.message || r.stderr || r.code}`);
+    };
+
+    if (CREDENTIAL_KEY_ENV) {
+      const fromEnv = parseCredentialKey(CREDENTIAL_KEY_ENV);
+      if (!fromEnv || fromEnv.length !== 32) throw new Error('WORKBUDDY_CREDENTIAL_KEY is not a valid key');
+      credentialKey = fromEnv;
+      credentialKeySource = 'env';
+      credentialKeyPrint = 'env';
+      return credentialKey;
+    }
+
+    if (CREDENTIAL_STORE_MODE === 'keychain' || CREDENTIAL_STORE_MODE === 'secret-service') {
+      const activeMode = CREDENTIAL_STORE_MODE;
+      const reader = activeMode === 'keychain' ? readKeychainSecret : readSecretService;
+      const writer = activeMode === 'keychain' ? writeKeychainSecret : writeSecretService;
+      if (credentialKey && credentialKeySource === activeMode) return credentialKey;
+      try {
+        const existing = await reader();
+        if (existing) {
+          credentialKey = existing;
+          credentialKeySource = activeMode;
+          credentialKeyPrint = `${activeMode}:${keyringTag()}`;
+          return existing;
+        }
+        // 兼容升级：若磁盘已有明文 hex store.key，自动迁移进系统钥匙串并用标记文件替换
+        let seedKey = null;
+        if (existsSync(file)) {
+          try {
+            const raw = readFileSync(file, 'utf8').trim();
+            if (!raw.startsWith('{')) seedKey = parseCredentialKey(raw);
+          } catch { /* ignore */ }
+        }
+        if (!seedKey && hasEncryptedCredentials()) {
+          throw new Error(`${activeMode} key entry is missing while encrypted credentials exist; refusing to orphan them`);
+        }
+        const key = seedKey && seedKey.length === 32 ? seedKey : randomBytes(32);
+        await writer(key.toString('hex'));
+        writeFileAtomic(file, `${JSON.stringify({ v: 1, store: activeMode, tag: keyringTag() })}\n`, 0o600);
+        credentialKey = key;
+        credentialKeySource = activeMode;
+        credentialKeyPrint = `${activeMode}:${keyringTag()}`;
+        return key;
+      } catch (e) {
+        if (!CREDENTIAL_STORE_EXPLICIT && !hasEncryptedCredentials()) {
+          log(`${activeMode} unavailable (${e?.message || e}); falling back to 0600 store.key`);
+          credentialStoreAutoMode = 'file';
+        } else {
+          throw e;
+        }
       }
+    }
+
+    /*
+     * file 模式：支持环境变量或 0600 的 store.key。
+     */
+    if (CREDENTIAL_STORE_MODE === 'file' || credentialStoreAutoMode === 'file') {
       if (existsSync(file)) {
         const st = statSync(file);
         const print = `${st.mtimeMs}:${st.size}`;
@@ -7224,6 +7433,8 @@ async function withCreditDelta(auth, model, fn) {
     try { return await fn(); } finally { CREDIT_DELTA_INFLIGHT -= 1; }
   }
   if (!creditSampleGate(model)) return fn();
+  const sampleUid = String(auth.userId || auth.uid || '');
+  if (sampleUid && !store.uid) store.uid = sampleUid;
   CREDIT_DELTA_INFLIGHT += 1;
   try {
     const before = await quotaBalance(auth);
@@ -7233,13 +7444,16 @@ async function withCreditDelta(auth, model, fn) {
     } finally {
       /*
        * 后采样放在 finally：**失败请求也可能扣分**（上游已经开始计费后才报错）。
-       * 只有确实拿到两端数值且差值为非负时才写进 ALS。
+       * 多号切换/协同池若在途改由另一号实际服务，绝不拿 A 号前余与 B 号后余相减。
        */
-      if (typeof before === 'number' && before >= 0) {
+      const actualUid = String(store.uid || sampleUid || '');
+      if ((!sampleUid || !actualUid || actualUid === sampleUid) && typeof before === 'number' && before >= 0) {
         const after = await quotaBalance(auth).catch(() => null);
         if (typeof after === 'number' && after >= 0) {
           const delta = before - after;
-          if (Number.isFinite(delta) && delta >= 0) store.creditDelta = delta;
+          if (typeof delta === 'number' && delta >= 0) {
+            if (Number.isFinite(delta) && delta > 0) store.creditDelta = Math.round(delta * 10000) / 10000;
+          }
         }
       }
     }
@@ -8458,7 +8672,10 @@ function clearAccountHealthOnNewCredential(region, uid) {
   }
   // 刷新成功/重新签发：旧的「登录失效」标记作废。按账号身份清，不要求它此刻是 memoryAuth（换号后仍要清得到）。
   const id = String(uid || '');
+  clearStickyUidForRegion(region === 'global' || region === 'intl' ? 'global' : 'cn');
   if (id) {
+    poolDispatchCountByUid.delete(id);
+    poolLastDispatchedByUid.delete(id);
     let changed = false;
     for (const key2 of [...credentialInvalidStats.keys()]) {
       if (String(key2).split('\0')[0].endsWith(':' + id)) { credentialInvalidStats.delete(key2); changed = true; }
@@ -8468,9 +8685,102 @@ function clearAccountHealthOnNewCredential(region, uid) {
   }
 }
 
-/** 账号池是否开启（用户显式 opt-in：WORKBUDDY_ACCOUNT_FAILOVER_AFTER>0，且未被环境变量关掉）。 */
+/** 多号池配置（支持环境变量初始化 + /v1/pool/config 热更新）。 */
+let poolFailoverAfterOverride = null;
+let poolModePref = (() => {
+  const raw = String(process.env.WORKBUDDY_POOL_MODE || '').trim().toLowerCase();
+  return raw === 'off' || raw === 'failover' || raw === 'dispatch' ? raw : '';
+})();
+let poolStrategyPref = (() => {
+  const raw = String(process.env.WORKBUDDY_POOL_STRATEGY || '').trim().toLowerCase();
+  return raw === 'manual' ? 'manual' : 'smart';
+})();
+const poolExcludedUids = new Set(
+  String(process.env.WORKBUDDY_POOL_EXCLUDE_UIDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+let poolRulesMap = parsePoolRulesInput(process.env.WORKBUDDY_POOL_RULES || '');
+
+function parsePoolRulesInput(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return {};
+    try { obj = JSON.parse(s); } catch { return {}; }
+  }
+  const out = {};
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    const uid = String(k || '').trim();
+    if (!uid || !v || typeof v !== 'object') continue;
+    const t = String(v.tier || 'auto').trim().toLowerCase();
+    const tier = (t === 'prefer' || t === 'auto' || t === 'backup' || t === 'exclude') ? t : 'auto';
+    const w = Number(v.weight);
+    const weight = Number.isFinite(w) && w >= 1 ? Math.min(10, Math.round(w)) : 1;
+    const r = Number(v.reserve);
+    const reserve = Number.isFinite(r) && r > 0 ? Math.min(10_000_000, Math.round(r * 100) / 100) : 0;
+    if (tier !== 'auto' || weight !== 1 || reserve > 0) {
+      out[uid] = { tier, weight, reserve };
+    }
+  }
+  return out;
+}
+const poolInflightByUid = new Map();
+const poolDispatchCountByUid = new Map();
+const poolLastDispatchedByUid = new Map();
+const conversationAffinity = new Map(); // region + '\0' + convId -> { uid, at }
+const AFFINITY_TTL_MS = 30 * 60_000;
+const AFFINITY_MAX_ENTRIES = 500;
+
+function effectiveFailoverAfter() {
+  if (poolFailoverAfterOverride !== null) return poolFailoverAfterOverride;
+  return numEnv('WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 0, { min: 0, integer: true });
+}
+
+/** 账号池是否开启：WORKBUDDY_POOL_MODE=dispatch 可单独启用，或者开启了自动换号阈值且未设为 off。 */
 function poolFailoverEnabled() {
-  return numEnv('WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 0, { min: 0, integer: true }) > 0;
+  if (poolModePref === 'off') return false;
+  if (poolModePref === 'dispatch') return true;
+  return effectiveFailoverAfter() > 0;
+}
+
+/** 当前池运行策略：'off' | 'failover' | 'dispatch'（开启自动换号时默认 'dispatch' 多号协同共享）。 */
+function poolMode() {
+  if (!poolFailoverEnabled()) return 'off';
+  return poolModePref || 'dispatch';
+}
+
+function getStickyUid(region, conv) {
+  if (!conv || conv.source === 'random' || !conv.id) return '';
+  const key = `${region}\0${conv.id}`;
+  const rec = conversationAffinity.get(key);
+  if (!rec) return '';
+  if (Date.now() - rec.at > AFFINITY_TTL_MS) {
+    conversationAffinity.delete(key);
+    return '';
+  }
+  return rec.uid || '';
+}
+
+function setStickyUid(region, conv, uid) {
+  if (!conv || conv.source === 'random' || !conv.id || !uid) return;
+  const key = `${region}\0${conv.id}`;
+  conversationAffinity.delete(key);
+  conversationAffinity.set(key, { uid: String(uid), at: Date.now() });
+  while (conversationAffinity.size > AFFINITY_MAX_ENTRIES) {
+    const oldestKey = conversationAffinity.keys().next().value;
+    if (oldestKey === undefined) break;
+    conversationAffinity.delete(oldestKey);
+  }
+}
+
+function clearStickyUidForRegion(region) {
+  const prefix = `${region}\0`;
+  for (const key of [...conversationAffinity.keys()]) {
+    if (key.startsWith(prefix)) conversationAffinity.delete(key);
+  }
 }
 
 /** 凭据保险箱目录：每账号一份加密记录（只存插件刷新所得，桌面文件只读）。 */
@@ -8575,50 +8885,90 @@ function poolExclusion(health, model, now = Date.now()) {
  * 账号池 ctx：在开启自动换号且初始凭据来自桌面或插件 OAuth 时，为本次请求准备同区候选名单
  * （不含初始账号；按可用性、健康结论与余额快照排序）。失败安全：任何异常都退化成单账号。
  */
-async function buildPoolCtx(initialAuth, model) {
+async function buildPoolCtx(initialAuth, model, conv = null) {
   try {
-    if (!poolFailoverEnabled()) return { eligible: false, initialAuth };
+    const mode = poolMode();
+    if (mode === 'off') return { eligible: false, initialAuth };
     if (!initialAuth || (initialAuth.source !== 'desktop' && initialAuth.source !== 'plugin')) return { eligible: false, initialAuth };
     const envSourcePin = CREDENTIAL_SOURCE_PINNED ? CREDENTIAL_SOURCE_ENV : '';
     const region = upstreamRegion(initialAuth) === 'intl' ? 'global' : 'cn';
     const initialUid = String(initialAuth.userId || initialAuth.uid || '');
-    let loaded = null;
-    // 懒加载候选池：正常 2xx 请求与本地快速拒绝（knownUnavailable）零开销，
-    // 仅在真正遇到账号级失败需要换号时才扫一次池（且 readPoolCredentials 自带缓存）。
-    const getCandidates = async () => {
-      if (loaded) return loaded;
+
+    const loadEligible = async (includeInitial = false) => {
       const creds = await readPoolCredentials();
+      const now = Date.now();
       const candidates = [];
-      for (const [uid, c] of creds) {
-        if (uid === initialUid) continue;
-        if (envSourcePin === 'plugin' && c.source !== 'plugin') continue;
-        if (envSourcePin === 'desktop' && c.source !== 'desktop') continue;
+      const seenUids = new Set();
+      const consider = (uid, c) => {
+        if (!uid || seenUids.has(uid)) return;
+        seenUids.add(uid);
+        if (!includeInitial && uid === initialUid) return;
+        if (poolExcludedUids.has(uid) || poolRulesMap[uid]?.tier === 'exclude') return;
+        if (envSourcePin === 'plugin' && c.source !== 'plugin') return;
+        if (envSourcePin === 'desktop' && c.source !== 'desktop') return;
         const r = c.region === 'global' ? 'global' : 'cn';
-        if (r !== region) continue; // 绝不跨区
-        if (!(c.expiresAt > Date.now() + 30_000)) continue; // 过期/将过期不能当候选
+        if (r !== region) return; // 绝不跨区
+        if (!(c.expiresAt > now + 30_000)) return;
         const health = healthStore.accounts[accountHealthKey(r, uid)];
-        // 桌面侧吊销（credSource === 'desktop'）不阻挡同 uid 的独立插件 OAuth 凭据参与候选池。
         const skipBecauseDesktopRevoked = health?.outcome === 'credential-rejected'
           && health?.credSource === 'desktop'
           && c.source === 'plugin';
-        const excludedBy = skipBecauseDesktopRevoked ? undefined : poolExclusion(health, model, Date.now());
-        if (excludedBy) continue;
+        const excludedBy = skipBecauseDesktopRevoked ? undefined : poolExclusion(health, model, now);
+        if (excludedBy) return;
         candidates.push({ uid, key: accountHealthKey(r, uid), c, health, quota: poolQuotaSnapshots.get(accountHealthKey(r, uid)) });
+      };
+      if (includeInitial && initialUid) {
+        const fromCreds = creds.get(initialUid);
+        consider(initialUid, fromCreds || initialAuth);
       }
-      /*
-       * 候选排序（差距收敛 P1-1）：
-       *   可用性（有健康结论且不是 ok 的排后，实际已被 poolExclusion 过滤）→
-       *   3 天内临期积分优先（更早到期的优先，其次数量多）→ 总余额高 → 更晚过期 → 手动顺序。
-       * 没有余额快照的账号不参与余额比较，仍按原顺序（更晚过期优先）兜底。
-       */
-      const ranked = rankPoolCandidates(candidates, { now: Date.now(), region });
+      for (const [uid, c] of creds) consider(uid, c);
+      return candidates;
+    };
+
+    if (mode === 'dispatch') {
+      const allEligible = await loadEligible(true);
+      const stickyUid = getStickyUid(region, conv);
+      const decision = selectCollaborativeAccount(allEligible, {
+        now: Date.now(),
+        region,
+        primaryUid: initialUid,
+        stickyUid,
+        inflightByUid: poolInflightByUid,
+        dispatchCountByUid: poolDispatchCountByUid,
+        lastDispatchedByUid: poolLastDispatchedByUid,
+        excludedUids: poolExcludedUids,
+        poolRules: poolRulesMap,
+        strategy: poolStrategyPref,
+      });
+      const ordered = decision.ordered || [];
+      const chosen = decision.selected?.c || initialAuth;
+      const chosenUid = String(chosen?.userId || chosen?.uid || initialUid || '');
+      const rest = ordered.filter((x) => String(x.uid) !== chosenUid);
+      if (allEligible.length > 1) {
+        log(`pool dispatch (${decision.reason}): ${chosenUid.slice(0, 8)} pool=${allEligible.length}`);
+      }
+      return {
+        eligible: true,
+        mode: 'dispatch',
+        conv,
+        initialAuth: chosen,
+        region,
+        getCandidates: async () => rest,
+      };
+    }
+
+    let loaded = null;
+    const getCandidates = async () => {
+      if (loaded) return loaded;
+      const raw = await loadEligible(false);
+      const ranked = rankPoolCandidates(raw, { now: Date.now(), region });
       if (ranked.length) {
         log('pool ctx: candidates=' + ranked.length, ranked.map((x) => x.uid.slice(0, 8)).join(','));
       }
       loaded = ranked;
       return loaded;
     };
-    return { eligible: true, initialAuth, region, getCandidates };
+    return { eligible: true, mode: 'failover', conv, initialAuth, region, getCandidates };
   } catch (e) {
     log('pool ctx build failed', String(e?.message || e));
     return { eligible: false, initialAuth };
@@ -10182,7 +10532,33 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
   const region = upstreamRegion(ctx.initialAuth || {});
   const tried = new Set([String(ctx.initialAuth?.userId || ctx.initialAuth?.uid || '')]);
   const failures = [];
-  let attempt = await runWithoutPool(ctx.initialAuth || null);
+  const runTrackedAttempt = async (authToUse) => {
+    const uid = String(authToUse?.userId || authToUse?.uid || '');
+    const store = requestScope.getStore();
+    if (store && uid) store.uid = uid;
+    if (uid) {
+      poolInflightByUid.set(uid, (poolInflightByUid.get(uid) || 0) + 1);
+    }
+    try {
+      const result = await runWithoutPool(authToUse);
+      if (uid && result?.res?.ok) {
+        poolDispatchCountByUid.set(uid, (poolDispatchCountByUid.get(uid) || 0) + 1);
+        poolLastDispatchedByUid.set(uid, Date.now());
+      }
+      return result;
+    } finally {
+      if (uid) {
+        const cur = poolInflightByUid.get(uid) || 1;
+        if (cur <= 1) poolInflightByUid.delete(uid);
+        else poolInflightByUid.set(uid, cur - 1);
+      }
+    }
+  };
+  let attempt = await runTrackedAttempt(ctx.initialAuth || null);
+  if (attempt.res.ok && ctx.conv) {
+    const okUid = String(attempt.auth?.userId || ctx.initialAuth?.userId || ctx.initialAuth?.uid || '');
+    if (okUid) setStickyUid(region, ctx.conv, okUid);
+  }
   const switchedFrom = String(attempt.auth?.userId || ctx.initialAuth?.userId || '');
   let candidates = Array.isArray(ctx.candidates) ? ctx.candidates : null;
   // `hop` 是换号次数（不是总尝试数）：0 → 只发 1 次；默认 2 → 最多 3 次尝试。
@@ -10221,11 +10597,14 @@ async function callUpstreamWithChannelFallback(payload, model, conversationId, c
     });
     if (clientSignal?.aborted) break;
     log('pool failover retry', kind, status, previousUid.slice(0, 8), '->', String(nextAuth.userId || nextAuth.uid || '').slice(0, 8));
-    attempt = await runWithoutPool(nextAuth);
+    attempt = await runTrackedAttempt(nextAuth);
     if (attempt.res.ok) {
       // 成功的账号记一次 ok（清掉它之前的瞬时失败；结论性失败不因一次普通成功而清）。
       const okUid = String(attempt.auth?.userId || attempt.auth?.uid || '');
-      if (okUid) recordAccountHealth(region, okUid, { outcome: 'ok', source: 'live-request', modelId: model }, { auth: attempt.auth, successOnly: true });
+      if (okUid) {
+        recordAccountHealth(region, okUid, { outcome: 'ok', source: 'live-request', modelId: model }, { auth: attempt.auth, successOnly: true });
+        if (ctx.conv) setStickyUid(region, ctx.conv, okUid);
+      }
     }
   }
   if (failures.length) {
@@ -10668,7 +11047,8 @@ const usageOf = (u) => ({
     ? { credit: u.credit, creditSource: 'upstream' }
     : (() => {
       const delta = requestScope.getStore()?.creditDelta;
-      return typeof delta === 'number' && delta >= 0
+      const hasTokens = (Number(u?.prompt_tokens) || 0) > 0 || (Number(u?.completion_tokens) || 0) > 0;
+      return typeof delta === 'number' && Number.isFinite(delta) && (delta > 0 || (delta === 0 && hasTokens))
         ? { credit: delta, creditSource: 'balance-delta' }
         : {};
     })()),
@@ -13408,6 +13788,9 @@ function recordRequest(entry) {
     if (imageOmitted) entry = { ...entry, imageOmitted };
     // 面板「体检」是主动探测，失败是预期结果之一；单独标记，避免计入待办。
     if (requestScope.getStore()?.probe === true) entry = { ...entry, probe: true };
+    // 记录实际服务该次请求的账号 uid（协同多号调度 & 账实核对用）。
+    const uid = requestScope.getStore()?.uid;
+    if (uid && !entry.uid) entry = { ...entry, uid: String(uid) };
     /*
      * 学习该模型的上游是否回报 credit：回报过的模型后续不再做余额差采样；
      * 缺 credit 的成功请求把该模型拉回 sample 窗口（余额差兜底只在真需要时付费）。
@@ -13641,6 +14024,22 @@ function readUsageRows() {
   }
 }
 
+/** 本地未携带正确令牌触发的 401（空模型、0ms）：单独统计，不污染上游模型失败率。 */
+function isLocalAuthReject(r) {
+  if (!r || r.ok !== false) return false;
+  if (r.localAuth === true) return true;
+  return !r.model && Number(r.status) === 401 && /client not identified|bad or missing token/i.test(String(r.error || ''));
+}
+
+/** 过滤掉未采集到有效 token 且余差为 0 的未确认 balance-delta 行，防止假 0 拉低每千 token / 均耗统计。 */
+function isConfirmedCreditRow(r) {
+  if (!r || typeof r.credit !== 'number' || !Number.isFinite(r.credit) || r.credit < 0) return false;
+  if (r.creditSource === 'balance-delta' && r.credit === 0 && (Number(r.promptTokens) || 0) === 0 && (Number(r.completionTokens) || 0) === 0) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * 最近请求明细（新的在前）。
  *
@@ -13671,6 +14070,8 @@ function recentRequests(limit = 50) {
     model: r.model || '',
     ...(r.kind === 'search' || r.kind === 'video' || r.kind === 'image' ? { kind: r.kind } : {}),
     ...(r.probe === true ? { probe: true } : {}),
+    ...(typeof r.uid === 'string' && r.uid ? { uid: r.uid } : {}),
+    ...(isLocalAuthReject(r) ? { localAuth: true } : {}),
     stream: r.stream === true,
     ms: Number(r.ms) || 0,
     ok: r.ok !== false,
@@ -13693,6 +14094,7 @@ function recentRequests(limit = 50) {
     // 额度上限（6004/14018）的重置时刻：写入侧解析后存进账本，读取侧要透出去才不是死字段
     ...(typeof r.quotaResetAt === 'string' && r.quotaResetAt ? { quotaResetAt: r.quotaResetAt } : {}),
     ...(typeof r.credit === 'number' ? { credit: r.credit } : {}),
+    ...(typeof r.creditSource === 'string' && r.creditSource ? { creditSource: r.creditSource } : {}),
     // 生成类（视频/图片）的**估算**消耗：提交前后账号余额差。上游不回报单次积分，
     // 这个值可能为 null（余额没变化/读不到），调用方必须当“参考值”而非账单。
     ...(typeof r.creditEstimate === 'number' ? { creditEstimate: r.creditEstimate } : {}),
@@ -13771,14 +14173,18 @@ function summarizeUsage(days = 7, opts = {}) {
   // images / imageFailed 与视频同构：图片提交也不回报 token/积分。
   let total = {
     calls: 0, promptTokens: 0, completionTokens: 0, ms: 0,
-    credit: 0, creditCalls: 0, failed: 0, searches: 0, searchFailed: 0,
+    credit: 0, creditCalls: 0,
+    upstreamCredit: 0, upstreamCreditCalls: 0, deltaCredit: 0, deltaCreditCalls: 0,
+    failed: 0, localAuthFailed: 0, probeCalls: 0, probeCredit: 0,
+    searches: 0, searchFailed: 0,
     videos: 0, videoFailed: 0, images: 0, imageFailed: 0,
     failureKinds: {},
     // 生成类的估算积分（提交前后余额差）。Known 表示有多少次采到了差值；
     // 0 次时界面要显示「—」而不是 0，避免把“没测到”说成“没花钱”。
     videoCredit: 0, videoCreditKnown: 0, imageCredit: 0, imageCreditKnown: 0,
-    // 提示缓存：上游回报了才计数。cacheKnownCalls 区分「没命中」与「没回报」。
-    cachedTokens: 0, cacheMissTokens: 0, cacheKnownCalls: 0, cacheHitRate: null,
+    // 提示缓存：上游回报了才计数。cacheKnownCalls 区分「没命中」与「没回报」，
+    // cacheKnownPromptTokens 避免没报缓存的模型拉低命中率分母。
+    cachedTokens: 0, cacheMissTokens: 0, cacheKnownCalls: 0, cacheKnownPromptTokens: 0, cacheHitRate: null,
   };
 
   const ensureDay = (ts) => {
@@ -13818,11 +14224,19 @@ function summarizeUsage(days = 7, opts = {}) {
     const isSearch = isSearchRow(r);
     const isVideo = isVideoRow(r);
     const isImage = isImageRow(r);
-    // 体检失败是“探测结果”，不是用户请求事故：不进失败数/失败列表。
-    if (r.probe === true && r.ok === false) continue;
+    // 体检请求（成功与失败）均属主动探测，单独计数，不混入真实用户用量、延迟与成功率。
+    if (r.probe === true) {
+      total.probeCalls += 1;
+      if (isConfirmedCreditRow(r)) total.probeCredit += r.credit;
+      continue;
+    }
 
-    // 失败的请求单独归类：它没有 token、没有扣分，混进成功率会误导
+    // 失败的请求单独归类：本地缺令牌/错令牌 401 单列 localAuthFailed，不把模型可用率拉红
     if (r.ok === false) {
+      if (isLocalAuthReject(r)) {
+        total.localAuthFailed += 1;
+        continue;
+      }
       if (isVideo) total.videoFailed += 1;
       else if (isImage) total.imageFailed += 1;
       else if (isSearch) total.searchFailed += 1;
@@ -13911,30 +14325,48 @@ function summarizeUsage(days = 7, opts = {}) {
 
     const pt = Number(r.promptTokens) || 0;
     const ct = Number(r.completionTokens) || 0;
-    const hasCredit = typeof r.credit === 'number';
+    const hasCredit = isConfirmedCreditRow(r);
     const cr = hasCredit ? r.credit : 0;
+    const isDeltaCredit = hasCredit && r.creditSource === 'balance-delta';
     // 缓存字段缺失 ≠ 未命中：只有上游真的回报了才计入命中率。
     const hasCache = typeof r.cachedTokens === 'number' || typeof r.cacheMissTokens === 'number';
     const cached = Number(r.cachedTokens) || 0;
     const cacheMiss = Number(r.cacheMissTokens) || 0;
+    const knownPrompt = pt > 0 ? pt : (cached + cacheMiss);
     const addCache = (bucket) => {
       if (!hasCache) return;
       bucket.cachedTokens = (bucket.cachedTokens || 0) + cached;
       bucket.cacheMissTokens = (bucket.cacheMissTokens || 0) + cacheMiss;
+      bucket.cacheKnownPromptTokens = (bucket.cacheKnownPromptTokens || 0) + knownPrompt;
     };
 
     total.calls += 1;
     total.promptTokens += pt;
     total.completionTokens += ct;
     total.ms += Number(r.ms) || 0;
-    if (hasCredit) { total.credit += cr; total.creditCalls += 1; }
+    if (hasCredit) {
+      total.credit += cr;
+      total.creditCalls += 1;
+      if (isDeltaCredit) {
+        total.deltaCredit += cr;
+        total.deltaCreditCalls += 1;
+      } else {
+        total.upstreamCredit += cr;
+        total.upstreamCreditCalls += 1;
+      }
+    }
     if (hasCache) total.cacheKnownCalls += 1;
     addCache(total);
 
     const m = byModel.get(r.model)
-      || { model: r.model, calls: 0, promptTokens: 0, completionTokens: 0, ms: 0, credit: 0, creditCalls: 0 };
+      || { model: r.model, calls: 0, promptTokens: 0, completionTokens: 0, ms: 0, credit: 0, creditCalls: 0, upstreamCreditCalls: 0, deltaCreditCalls: 0 };
     m.calls += 1; m.promptTokens += pt; m.completionTokens += ct; m.ms += Number(r.ms) || 0;
-    if (hasCredit) { m.credit += cr; m.creditCalls += 1; }
+    if (hasCredit) {
+      m.credit += cr;
+      m.creditCalls += 1;
+      if (isDeltaCredit) m.deltaCreditCalls += 1;
+      else m.upstreamCreditCalls += 1;
+    }
     addCache(m);
     byModel.set(r.model, m);
 
@@ -13974,23 +14406,61 @@ function summarizeUsage(days = 7, opts = {}) {
   // 浮点累加会攒出 0.6900000000000001 这种噪声，出接口前收一下
   const round4 = (n) => Math.round(n * 10000) / 10000;
   total.credit = round4(total.credit);
+  total.upstreamCredit = round4(total.upstreamCredit);
+  total.deltaCredit = round4(total.deltaCredit);
+  total.probeCredit = round4(total.probeCredit);
   total.videoCredit = round4(total.videoCredit);
   total.imageCredit = round4(total.imageCredit);
   /*
-   * 命中率 = cachedTokens / promptTokens。分母用 promptTokens 而不是
-   * cached + miss：上游可能只回报其中一项，cacheMissTokens 也并非每个
-   * 模型都给。没有 promptTokens 或上游一次都没回报缓存时保持 null，
-   * 页面显示「—」，不能把“没数据”写成 0%。
+   * 命中率 = cachedTokens / cacheKnownPromptTokens。分母只取「确实回报了缓存字段的调用」的输入 token，
+   * 避免 window 内另一些不报缓存字段的模型把分母撑大、导致命中率虚低。
    */
-  if (total.cacheKnownCalls > 0 && total.promptTokens > 0) {
-    total.cacheHitRate = round4(total.cachedTokens / total.promptTokens);
+  if (total.cacheKnownCalls > 0 && total.cacheKnownPromptTokens > 0) {
+    total.cacheHitRate = round4(total.cachedTokens / total.cacheKnownPromptTokens);
   }
   for (const m of byModel.values()) {
     m.credit = round4(m.credit);
-    if (m.promptTokens > 0 && (m.cachedTokens || m.cacheMissTokens)) {
-      m.cacheHitRate = round4((m.cachedTokens || 0) / m.promptTokens);
+    if ((m.cacheKnownPromptTokens || 0) > 0 && (m.cachedTokens || m.cacheMissTokens)) {
+      m.cacheHitRate = round4((m.cachedTokens || 0) / m.cacheKnownPromptTokens);
     }
   }
+  // 多账号余额净变化对账参考（按 account 分桶比各自在窗口内的首尾快照，绝不把 A 号减去 B 号）
+  try {
+    const qhRows = readQuotaHistory(Math.max(1, Math.min(Number(days) || 7, 90)))
+      .filter((q) => q && q.t >= since && typeof q.total === 'number' && q.total >= 0);
+    const byAcct = new Map();
+    for (const q of qhRows) {
+      const k = String(q.account || 'default');
+      let slot = byAcct.get(k);
+      if (!slot) {
+        slot = { first: q, last: q, count: 0 };
+        byAcct.set(k, slot);
+      }
+      slot.count += 1;
+      if (q.t < slot.first.t) slot.first = q;
+      if (q.t > slot.last.t) slot.last = q;
+    }
+    let accounts = 0;
+    let snapshots = 0;
+    let startTotal = 0;
+    let endTotal = 0;
+    for (const slot of byAcct.values()) {
+      if (slot.count < 2) continue;
+      accounts += 1;
+      snapshots += slot.count;
+      startTotal += slot.first.total;
+      endTotal += slot.last.total;
+    }
+    if (accounts > 0) {
+      total.balanceReconcile = {
+        accounts,
+        snapshots,
+        startTotal: round4(startTotal),
+        endTotal: round4(endTotal),
+        netSpent: round4(startTotal - endTotal),
+      };
+    }
+  } catch { /* 历史快照异常不影响用量汇总 */ }
   for (const d of byDay.values()) {
     d.credit = round4(d.credit);
     for (const dm of d.byModel.values()) dm.credit = round4(dm.credit);
@@ -17031,7 +17501,17 @@ async function fetchQuotaAllBody() {
         source: account.source || '',
         region: /** @type {any} */ (account).region === 'global' || regionOfDomain(account.domain || '') === 'intl' ? 'global' : 'cn',
         total: typeof quota.total === 'number' ? quota.total : null,
+        ...(quota.unlimited === true ? { unlimited: true } : {}),
         packages: Array.isArray(quota.packages) ? quota.packages.length : 0,
+        packageList: Array.isArray(quota.packages)
+          ? quota.packages.map((p) => ({
+            name: String(p?.name || ''),
+            remain: Number(p?.remain) || 0,
+            size: Number(p?.size) || 0,
+            monthly: p?.monthly === true,
+            ...(p?.expiresAt ? { expiresAt: String(p.expiresAt) } : {}),
+          }))
+          : [],
       });
     } catch (e) {
       /* 单账号失败：只标它自己，不影响其它账号 */
@@ -17107,6 +17587,7 @@ async function handleRequest(req, res) {
       // 完全不可见 —— 用户只能看到一个 401，账本上一片空白。
       recordRequest({
         model: '',
+        localAuth: true,
         stream: false,
         ms: 0,
         ok: false,
@@ -17433,8 +17914,22 @@ async function handleRequest(req, res) {
         }),
         // 最近 10 分钟「最终返回给客户端的 429」按账号+模型计数（runtime only）
         rateLimit: rateLimitSummary(rateLimitIdentity),
-        // 逐账号健康结论（持久化；仅 id+结论+脱敏原因，不含令牌）。管理面信息：只给本机钥匙。
-        ...(isLocalCaller ? { accountHealth: healthStore.accounts } : {}),
+        // 多号协同与容灾池状态（管理面信息只含策略/排队计数器，绝不含任何令牌）。
+        ...(isLocalCaller
+          ? {
+            pool: {
+              enabled: poolFailoverEnabled(),
+              mode: poolMode(),
+              strategy: poolStrategyPref,
+              failoverAfter: effectiveFailoverAfter(),
+              excludedUids: [...poolExcludedUids],
+              rules: poolRulesMap,
+              activeInflight: Object.fromEntries(poolInflightByUid),
+              dispatchCounts: Object.fromEntries(poolDispatchCountByUid),
+            },
+            accountHealth: healthStore.accounts,
+          }
+          : {}),
         /*
          * 拥堵：**主动探测**到的当前负载（`POST /v2/chat/busy`，见 busy.mjs）。
          *
@@ -18100,6 +18595,7 @@ if (url.pathname === '/v1/quota') {
         return json(res, 200, {
           ok: true,
           ...quota,
+          quotaAt: Date.now(),
           account: auth.userId || auth.uid || '',
           source: auth.source,
           // 账实核对：最近 7 天的余额快照 + 采集间隔。页面用首尾快照对比
@@ -18281,6 +18777,64 @@ if (url.pathname === '/v1/quota') {
           return json(res, 200, { ok: true });
         }
         return json(res, 400, { ok: false, error: 'unknown action' });
+      }
+      return json(res, 405, { ok: false, error: 'method not allowed' });
+    }
+
+    if (url.pathname === '/v1/pool/config') {
+      if (req.method === 'GET') {
+        return json(res, 200, {
+          ok: true,
+          enabled: poolFailoverEnabled(),
+          mode: poolMode(),
+          strategy: poolStrategyPref,
+          failoverAfter: effectiveFailoverAfter(),
+          excludedUids: [...poolExcludedUids],
+          rules: poolRulesMap,
+          activeInflight: Object.fromEntries(poolInflightByUid),
+          dispatchCounts: Object.fromEntries(poolDispatchCountByUid),
+        });
+      }
+      if (req.method === 'POST') {
+        const parsedBody = await readJsonBody(req, res);
+        if (!parsedBody.ok) return undefined;
+        const body = parsedBody.body || {};
+        if (body.mode !== undefined) {
+          const m = String(body.mode || '').trim().toLowerCase();
+          if (m === 'off' || m === 'failover' || m === 'dispatch' || m === '') poolModePref = m;
+        }
+        if (body.strategy !== undefined) {
+          const s = String(body.strategy || '').trim().toLowerCase();
+          if (s === 'smart' || s === 'manual') poolStrategyPref = s;
+        }
+        if (body.failoverAfter !== undefined) {
+          const n = Number(body.failoverAfter);
+          poolFailoverAfterOverride = Number.isFinite(n) && n >= 0 ? Math.min(50, Math.floor(n)) : 0;
+        }
+        if (Array.isArray(body.excludedUids)) {
+          poolExcludedUids.clear();
+          for (const rawUid of body.excludedUids) {
+            const uid = typeof rawUid === 'string' ? rawUid.trim() : '';
+            if (uid) poolExcludedUids.add(uid);
+          }
+        }
+        if (body.rules !== undefined) {
+          poolRulesMap = parsePoolRulesInput(body.rules);
+          for (const [uid, rule] of Object.entries(poolRulesMap)) {
+            if (rule?.tier === 'exclude') poolExcludedUids.add(uid);
+          }
+        }
+        clearStickyUidForRegion('cn');
+        clearStickyUidForRegion('global');
+        return json(res, 200, {
+          ok: true,
+          enabled: poolFailoverEnabled(),
+          mode: poolMode(),
+          strategy: poolStrategyPref,
+          failoverAfter: effectiveFailoverAfter(),
+          excludedUids: [...poolExcludedUids],
+          rules: poolRulesMap,
+        });
       }
       return json(res, 405, { ok: false, error: 'method not allowed' });
     }
@@ -18743,8 +19297,9 @@ if (url.pathname === '/v1/quota') {
          * 采样失败 / 并发时不写 `creditDelta`，`usageOf()` 就不会凭空编一个数。
          */
         const creditAuth = await resolveAuth().catch(() => null);
-        const poolCtxChat = await buildPoolCtx(creditAuth, model);
-        const attempt = await withCreditDelta(creditAuth, model, () => (
+        const poolCtxChat = await buildPoolCtx(creditAuth, model, conv);
+        const dispatchAuthChat = poolCtxChat?.initialAuth || creditAuth;
+        const attempt = await withCreditDelta(dispatchAuthChat, model, () => (
           callUpstreamWithChannelFallback(upstream, model, conversationId, ac.signal, poolCtxChat)
         ));
         const up = attempt.res;
@@ -19400,16 +19955,17 @@ if (url.pathname === '/v1/quota') {
           log(`conversation id: source=${conv.source} id=${conv.id.slice(0, 8)}…`);
         }
         const creditAuthMessages = await resolveAuth().catch(() => null);
-        const poolCtxMessages = await buildPoolCtx(creditAuthMessages, model);
-        const attempt = await withCreditDelta(creditAuthMessages, model, () => (
+        const poolCtxMessages = await buildPoolCtx(creditAuthMessages, model, conv);
+        const dispatchAuthMessages = poolCtxMessages?.initialAuth || creditAuthMessages;
+        const attempt = await withCreditDelta(dispatchAuthMessages, model, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,
             conv.id,
             ac.signal,
             poolCtxMessages,
-      )
-    ));
+          )
+        ));
         const up = attempt.res;
         const upstreamStartedAt = attempt.upstreamStartedAt;
         const text = attempt.bodyText ?? (up.ok ? '' : await up.text().catch(() => ''));
@@ -19697,16 +20253,17 @@ if (url.pathname === '/v1/quota') {
           log(`conversation id: source=${conv.source} id=${conv.id.slice(0, 8)}…`);
         }
         const creditAuthA = await resolveAuth().catch(() => null);
-        const poolCtxResponses = await buildPoolCtx(creditAuthA, model);
-        const attempt = await withCreditDelta(creditAuthA, model, () => (
+        const poolCtxResponses = await buildPoolCtx(creditAuthA, model, conv);
+        const dispatchAuthResponses = poolCtxResponses?.initialAuth || creditAuthA;
+        const attempt = await withCreditDelta(dispatchAuthResponses, model, () => (
           callUpstreamWithChannelFallback(
             upstreamPayload,
             model,
             conv.id,
             ac.signal,
             poolCtxResponses,
-      )
-    ));
+          )
+        ));
         const up = attempt.res;
         const upstreamStartedAt = attempt.upstreamStartedAt;
         const text = attempt.bodyText ?? (up.ok ? '' : await up.text().catch(() => ''));

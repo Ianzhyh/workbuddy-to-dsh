@@ -153,6 +153,6 @@ try {
   }
 } finally {
   cleanup();
-  if (failures) process.exitCode = 1;
 }
 console.log(failures ? `\n存在 ${failures} 项失败` : '\n全部通过');
+process.exit(failures ? 1 : 0);

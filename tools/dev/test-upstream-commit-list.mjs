@@ -98,5 +98,5 @@ try {
   }
 } finally {
   cleanup();
-  if (failures) process.exitCode = 1;
 }
+process.exit(failures ? 1 : 0);

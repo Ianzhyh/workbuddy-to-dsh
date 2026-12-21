@@ -562,6 +562,12 @@ test('/v1/quota/all：成功读到正余额 → 清掉旧的 out-of-credit / cre
     assert.equal(qb.ok, true);
     const row1 = qb.accounts.find((r) => r.uid === accounts.a1.uid);
     assert.equal(row1?.total, 43.12, 'a1 应读到正余额：' + JSON.stringify(qb.accounts));
+    assert.ok(Array.isArray(row1?.packageList) && row1.packageList.length >= 1,
+      '/v1/quota/all 应随每账号附带 packageList 套餐明细：' + JSON.stringify(row1));
+    assert.equal(row1.packageList[0].remain, 43.12);
+    assert.equal(typeof row1.packageList[0].size, 'number');
+    assert.equal(row1.packageList[0].monthly, false);
+    assert.equal(row1.packageList[0].expiresAt, '2027-12-31 00:00:00');
     const hs = await healthStoreOf(bridge.baseUrl);
     assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a1.uid)), undefined, '正余额反证旧耗尽结论，应清除');
     assert.equal(hs.accounts.find((x) => x.key === accountHealthKey('cn', accounts.a2.uid))?.outcome, 'credential-rejected', '余额 401 无成功证据，不能清吊销结论');

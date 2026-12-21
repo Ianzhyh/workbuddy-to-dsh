@@ -256,7 +256,7 @@ export const UsagePanel: React.FC = () => {
   const hasImage = tot && ((tot.images || 0) > 0 || (tot.imageFailed || 0) > 0 || (tot.imageCreditKnown || 0) > 0);
   const hasSearchMetric = tot && Number.isFinite(Number(tot.searches));
 
-  // Token Composition Donut Breakdown (Uncached Input / Cached Input / Output)
+  // Token Composition Donut Breakdown (Uncached Input / Cached Input / Unreported Input / Output)
   const tokenMix = useMemo(() => {
     if (!tot) return null;
     const prompt = Math.max(0, Number(tot.promptTokens) || 0);
@@ -267,14 +267,22 @@ export const UsagePanel: React.FC = () => {
         : (tot.cacheKnownCalls || 0) > 0 && typeof tot.cacheHitRate === 'number'
           ? Math.round(prompt * Math.max(0, Math.min(1, tot.cacheHitRate)))
           : 0;
-    const uncached = Math.max(0, prompt - cachedRaw);
-    const sum = uncached + cachedRaw + completion;
+    const knownPrompt =
+      typeof tot.cacheKnownPromptTokens === 'number' && tot.cacheKnownPromptTokens > 0
+        ? Math.min(prompt, Math.max(cachedRaw, tot.cacheKnownPromptTokens))
+        : (tot.cacheKnownCalls || 0) >= (tot.calls || 0) || !(typeof tot.cacheMissTokens === 'number')
+          ? prompt
+          : Math.min(prompt, cachedRaw + Math.max(0, Number(tot.cacheMissTokens) || 0));
+    const uncached = Math.max(0, knownPrompt - cachedRaw);
+    const unreported = Math.max(0, prompt - knownPrompt);
+    const sum = uncached + cachedRaw + unreported + completion;
     const segments = [
       { id: 'uncached', label: t('未命中输入', 'Uncached in'), value: uncached, color: '#0a84ff' },
       { id: 'cached', label: t('缓存命中', 'Cached hit'), value: cachedRaw, color: '#64d2ff' },
+      { id: 'unreported', label: t('未报缓存输入', 'Unreported in'), value: unreported, color: 'var(--faint)' },
       { id: 'output', label: t('模型输出', 'Output'), value: completion, color: '#30d158' },
     ].filter((s) => s.value > 0);
-    return { sum, prompt, completion, cached: cachedRaw, uncached, segments };
+    return { sum, prompt, knownPrompt, completion, cached: cachedRaw, uncached, unreported, segments };
   }, [t, tot]);
 
   // Health & Efficiency metrics
@@ -615,7 +623,9 @@ export const UsagePanel: React.FC = () => {
                       : '—'}
                   </div>
                   <div className="mt-0.5 text-[11px] truncate" style={{ color: 'var(--faint)' }}>
-                    {t('上游回报口径', 'Upstream reported')}
+                    {(tot.cacheKnownCalls || 0) > 0
+                      ? t(`已上报 ${fmtNum(tot.cacheKnownCalls || 0)}/${fmtNum(tot.calls)} 次`, `Reported ${fmtNum(tot.cacheKnownCalls || 0)}/${fmtNum(tot.calls)}`)
+                      : t('上游未回报', 'Not reported')}
                   </div>
                 </div>
 
@@ -638,7 +648,12 @@ export const UsagePanel: React.FC = () => {
                   </div>
                   <div className="mt-0.5 text-[11px] truncate" style={{ color: 'var(--faint)' }}>
                     {tot.creditCalls > 0
-                      ? t(`已回报 ${tot.creditCalls}/${tot.calls}`, `Reported ${tot.creditCalls}/${tot.calls}`)
+                      ? (tot.deltaCreditCalls || 0) > 0
+                        ? t(
+                            `上游 ${tot.upstreamCreditCalls || 0} · 估算 ${tot.deltaCreditCalls}`,
+                            `Billed ${tot.upstreamCreditCalls || 0} · est ${tot.deltaCreditCalls}`,
+                          )
+                        : t(`已回报 ${tot.creditCalls}/${tot.calls}`, `Reported ${tot.creditCalls}/${tot.calls}`)
                       : t('上游未回报', 'Not reported')}
                     {(tot.failed || 0) > 0 && (
                       <span className="ml-1 font-semibold" style={{ color: 'var(--fail)' }}>
@@ -647,6 +662,40 @@ export const UsagePanel: React.FC = () => {
                     )}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {tot && ((tot.upstreamCreditCalls || 0) > 0 || (tot.deltaCreditCalls || 0) > 0 || tot.balanceReconcile || (tot.probeCalls || 0) > 0 || (tot.localAuthFailed || 0) > 0) && (
+              <div
+                data-testid="usage-accuracy-strip"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-[11.5px]"
+                style={{ background: 'var(--surface-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--muted)' }}
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>
+                    {t(
+                      `账本口径：上游精确回报 ${fmtNum(tot.upstreamCreditCalls || 0)} 次 (${fmtCredit(tot.upstreamCredit || 0, tot.upstreamCreditCalls || 0)})`,
+                      `Sources: ${fmtNum(tot.upstreamCreditCalls || 0)} upstream-billed (${fmtCredit(tot.upstreamCredit || 0, tot.upstreamCreditCalls || 0)})`,
+                    )}
+                    {(tot.deltaCreditCalls || 0) > 0
+                      ? t(
+                          ` · 余额差估算 ${fmtNum(tot.deltaCreditCalls || 0)} 次 (${fmtCredit(tot.deltaCredit || 0, tot.deltaCreditCalls || 0)})`,
+                          ` · ${fmtNum(tot.deltaCreditCalls || 0)} balance-delta est (${fmtCredit(tot.deltaCredit || 0, tot.deltaCreditCalls || 0)})`,
+                        )
+                      : ''}
+                    {(tot.probeCalls || 0) > 0
+                      ? t(` · 已剔除 ${fmtNum(tot.probeCalls || 0)} 次体检探测`, ` · ${fmtNum(tot.probeCalls || 0)} probes excluded`)
+                      : ''}
+                  </span>
+                </div>
+                {tot.balanceReconcile && (
+                  <span className="mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    {t(
+                      `多号余额净变动（${tot.balanceReconcile.accounts} 号）：${tot.balanceReconcile.netSpent >= 0 ? `-${Math.abs(tot.balanceReconcile.netSpent)}` : `+${Math.abs(tot.balanceReconcile.netSpent)}`}`,
+                      `Pool balance net (${tot.balanceReconcile.accounts} accts): ${tot.balanceReconcile.netSpent >= 0 ? `-${Math.abs(tot.balanceReconcile.netSpent)}` : `+${Math.abs(tot.balanceReconcile.netSpent)}`}`,
+                    )}
+                  </span>
+                )}
               </div>
             )}
 
@@ -1017,9 +1066,9 @@ export const UsagePanel: React.FC = () => {
                     <PieChart className="h-3.5 w-3.5" style={{ color: 'var(--muted)' }} />
                     {t('Token 构成', 'Token composition')}
                   </span>
-                  {tokenMix && tokenMix.cached > 0 && tokenMix.prompt > 0 && (
+                  {tokenMix && tokenMix.cached > 0 && (tot?.cacheHitRate != null || tokenMix.knownPrompt > 0) && (
                     <span className="wb-tag wb-tag-ok">
-                      {t('缓存省', 'Cache')} {Math.round((tokenMix.cached / tokenMix.prompt) * 100)}%
+                      {t('缓存省', 'Cache')} {tot?.cacheHitRate != null ? Math.round(tot.cacheHitRate * 100) : Math.round((tokenMix.cached / Math.max(1, tokenMix.knownPrompt)) * 100)}%
                     </span>
                   )}
                 </div>
@@ -1129,12 +1178,12 @@ export const UsagePanel: React.FC = () => {
                     <div className="space-y-1.5">
                       <div className="h-2 w-full overflow-hidden rounded-full flex" style={{ background: 'var(--surface-muted)' }}>
                         <div
-                          className="h-full transition-all duration-500"
+                          className="h-full transition-[width] duration-300"
                           style={{ width: `${health.successRate}%`, background: 'var(--ok-dot)' }}
                         />
                         {health.failCalls > 0 && (
                           <div
-                            className="h-full transition-all duration-500"
+                            className="h-full transition-[width] duration-300"
                             style={{ width: `${Math.max(1.5, 100 - health.successRate)}%`, background: 'var(--fail-dot)' }}
                           />
                         )}
@@ -1145,6 +1194,14 @@ export const UsagePanel: React.FC = () => {
                           {t('失败', 'Fail')} {fmtNum(health.failCalls)}
                         </span>
                       </div>
+                      {(tot.localAuthFailed || 0) > 0 && (
+                        <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                          {t(
+                            `另拦截 ${fmtNum(tot.localAuthFailed || 0)} 次本地未携带令牌 401（已从模型失败率剔除）`,
+                            `+${fmtNum(tot.localAuthFailed || 0)} local unauthenticated 401s (excluded from health)`,
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* 2x2 Micro Efficiency Grid */}
@@ -1216,7 +1273,7 @@ export const UsagePanel: React.FC = () => {
                           </div>
                           <div className="mt-1 h-[4px] w-full rounded-full overflow-hidden" style={{ background: 'var(--surface-muted)' }}>
                             <div
-                              className="h-full rounded-full transition-all duration-300"
+                              className="h-full rounded-full transition-[width] duration-300"
                               style={{ width: `${pct}%`, background: getColor(m.model) }}
                             />
                           </div>

@@ -10,12 +10,13 @@ import {
   User,
 } from 'lucide-react';
 import { useConsole } from '../../context/ConsoleContext';
-import { fmtClock, fmtDateTime, fmtDuration, fmtUptime } from '../../lib/api';
+import { fmtClock, fmtDateTime, fmtDuration, fmtQuotaDay, fmtUptime, groupQuotaPackages, quotaDaysUntil } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
+import { PoolVisualizerBar } from './PoolVisualizerBar';
 
 export const KpiCards: React.FC = () => {
-  const { overview, models } = useConsole();
-  const { en, t, tu } = useI18n();
+  const { overview, models, openQuotaDetails } = useConsole();
+  const { en, t } = useI18n();
 
   if (!overview) {
     return (
@@ -62,9 +63,24 @@ export const KpiCards: React.FC = () => {
       : b?.endpoint || '127.0.0.1:8790';
 
   // 2. Credit balance & package utilization
+  const pool = overview?.pool;
+  const showPoolStrip = pool?.mode === 'dispatch' && (Number(pool?.pooledCount) >= 2 || Number(pool?.pooledReserved) > 0 || pool?.strategy === 'manual');
+  const poolUnlimited = pool?.unlimited === true || Number(pool?.pooledRemain) < 0;
+  const poolPctNum = Number.isFinite(Number(pool?.pooledPct)) ? Number(pool?.pooledPct) : 0;
+  const poolAllocPctNum = Number.isFinite(Number(pool?.allocatablePct)) ? Number(pool?.allocatablePct) : poolPctNum;
   const unlimited = q?.unlimited === true || (q && Number(q.total) < 0);
   const quotaVal = q ? (unlimited ? '∞' : Number(q.total).toLocaleString()) : '—';
   const pkgs = q?.packages || [];
+  const pkgGroups = groupQuotaPackages(pkgs);
+  const nearestGroup = pkgGroups.find((g) => g.nearest && g.remain > 0) || pkgGroups.find((g) => g.nearest) || null;
+  const nearestMs = nearestGroup?.nearest?.ms || 0;
+  const nearestDay = fmtQuotaDay(nearestMs);
+  const nearestDays = quotaDaysUntil(nearestMs);
+  const expiryHint = nearestDay
+    ? (nearestDays === 0
+      ? t(`今天 ${nearestDay} 到期`, `expires today (${nearestDay})`)
+      : t(`最近 ${nearestDay} 到期`, `next exp ${nearestDay}`))
+    : '';
   const totalPackSize = pkgs.reduce((s, p) => s + (Number(p.size) || 0), 0);
   const totalPackRemain = pkgs.reduce((s, p) => s + (Number(p.remain) || 0), 0);
   const packPct = unlimited
@@ -78,8 +94,8 @@ export const KpiCards: React.FC = () => {
     ? t('桥未运行或查询失败', 'Bridge stopped or query failed')
     : unlimited
       ? t('不限量权益', 'Unlimited plan')
-      : pkgs.length
-        ? `${pkgs.slice(0, 2).map((p) => `${tu(p.name)} ${p.remain}/${p.size}`).join(' · ')}${pkgs.length > 2 ? t(` +${pkgs.length - 2}`, ` +${pkgs.length - 2}`) : ''}`
+      : pkgGroups.length
+        ? `${pkgs.length > pkgGroups.length ? t(`${pkgGroups.length} 组 · ${pkgs.length} 笔`, `${pkgGroups.length} groups · ${pkgs.length} batches`) : t(`${pkgGroups.length} 组套餐`, `${pkgGroups.length} groups`)}${expiryHint ? ` · ${expiryHint}` : ''}`
         : t('无套餐', 'No packages');
 
   // 3. Token TTL & health bar
@@ -253,7 +269,7 @@ export const KpiCards: React.FC = () => {
         {/* Hero 2: Credit Balance */}
         <div
           className="wb-kpi wb-animate-in p-4.5 sm:p-5 flex flex-col justify-between min-w-0"
-          style={{ animationDelay: '40ms' }}
+          style={{ animationDelay: '30ms' }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.04em]" style={{ color: 'var(--muted)' }}>
@@ -279,15 +295,28 @@ export const KpiCards: React.FC = () => {
           <div className="mt-3 space-y-2">
             <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: 'var(--surface-muted)' }}>
               <div
-                className="h-full rounded-full transition-all duration-500"
+                className="h-full rounded-full transition-[width] duration-300"
                 style={{
                   width: `${packPct}%`,
                   background: packPct < 15 ? 'var(--fail-dot)' : packPct < 35 ? 'var(--warn-dot)' : 'var(--primary)',
                 }}
               />
             </div>
-            <div className="text-[11.5px] truncate" style={{ color: 'var(--muted)' }} title={quotaNote}>
-              {quotaNote}
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="text-[11.5px] truncate min-w-0" style={{ color: 'var(--muted)' }} title={quotaNote}>
+                {quotaNote}
+              </div>
+              {q && !unlimited && pkgs.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="hero-quota-details-btn"
+                  onClick={openQuotaDetails}
+                  className="shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded transition-colors cursor-pointer"
+                  style={{ color: 'var(--primary-text)', background: 'var(--primary-soft)' }}
+                >
+                  {t('明细 ▾', 'Details ▾')}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -295,7 +324,7 @@ export const KpiCards: React.FC = () => {
         {/* Hero 3: Token TTL */}
         <div
           className="wb-kpi wb-animate-in p-4.5 sm:p-5 flex flex-col justify-between min-w-0"
-          style={{ animationDelay: '80ms' }}
+          style={{ animationDelay: '60ms' }}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium uppercase tracking-[0.04em]" style={{ color: 'var(--muted)' }}>
@@ -312,7 +341,7 @@ export const KpiCards: React.FC = () => {
           <div className="mt-3 space-y-2">
             <div className="h-[4px] w-full overflow-hidden rounded-full" style={{ background: 'var(--surface-muted)' }}>
               <div
-                className="h-full rounded-full transition-all duration-500"
+                className="h-full rounded-full transition-[width] duration-300"
                 style={{ width: `${tokenPct}%`, background: tokenHealthColor }}
               />
             </div>
@@ -323,13 +352,73 @@ export const KpiCards: React.FC = () => {
         </div>
       </div>
 
+      {/* Optional Full-Width Collaborative Pool Strip (keeps 3 Hero Cards symmetric) */}
+      {showPoolStrip && pool && (
+        <div
+          data-testid="hero-pool-capacity"
+          className="wb-kpi wb-animate-in px-4.5 py-3 flex flex-wrap items-center gap-3.5"
+          style={{ animationDelay: '75ms' }}
+        >
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="wb-tag wb-tag-info">
+              {t(`协同池 ${pool?.pooledCount} 号`, `Pool (${pool?.pooledCount})`)}
+            </span>
+            <span className="text-[12px] font-semibold mono tabular-nums" style={{ color: 'var(--text)' }}>
+              {poolUnlimited
+                ? t('可分配：不限量 ∞', 'Allocatable: ∞')
+                : t(
+                    `可分配 ${Number(pool?.pooledAllocatable ?? pool?.pooledRemain ?? 0).toLocaleString()} / ${Number(pool?.pooledCapacity ?? pool?.pooledRemain ?? 0).toLocaleString()}（${poolAllocPctNum}%）`,
+                    `${Number(pool?.pooledAllocatable ?? pool?.pooledRemain ?? 0).toLocaleString()} / ${Number(pool?.pooledCapacity ?? pool?.pooledRemain ?? 0).toLocaleString()} (${poolAllocPctNum}%)`,
+                  )}
+            </span>
+            {Number(pool?.pooledReserved || 0) > 0 && (
+              <span className="wb-tag" title={t('已锁定为保留底线的积分', 'Protected reserve floor')}>
+                {t(`留底 ${Number(pool?.pooledReserved).toLocaleString()}`, `Res ${Number(pool?.pooledReserved).toLocaleString()}`)}
+              </span>
+            )}
+          </div>
+
+          <PoolVisualizerBar
+            pool={pool}
+            variant="hero"
+            onSelectUid={() => document.getElementById('autoSwitchBox')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+          />
+
+          <div className="flex items-center gap-2 ml-auto shrink-0">
+            {(Number(pool?.expiringTotal || 0) > 0 || pool?.nextDispatchLabel) && (
+              <span
+                className={`wb-tag ${Number(pool?.expiringTotal || 0) > 0 || pool?.nextDispatchReason === 'prefer' ? 'wb-tag-warn' : 'wb-tag-ok'}`}
+                title={t('协同调度下一笔优先消耗账号', 'Next account prioritized for dispatch')}
+              >
+                {Number(pool?.expiringTotal || 0) > 0
+                  ? t(
+                      `优先消耗：${pool?.nextDispatchLabel}（临期 ${Number(pool?.expiringTotal).toLocaleString()}）`,
+                      `Drain first: ${pool?.nextDispatchLabel} (${Number(pool?.expiringTotal).toLocaleString()} exp)`,
+                    )
+                  : pool?.nextDispatchReason === 'prefer'
+                    ? t(`手动置顶：${pool?.nextDispatchLabel}`, `Manual #1: ${pool?.nextDispatchLabel}`)
+                    : t(`优先顺位：${pool?.nextDispatchLabel}`, `Priority #1: ${pool?.nextDispatchLabel}`)}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => document.getElementById('autoSwitchBox')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+              className="text-[11.5px] font-medium px-2 py-0.5 rounded-md transition-colors cursor-pointer"
+              style={{ color: 'var(--primary-text)', background: 'var(--primary-soft)' }}
+            >
+              {t('分配 ↗', 'Pool ↗')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Row 2: 5 Precision Telemetry Strip Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3">
         {compactTiles.map((item, idx) => (
           <div
             key={item.label}
             className="wb-kpi wb-animate-in px-4 py-3.5 flex flex-col justify-between min-w-0"
-            style={{ animationDelay: `${110 + idx * 30}ms` }}
+            style={{ animationDelay: `${45 + idx * 25}ms` }}
           >
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-medium truncate" style={{ color: 'var(--muted)' }}>

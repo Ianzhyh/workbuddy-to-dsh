@@ -37,7 +37,7 @@ export const Panel: React.FC<PanelProps> = ({
     <section
       id={id}
       data-section={section}
-      className={`wb-card wb-animate-in p-5 sm:p-6 flex flex-col ${className}`}
+      className={`wb-card p-5 sm:p-6 flex flex-col ${className}`}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 mb-4">
         <div className="flex items-start gap-2.5 min-w-0">

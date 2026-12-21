@@ -192,7 +192,7 @@ export const Select: React.FC<CustomSelectProps> = ({
             openMenu();
           }
         }}
-        className={`dd-trigger inline-flex w-full items-center justify-between gap-2 font-medium transition-all cursor-pointer select-none ${hClass}`}
+        className={`dd-trigger inline-flex w-full items-center justify-between gap-2 font-medium transition-colors duration-150 cursor-pointer select-none ${hClass}`}
         style={{
           background: open ? 'var(--surface)' : 'var(--surface-subtle)',
           border: `1px solid ${open ? 'var(--primary)' : 'var(--border)'}`,

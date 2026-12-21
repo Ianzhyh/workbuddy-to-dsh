@@ -426,3 +426,165 @@ export function writeAccountAlias(key, alias) {
   writeState({ accountAliases: Object.keys(next).length ? next : null });
   return readAccountAliases();
 }
+
+const VALID_POOL_MODES = new Set(['off', 'failover', 'dispatch']);
+
+/**
+ * 读取多号池运行模式：`'off' | 'failover' | 'dispatch'`，未设置返回空串。
+ * 当启用自动换号且未显式关闭协同模式时，由调用方按 `'dispatch'` 处理。
+ */
+export function readPoolMode() {
+  const raw = String(load().poolMode || '').trim().toLowerCase();
+  return VALID_POOL_MODES.has(raw) ? raw : '';
+}
+
+/** 保存多号池运行模式；传空清回默认。 */
+export function writePoolMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (!m) {
+    writeState({ poolMode: null });
+    return '';
+  }
+  if (!VALID_POOL_MODES.has(m)) return readPoolMode();
+  writeState({ poolMode: m });
+  return readPoolMode();
+}
+
+/** 读取被用户主动「移出/暂停共用池」的账号 uid 列表（去重有序）。 */
+export function readPoolExcludedUids() {
+  const raw = load().poolExcludedUids;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const uid = typeof item === 'string' ? item.trim() : '';
+    if (uid && !seen.has(uid)) {
+      seen.add(uid);
+      out.push(uid);
+    }
+  }
+  return out;
+}
+
+/** 写入完整的排除 uid 列表。 */
+export function writePoolExcludedUids(uids) {
+  const seen = new Set();
+  const list = (Array.isArray(uids) ? uids : [])
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter((u) => (u && !seen.has(u) ? (seen.add(u), true) : false));
+  writeState({ poolExcludedUids: list.length ? list : null });
+  return readPoolExcludedUids();
+}
+
+/** 单个账号开关入池 / 暂停（true = 暂停共用池，false = 参与协同池）。 */
+export function setAccountPoolExcluded(uid, excluded) {
+  const id = typeof uid === 'string' ? uid.trim() : '';
+  if (!id) return readPoolExcludedUids();
+  const set = new Set(readPoolExcludedUids());
+  if (excluded) set.add(id);
+  else set.delete(id);
+  const next = writePoolExcludedUids([...set]);
+  const rules = readPoolRules();
+  const cur = rules[id];
+  if (excluded) {
+    setAccountPoolRule(id, { ...(cur || {}), tier: 'exclude' }, { syncExcluded: false });
+  } else if (cur?.tier === 'exclude') {
+    setAccountPoolRule(id, { ...cur, tier: 'auto' }, { syncExcluded: false });
+  }
+  return next;
+}
+
+const VALID_POOL_STRATEGIES = new Set(['smart', 'manual']);
+const VALID_ACCOUNT_TIERS = new Set(['prefer', 'auto', 'backup', 'exclude']);
+
+/** 读取多号池分配策略：`'smart'`（默认，临期与并发自动优先）或 `'manual'`（严格按手动顺位/权重配比）。 */
+export function readPoolStrategy() {
+  const raw = String(load().poolStrategy || '').trim().toLowerCase();
+  return VALID_POOL_STRATEGIES.has(raw) ? raw : 'smart';
+}
+
+/** 写入多号池分配策略。 */
+export function writePoolStrategy(strategy) {
+  const s = String(strategy || '').trim().toLowerCase();
+  if (!s || s === 'smart') {
+    writeState({ poolStrategy: null });
+    return 'smart';
+  }
+  if (!VALID_POOL_STRATEGIES.has(s)) return readPoolStrategy();
+  writeState({ poolStrategy: s });
+  return readPoolStrategy();
+}
+
+function normalizePoolRule(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const t = String(raw.tier || 'auto').trim().toLowerCase();
+  const tier = VALID_ACCOUNT_TIERS.has(t) ? t : 'auto';
+  const wNum = Number(raw.weight);
+  const weight = Number.isFinite(wNum) && wNum >= 1 ? Math.min(10, Math.round(wNum)) : 1;
+  const rNum = Number(raw.reserve);
+  const reserve = Number.isFinite(rNum) && rNum > 0 ? Math.min(10_000_000, Math.round(rNum * 100) / 100) : 0;
+  if (tier === 'auto' && weight === 1 && reserve === 0) return null;
+  return { tier, weight, reserve };
+}
+
+/** 读取逐账号手动分配规则（`{ [uid]: { tier, weight, reserve } }`）。 */
+export function readPoolRules() {
+  const raw = load().poolRules;
+  const out = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      const uid = String(k || '').trim();
+      const norm = normalizePoolRule(v);
+      if (uid && norm) out[uid] = norm;
+    }
+  }
+  for (const uid of readPoolExcludedUids()) {
+    if (!out[uid]) out[uid] = { tier: 'exclude', weight: 1, reserve: 0 };
+    else out[uid].tier = 'exclude';
+  }
+  return out;
+}
+
+/** 整体写入逐账号手动分配规则，并同步 `poolExcludedUids`。 */
+export function writePoolRules(rulesMap) {
+  const next = {};
+  const excluded = [];
+  if (rulesMap && typeof rulesMap === 'object') {
+    for (const [k, v] of Object.entries(rulesMap)) {
+      const uid = String(k || '').trim();
+      if (!uid) continue;
+      const norm = normalizePoolRule(v);
+      if (norm) next[uid] = norm;
+      if (norm?.tier === 'exclude') excluded.push(uid);
+    }
+  }
+  writeState({
+    poolRules: Object.keys(next).length ? next : null,
+    poolExcludedUids: excluded.length ? excluded : null,
+  });
+  return readPoolRules();
+}
+
+/** 更新单个账号的手动分配规则（`tier` / `weight` / `reserve`）。 */
+export function setAccountPoolRule(uid, patch, { syncExcluded = true } = {}) {
+  const id = typeof uid === 'string' ? uid.trim() : '';
+  if (!id) return readPoolRules();
+  const raw = load().poolRules;
+  const currentMap = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? { ...raw } : {};
+  const cur = currentMap[id] && typeof currentMap[id] === 'object'
+    ? { ...currentMap[id] }
+    : { tier: readPoolExcludedUids().includes(id) ? 'exclude' : 'auto', weight: 1, reserve: 0 };
+  const merged = {
+    tier: patch?.tier !== undefined ? patch.tier : cur.tier,
+    weight: patch?.weight !== undefined ? patch.weight : cur.weight,
+    reserve: patch?.reserve !== undefined ? patch.reserve : cur.reserve,
+  };
+  const norm = normalizePoolRule(merged);
+  if (norm) currentMap[id] = norm;
+  else delete currentMap[id];
+  if (syncExcluded) {
+    return writePoolRules(currentMap);
+  }
+  writeState({ poolRules: Object.keys(currentMap).length ? currentMap : null });
+  return currentMap;
+}

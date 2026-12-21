@@ -1,18 +1,14 @@
 /**
- * WorkBuddy Bridge - tray helper actions (zero dependencies).
+ * WorkBuddy Bridge - cross-platform helper actions (zero dependencies).
  *
  * Subcommands:
- *   open         - launch the dashboard in a normal Chrome tab
- *   log          - open a visible console window tailing dashboard/server.log
- *   check-update - call the backend manual-check endpoint, print single-line JSON
- *   update       - call the backend one-click update endpoint (git fast-forward +
- *                  auto restart console/bridge), print single-line JSON
- *   open-url     - open an arbitrary URL in a normal Chrome tab
- *
- * Launches are detached so the PowerShell tray loop never blocks. check-update
- * is the only synchronous one (it awaits the HTTP reply and prints JSON for the
- * tray to parse, which is why it does not call detached()).
- * Called by tools/tray-manager.ps1 via the same Node.exe that runs the bridge.
+ *   open           - launch the dashboard in a browser tab
+ *   open-url       - open an arbitrary URL in a browser tab
+ *   log            - open/tail dashboard/server.log
+ *   notify         - send a native OS desktop notification (<title> <body>)
+ *   check-update   - call /api/upstream-commits/check and print ASCII-escaped JSON
+ *   update         - call /api/upstream-commits/update and print ASCII-escaped JSON
+ *   start-services / stop-services / restart-services
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -21,11 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-/**
- * 控制台地址：优先进程环境变量，其次 `.env` 的 DASHBOARD_PORT，最后默认 8792。
- * 旧实现到处写死 8792 —— 用户改了 DASHBOARD_PORT 后托盘「打开控制台」和
- * 「检查更新」全部打到空端口上。
- */
+
 function resolveDashboardPort() {
   const fromEnv = Number(process.env.DASHBOARD_PORT);
   if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.trunc(fromEnv);
@@ -36,6 +28,7 @@ function resolveDashboardPort() {
   } catch { /* 没有 .env：用默认 */ }
   return 8792;
 }
+
 function resolveBridgePort() {
   const fromEnv = Number(process.env.WORKBUDDY_PORT);
   if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.trunc(fromEnv);
@@ -46,23 +39,19 @@ function resolveBridgePort() {
   } catch { /* 没有 .env：用默认 */ }
   return 8790;
 }
+
 const DASHBOARD_PORT = resolveDashboardPort();
 const BRIDGE_PORT = resolveBridgePort();
 const URL = `http://127.0.0.1:${DASHBOARD_PORT}/`;
 const action = process.argv[2];
 
-/**
- * 输出给托盘脚本解析的 JSON 必须**纯 ASCII**：Windows PowerShell 5.1 用系统
- * ANSI 代码页（中文系统是 GBK）解码子进程 stdout，Node 直接输出的 UTF-8 中文
- * 会变成乱码甚至破坏 JSON 引号。把非 ASCII 转成 \uXXXX 后，任何代码页下都是
- * 合法 JSON，ConvertFrom-Json 会还原成正确中文。
- */
 const asciiJson = (obj) => JSON.stringify(obj).replace(
   /[\u007f-\uffff]/g,
   (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'),
 );
 
 function chromeCandidates() {
+  if (process.platform !== 'win32') return [];
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const local = process.env.LOCALAPPDATA;
@@ -79,33 +68,98 @@ function detached(file, args, visible = false) {
     windowsHide: !visible,
     stdio: 'ignore',
   });
-  child.on('error', () => { /* 打不开不影响托盘自身 */ });
+  child.on('error', () => { /* 打不开不影响宿主自身 */ });
   child.unref();
   return child.pid;
 }
 
-if (action === 'open') {
+function openUrlCrossPlatform(targetUrl) {
   if (process.platform === 'win32') {
     for (const exe of chromeCandidates()) {
-      if (existsSync(exe)) {
-        process.stdout.write(`open pid=${detached(exe, [URL])}\n`);
-        process.exit(0);
+      if (existsSync(exe)) return `chrome:${detached(exe, [targetUrl])}`;
+    }
+    detached('cmd', ['/c', 'start', '', targetUrl]);
+    return 'default-browser';
+  }
+  if (process.platform === 'darwin') {
+    if (existsSync('/Applications/Google Chrome.app')) {
+      return `chrome:${detached('open', ['-a', 'Google Chrome', targetUrl])}`;
+    }
+    return `open:${detached('open', [targetUrl])}`;
+  }
+  return `xdg-open:${detached('xdg-open', [targetUrl])}`;
+}
+
+function sendDesktopNotification(title, message) {
+  const cleanTitle = String(title || 'WorkBuddy Bridge').slice(0, 120);
+  const cleanMsg = String(message || '').slice(0, 300);
+  if (process.platform === 'darwin') {
+    const esc = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const r = spawnSync('osascript', ['-e', `display notification "${esc(cleanMsg)}" with title "${esc(cleanTitle)}"`], {
+      stdio: 'ignore', timeout: 4000,
+    });
+    return r.status === 0;
+  }
+  if (process.platform === 'linux') {
+    const r = spawnSync('notify-send', ['--app-name=WorkBuddy Bridge', cleanTitle, cleanMsg], {
+      stdio: 'ignore', timeout: 4000,
+    });
+    return r.status === 0;
+  }
+  if (process.platform === 'win32') {
+    const esc = (s) => s.replace(/'/g, "''");
+    const ps = [
+      'Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;',
+      '$n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information;',
+      `$n.Visible=$true; $n.ShowBalloonTip(4000,'${esc(cleanTitle)}','${esc(cleanMsg)}',[System.Windows.Forms.ToolTipIcon]::Info);`,
+      'Start-Sleep -Milliseconds 1200; $n.Dispose()',
+    ].join(' ');
+    detached('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], false);
+    return true;
+  }
+  return false;
+}
+
+if (action === 'open') {
+  process.stdout.write(`open pid=${openUrlCrossPlatform(URL)}\n`);
+} else if (action === 'log') {
+  const rawLog = join(ROOT, 'dashboard', 'server.log');
+  if (process.platform === 'win32') {
+    const logPath = rawLog.replace(/'/g, "''");
+    const ps = [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass',
+      '-Command',
+      `$Host.UI.RawUI.WindowTitle='WorkBuddy Bridge - Live Log'; if (Test-Path -LiteralPath '${logPath}') { Get-Content -LiteralPath '${logPath}' -Wait -Encoding UTF8 -Tail 40 } else { Write-Host 'log file not found yet' }`,
+    ];
+    process.stdout.write(`log pid=${detached('powershell.exe', ps, true)}\n`);
+  } else if (process.platform === 'darwin') {
+    const escaped = rawLog.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const cmd = `tell application "Terminal" to do script "tail -n 40 -f \\"${escaped}\\""`;
+    detached('osascript', ['-e', cmd], true);
+    process.stdout.write('log pid=terminal\n');
+  } else {
+    const terms = [
+      ['x-terminal-emulator', ['-e', 'tail', '-n', '40', '-f', rawLog]],
+      ['gnome-terminal', ['--', 'tail', '-n', '40', '-f', rawLog]],
+      ['konsole', ['-e', 'tail', '-n', '40', '-f', rawLog]],
+    ];
+    let launched = false;
+    for (const [bin, args] of terms) {
+      const has = spawnSync('which', [bin], { stdio: 'ignore' }).status === 0;
+      if (has) {
+        process.stdout.write(`log pid=${detached(bin, args, true)}\n`);
+        launched = true;
+        break;
       }
     }
+    if (!launched) {
+      spawn('tail', ['-n', '40', rawLog], { stdio: 'inherit' });
+    }
   }
-  detached('cmd', ['/c', 'start', '', URL]);
-  process.stdout.write('open pid=default-browser\n');
-} else if (action === 'log') {
-  const logPath = join(ROOT, 'dashboard', 'server.log').replace(/'/g, "''");
-  const ps = [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass',
-    '-Command',
-    `$Host.UI.RawUI.WindowTitle='WorkBuddy Bridge - Live Log'; if (Test-Path -LiteralPath '${logPath}') { Get-Content -LiteralPath '${logPath}' -Wait -Encoding UTF8 -Tail 40 } else { Write-Host 'log file not found yet' }`,
-  ];
-  process.stdout.write(`log pid=${detached('powershell.exe', ps, true)}\n`);
+} else if (action === 'notify') {
+  const ok = sendDesktopNotification(process.argv[3] || 'WorkBuddy Bridge', process.argv[4] || '');
+  process.stdout.write(asciiJson({ ok }) + '\n');
 } else if (action === 'check-update') {
-  // Synchronous ON PURPOSE: the tray needs the reply to decide what to show.
-  // Uses the panel header so the server's needsPanel gate lets POST through.
   (async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/check`, {
@@ -133,7 +187,6 @@ if (action === 'open') {
     }
   })();
 } else if (action === 'update') {
-  // 与控制台弹窗/设置页同一接口：后台 git fetch + fast-forward，成功自动重启
   (async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/upstream-commits/update`, {
@@ -159,14 +212,8 @@ if (action === 'open') {
     }
   })();
 } else if (action === 'stop-services' || action === 'start-services' || action === 'restart-services') {
-  // 托盘「服务状态」里的启动/重启/停止：放在 Node 子进程里跑，不阻塞托盘消息循环。
   (async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const cleanEnv = () => {
-      const env = { ...process.env };
-      delete env.NODE_OPTIONS;
-      return env;
-    };
     const panelHeaders = { 'x-workbuddy-panel': '1' };
     const consoleUp = async () => {
       try {
@@ -192,22 +239,38 @@ if (action === 'open') {
       }
       return !!(await fn());
     };
-    /*
-     * 端口归属进程：用独立 PowerShell 查询（Node 侧不在托盘 UI 线程，慢一点没
-     * 关系），不依赖 netstat 的本地化列名。
-     */
     const portOwners = (ports) => {
-      if (process.platform !== 'win32') return [];
-      const full = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      const ps = existsSync(full) ? full : 'powershell.exe';
-      try {
-        const r = spawnSync(ps, [
-          '-NoProfile', '-NonInteractive', '-Command',
-          `$ErrorActionPreference='SilentlyContinue'; Get-NetTCPConnection -State Listen -LocalPort ${ports.join(',')} | Select-Object -ExpandProperty OwningProcess -Unique`,
-        ], { encoding: 'utf8', timeout: 12000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-        if (r.error || !r.stdout) return [];
-        return [...new Set(String(r.stdout).split(/\r?\n/).map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0))];
-      } catch { return []; }
+      if (process.platform === 'win32') {
+        const full = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const ps = existsSync(full) ? full : 'powershell.exe';
+        try {
+          const r = spawnSync(ps, [
+            '-NoProfile', '-NonInteractive', '-Command',
+            `$ErrorActionPreference='SilentlyContinue'; Get-NetTCPConnection -State Listen -LocalPort ${ports.join(',')} | Select-Object -ExpandProperty OwningProcess -Unique`,
+          ], { encoding: 'utf8', timeout: 12000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+          if (r.error || !r.stdout) return [];
+          return [...new Set(String(r.stdout).split(/\r?\n/).map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0))];
+        } catch { return []; }
+      }
+      const pids = new Set();
+      for (const port of ports) {
+        const lsof = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
+        if (!lsof.error && lsof.stdout) {
+          for (const line of lsof.stdout.split(/\r?\n/)) {
+            const n = Number(line.trim());
+            if (Number.isInteger(n) && n > 0) pids.add(n);
+          }
+          continue;
+        }
+        if (process.platform === 'linux') {
+          const ss = spawnSync('ss', ['-tlnp', `sport = :${port}`], { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
+          for (const m of String(ss.stdout || '').matchAll(/pid=(\d+)/g)) {
+            const n = Number(m[1]);
+            if (Number.isInteger(n) && n > 0) pids.add(n);
+          }
+        }
+      }
+      return [...pids];
     };
     const stopAll = async () => {
       const pids = portOwners([DASHBOARD_PORT, BRIDGE_PORT]).filter((pid) => pid !== process.pid);
@@ -224,7 +287,7 @@ if (action === 'open') {
         cUp = await waitUntil(consoleUp, 14000);
       }
       if (!cUp) {
-        return { ok: false, console: false, bridge: false, error: '控制台启动超时，请查看 dashboard\\server.err.log' };
+        return { ok: false, console: false, bridge: false, error: '控制台启动超时，请查看 dashboard/server.err.log' };
       }
       let bUp = await portUp(BRIDGE_PORT);
       if (!bUp) {
@@ -253,8 +316,7 @@ if (action === 'open') {
         if (!r.down) {
           out = { ok: false, console: await consoleUp(), bridge: await portUp(BRIDGE_PORT), error: '旧服务停止超时，无法重启' };
         } else {
-          const sleepMs = 350;
-          await sleep(sleepMs);
+          await sleep(350);
           out = await startAll();
         }
       } else {
@@ -271,17 +333,8 @@ if (action === 'open') {
     process.stderr.write('usage: tray-actions.mjs open-url <url>\n');
     process.exit(1);
   }
-  if (process.platform === 'win32') {
-    for (const exe of chromeCandidates()) {
-      if (existsSync(exe)) {
-        process.stdout.write(`open-url pid=${detached(exe, [target])}\n`);
-        process.exit(0);
-      }
-    }
-  }
-  detached('cmd', ['/c', 'start', '', target]);
-  process.stdout.write('open-url pid=default-browser\n');
+  process.stdout.write(`open-url pid=${openUrlCrossPlatform(target)}\n`);
 } else {
-  process.stderr.write('usage: tray-actions.mjs <open|log|check-update|update|start-services|stop-services|restart-services|open-url>\n');
+  process.stderr.write('usage: tray-actions.mjs <open|log|notify|check-update|update|start-services|stop-services|restart-services|open-url>\n');
   process.exit(1);
 }

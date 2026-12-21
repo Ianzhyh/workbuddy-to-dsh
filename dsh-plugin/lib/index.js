@@ -879,7 +879,7 @@ export function resolveConfig(raw = {}, envView = null) {
     loginRegion: ['cn', 'global'].includes(String(cfg.loginRegion)) ? String(cfg.loginRegion) : DEFAULTS.loginRegion,
     credentialSource: ['auto', 'desktop', 'plugin', 'api-key'].includes(String(cfg.credentialSource))
       ? String(cfg.credentialSource) : DEFAULTS.credentialSource, // '' = 不锁定
-    credentialStore: ['dpapi', 'file', 'memory'].includes(String(cfg.credentialStore)) ? String(cfg.credentialStore) : '',
+    credentialStore: ['dpapi', 'keychain', 'secret-service', 'file', 'memory'].includes(String(cfg.credentialStore)) ? String(cfg.credentialStore) : '',
     credentialDir: String(cfg.credentialDir || ''),
     bridgeAliveTtlMs: asMs(cfg.bridgeAliveTtlMs, DEFAULTS.bridgeAliveTtlMs),
     modelAllow: asStringArray(cfg.modelAllow),
@@ -1088,6 +1088,11 @@ export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   'WORKBUDDY_BILLING_BASE',
   // api-key 凭据来源的端点（密钥本身走 BRIDGE_SECRET_ENV）
   'CODEBUDDY_ENDPOINT',
+  // 多号协同池与手动分配策略
+  'WORKBUDDY_POOL_MODE',
+  'WORKBUDDY_POOL_EXCLUDE_UIDS',
+  'WORKBUDDY_POOL_STRATEGY',
+  'WORKBUDDY_POOL_RULES',
   // 视频生成（Miora）
   'WORKBUDDY_MIORA_BASE',
 ]);
@@ -1239,7 +1244,7 @@ export function apply(ctx, rawConfig = {}) {
   reconcile('authFile', 'WORKBUDDY_AUTH_FILE', (raw) => String(raw));
   // '' = 不锁定；枚举里含空串，所以空值走上面的 early-return（保持当前值）
   reconcile('credentialSource', 'WORKBUDDY_CREDENTIAL_SOURCE', asEnum(['auto', 'desktop', 'plugin', 'api-key']));
-  reconcile('credentialStore', 'WORKBUDDY_CREDENTIAL_STORE', asEnum(['dpapi', 'file', 'memory']));
+  reconcile('credentialStore', 'WORKBUDDY_CREDENTIAL_STORE', asEnum(['dpapi', 'keychain', 'secret-service', 'file', 'memory']));
   reconcile('credentialDir', 'WORKBUDDY_CREDENTIAL_DIR', (raw) => String(raw));
   reconcile('loginRegion', 'WORKBUDDY_LOGIN_REGION', asEnum(['cn', 'global']));
   // 控制台端口跟项目自己的 config.mjs 同源（读同一个 DASHBOARD_PORT）

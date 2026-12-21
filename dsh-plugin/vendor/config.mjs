@@ -665,6 +665,12 @@ export const config = {
      * 配置 `accountFailoverAfter`，不要两边同时开。
      */
     accountFailoverAfter: numEnv('WORKBUDDY_ACCOUNT_FAILOVER_AFTER', 0, { min: 0 }),
+    /**
+     * 多号协同策略：'dispatch'（并发/多会话协同分摊，开启自动换号后默认）| 'failover'（仅异常换号）| 'off'。
+     */
+    poolMode: ['off', 'failover', 'dispatch'].includes(String(env.WORKBUDDY_POOL_MODE || '').trim().toLowerCase())
+      ? String(env.WORKBUDDY_POOL_MODE || '').trim().toLowerCase()
+      : '',
   },
   workbuddy: {
     /*
@@ -686,7 +692,7 @@ export const config = {
     // 空串 = 不锁定；由桥按 auto + 运行时/持久化选择决定。只有显式设置才注入，
     // 否则会把 UI 里的来源切换当成"被环境变量锁定"而拒绝。
     credentialSource: env.WORKBUDDY_CREDENTIAL_SOURCE || '',
-    credentialStore: env.WORKBUDDY_CREDENTIAL_STORE || (process.platform === 'win32' ? 'dpapi' : 'file'),
+    credentialStore: env.WORKBUDDY_CREDENTIAL_STORE || (process.platform === 'win32' ? 'dpapi' : process.platform === 'darwin' ? (existsSync('/usr/bin/security') ? 'keychain' : 'file') : 'file'),
     /*
      * 默认跟着数据目录走（`runtimeDataDir()/credentials`）：
      * 以前写死 `~/.workbuddy-bridge/credentials`，而桥自己默认用
@@ -756,7 +762,7 @@ config.dashboard.url = `http://${config.dashboard.host}:${config.dashboard.port}
 /**
  * 生成给桥进程用的环境变量（保持与桥读取的变量名一致）。
  *
- * @param {{ authFile?: string, autoCheckin?: boolean, followAuthFile?: string, followUid?: string }} [overrides] 运行时覆盖：
+ * @param {{ authFile?: string, autoCheckin?: boolean, followAuthFile?: string, followUid?: string, poolMode?: string, poolExcludedUids?: string[] | string, poolStrategy?: string, poolRules?: Record<string, any> | string }} [overrides] 运行时覆盖：
  *   `authFile` 用于多账号切换；`followAuthFile`/`followUid` 让桥在桌面端换号后
  *   自动跟随桌面登录文件（issue #6），`autoCheckin` 来自 `.state.json` 的 `checkin.auto`
  *   ——桥侧的开关**要重启桥才生效**，所以这里只能启动时注入一次。
@@ -792,6 +798,26 @@ export function bridgeEnv(overrides = {}) {
      * 用户在控制台改了阈值后重启桥仍拿旧值；改成 0 时旧的 process.env 值还会赖着不走。
      */
     WORKBUDDY_ACCOUNT_FAILOVER_AFTER: String(config.dashboard.accountFailoverAfter),
+    ...(() => {
+      const pm = overrides.poolMode !== undefined ? overrides.poolMode : config.dashboard.poolMode;
+      return pm ? { WORKBUDDY_POOL_MODE: String(pm) } : {};
+    })(),
+    ...(() => {
+      const raw = overrides.poolExcludedUids !== undefined
+        ? (Array.isArray(overrides.poolExcludedUids) ? overrides.poolExcludedUids.join(',') : String(overrides.poolExcludedUids || ''))
+        : (env.WORKBUDDY_POOL_EXCLUDE_UIDS || '');
+      return raw ? { WORKBUDDY_POOL_EXCLUDE_UIDS: raw } : {};
+    })(),
+    ...(() => {
+      const st = overrides.poolStrategy !== undefined ? String(overrides.poolStrategy || '').trim().toLowerCase() : String(env.WORKBUDDY_POOL_STRATEGY || '').trim().toLowerCase();
+      return (st === 'smart' || st === 'manual') ? { WORKBUDDY_POOL_STRATEGY: st } : {};
+    })(),
+    ...(() => {
+      const rl = overrides.poolRules !== undefined
+        ? (typeof overrides.poolRules === 'string' ? overrides.poolRules : JSON.stringify(overrides.poolRules || {}))
+        : (env.WORKBUDDY_POOL_RULES || '');
+      return rl && rl !== '{}' ? { WORKBUDDY_POOL_RULES: rl } : {};
+    })(),
     // 局域网模式要一并告诉桥（桥侧用它放行本机网卡 Origin 并打印手机地址）
     ...(LAN_MODE ? { WORKBUDDY_LAN: '1' } : {}),
     WORKBUDDY_ACTIVE_ALERT_MS: String(config.bridge.activeAlertMs),
@@ -814,7 +840,9 @@ export function bridgeEnv(overrides = {}) {
     ...(overrides.followUid ? { WORKBUDDY_AUTH_FOLLOW_UID: overrides.followUid } : {}),
     ...(env.WORKBUDDY_CONTEXT_WINDOW ? { WORKBUDDY_CONTEXT_WINDOW: env.WORKBUDDY_CONTEXT_WINDOW } : {}),
     ...(config.workbuddy.credentialSource ? { WORKBUDDY_CREDENTIAL_SOURCE: config.workbuddy.credentialSource } : {}),
-    WORKBUDDY_CREDENTIAL_STORE: config.workbuddy.credentialStore,
+    ...(process.platform === 'win32' || env.WORKBUDDY_CREDENTIAL_STORE
+      ? { WORKBUDDY_CREDENTIAL_STORE: config.workbuddy.credentialStore }
+      : {}),
     WORKBUDDY_CREDENTIAL_DIR: config.workbuddy.credentialDir,
     WORKBUDDY_LOGIN_REGION: config.workbuddy.loginRegion,
     // 探测不到时不注入空值 —— 桥会用自己的同款探测重新定位，而不是把

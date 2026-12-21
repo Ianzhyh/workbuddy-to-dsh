@@ -1,4 +1,29 @@
 import type { QuotaInfo, UsageBucket, UsageModelRow } from '../types/api';
+import {
+  fmtQuotaDay,
+  fmtQuotaRelative,
+  groupQuotaPackages,
+  localDayStart,
+  parseQuotaExpiryMs,
+  quotaDaysUntil,
+  quotaPct,
+  quotaQty,
+  quotaTone,
+} from '../../../lib/quota-packages.mjs';
+import type { QuotaBatch, QuotaPackageGroup } from '../../../lib/quota-packages.mjs';
+
+export {
+  fmtQuotaDay,
+  fmtQuotaRelative,
+  groupQuotaPackages,
+  localDayStart,
+  parseQuotaExpiryMs,
+  quotaDaysUntil,
+  quotaPct,
+  quotaQty,
+  quotaTone,
+};
+export type { QuotaBatch, QuotaPackageGroup };
 
 const API_TIMEOUT_MS = 20_000;
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -311,17 +336,6 @@ export function fmtRunMs(ms: number): string {
   return `${m}m ${rem}s`;
 }
 
-function localDayStart(ms: number): number {
-  const d = new Date(ms);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-}
-
-function parseQuotaExpiryMs(value: string | undefined): number {
-  if (!value) return NaN;
-  const s = String(value).trim().replace(' ', 'T');
-  return Date.parse(s);
-}
-
 export interface QuotaExpiringSummary {
   remain: number;
   days: number;
@@ -342,7 +356,7 @@ export function quotaExpiringInfo(
     const remain = Number(p.remain);
     if (!Number.isFinite(remain) || remain <= 0) continue;
     const ms = parseQuotaExpiryMs(p.expiresAt);
-    if (!Number.isFinite(ms)) continue;
+    if (!(ms > 0)) continue;
     const dayMs = localDayStart(ms);
     const days = Math.round((dayMs - todayStart) / 86_400_000);
     if (days >= 0 && days <= warnDays) {

@@ -9,6 +9,7 @@ import { ImportPanel } from './components/panels/ImportPanel';
 import { DiagnosticsPanel } from './components/panels/DiagnosticsPanel';
 import { KpiCards } from './components/panels/KpiCards';
 import { LimitsPanel } from './components/panels/LimitsPanel';
+import { QuotaBreakdownPanel } from './components/panels/QuotaBreakdownPanel';
 import { ModelsPanel } from './components/panels/ModelsPanel';
 import { RequestsPanel } from './components/panels/RequestsPanel';
 import { UsagePanel } from './components/panels/UsagePanel';
@@ -183,6 +184,7 @@ const ConsoleWorkspace: React.FC = () => {
         {show('overview') && (
           <>
             <KpiCards />
+            <QuotaBreakdownPanel />
             <AccountsPanel />
             <LimitsPanel />
             <UsagePanel />
@@ -191,20 +193,20 @@ const ConsoleWorkspace: React.FC = () => {
           </>
         )}
 
-        {show('models') && <ModelsPanel />}
+        {show('models') && <div className={activeTab === 'all' ? 'wb-defer-render' : undefined}><ModelsPanel /></div>}
 
-        {show('clients') && <ClientsPanel />}
+        {show('clients') && <div className={activeTab === 'all' ? 'wb-defer-render' : undefined}><ClientsPanel /></div>}
 
-        {show('import') && <ImportPanel />}
+        {show('import') && <div className={activeTab === 'all' ? 'wb-defer-render' : undefined}><ImportPanel /></div>}
 
         {show('playground') && (
-          <>
+          <div className={activeTab === 'all' ? 'wb-defer-render space-y-6' : 'space-y-6'}>
             <ChatPlaygroundPanel />
             <DiagnosticsPanel />
-          </>
+          </div>
         )}
 
-        {show('settings') && <SettingsPanel />}
+        {show('settings') && <div className={activeTab === 'all' ? 'wb-defer-render' : undefined}><SettingsPanel /></div>}
       </ConsoleShell>
 
       <CommandPalette

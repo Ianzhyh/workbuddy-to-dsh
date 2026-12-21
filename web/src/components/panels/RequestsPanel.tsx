@@ -58,9 +58,9 @@ export const RequestsPanel: React.FC = () => {
     [allRows, reqFailOnly, reqModelFilter],
   );
 
-  // Failure summary over all recent non-probe failures
+  // Failure summary over real non-probe, authenticated failures
   const failSummary = useMemo(() => {
-    const nonProbeFails = allRows.filter((r) => !r.ok && r.probe !== true);
+    const nonProbeFails = allRows.filter((r) => !r.ok && r.probe !== true && r.localAuth !== true);
     if (!nonProbeFails.length) return null;
     const counts = new Map<string, number>();
     for (const r of nonProbeFails) {
@@ -95,6 +95,7 @@ export const RequestsPanel: React.FC = () => {
       [
         t('时间', 'Time'),
         t('模型', 'Model'),
+        t('账号 UID', 'Account UID'),
         t('方式', 'Mode'),
         t('耗时(ms)', 'Duration (ms)'),
         'TTFT(ms)',
@@ -115,6 +116,7 @@ export const RequestsPanel: React.FC = () => {
       rows.push([
         fmtDateTime(r.t),
         r.model || '',
+        r.uid || '',
         r.stream ? t('流式', 'Streaming') : t('非流式', 'Non-streaming'),
         r.ms ?? '',
         r.ttfbMs ?? '',
@@ -324,7 +326,16 @@ export const RequestsPanel: React.FC = () => {
                         {fmtClock(r.t)}
                       </td>
                       <td className="mono font-medium" data-i18n-skip="" style={{ color: 'var(--text)' }}>
-                        {r.model || '—'}
+                        <span>{r.model || '—'}</span>
+                        {r.uid && (
+                          <span
+                            className="ml-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-normal"
+                            style={{ background: 'var(--surface-muted)', color: 'var(--muted)' }}
+                            title={t(`处理账号 UID：${r.uid}`, `Handled by UID: ${r.uid}`)}
+                          >
+                            {r.uid.slice(0, 8)}
+                          </span>
+                        )}
                       </td>
                       <td>
                         <span className="wb-tag">{r.stream ? t('流式', 'Stream') : t('非流式', 'Sync')}</span>

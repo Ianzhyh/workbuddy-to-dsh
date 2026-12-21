@@ -300,7 +300,7 @@ curl -sS "http://127.0.0.1:8790/v1/videos/<id>?wait=30" -H "Authorization: Beare
 
 ## 7. 边界与后续
 
-- 只服务**当前登录的本人账号**，不做多账号池化、代调用或转售；临时 key 不导出。
+- 仅服务**本机已登录的自有账号**（仅监听 `127.0.0.1`），严禁用于对外转售、代调或公共托管；临时 key 不导出。
 - 视频与图片共用同一套临时 key、长轮询与错误映射；图片接口（`/v1/images`、
   `/v1/images/edits`）见 [`IMAGE-GENERATION.md`](IMAGE-GENERATION.md)。
 - 上游是未公开接口，路径与字段可能变化；桥把上游错误映射成明确 code，便于失效时定位。

@@ -3,6 +3,8 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   Coins,
   Copy,
   Edit3,
@@ -22,6 +24,7 @@ import { useConsole } from '../../context/ConsoleContext';
 import { api, copyToClipboard, fmtDateTime, fmtDuration, fmtNum } from '../../lib/api';
 import { wireAccountPointerDrag } from '../../lib/accountDrag';
 import { useI18n } from '../../lib/i18n';
+import { buildUidColorMap, getPoolColor } from '../../lib/poolPalette';
 import type {
   AccountArchiveEntry,
   AccountArchiveResponse,
@@ -29,6 +32,7 @@ import type {
   DesktopSafeSwitchResult,
   DesktopSafeSwitchStatusResponse,
   PluginCredential,
+  QuotaPackage,
 } from '../../types/api';
 import { useDialog } from '../ui/Dialog';
 import { Collapse } from '../ui/Collapse';
@@ -36,6 +40,9 @@ import { EmptyState, Panel, SkeletonBlock } from '../ui/Panel';
 import { SegmentedControl } from '../ui/SegmentedControl';
 import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
+import { PoolAllocPopover } from './PoolAllocPopover';
+import { PoolVisualizerBar } from './PoolVisualizerBar';
+import { QuotaPackageGroupList } from './QuotaBreakdownPanel';
 
 const AUTO_SWITCH_OPTS = [0, 3, 5, 10];
 
@@ -87,6 +94,86 @@ export const AccountsPanel: React.FC = () => {
   const [safeEditionTouched, setSafeEditionTouched] = useState(false);
   const [safeSwitchLoading, setSafeSwitchLoading] = useState(false);
   const [safeSwitchBusy, setSafeSwitchBusy] = useState(false);
+  const [expandedQuotaKey, setExpandedQuotaKey] = useState<string | null>(null);
+  const [hoveredPoolUid, setHoveredPoolUid] = useState<string | null>(null);
+  const [activePop, setActivePop] = useState<{
+    uid: string;
+    anchorEl: HTMLElement;
+  } | null>(null);
+
+  const toggleAcctQuota = (key: string) => {
+    setExpandedQuotaKey((prev) => (prev === key ? null : key));
+  };
+
+  const poolColorMap = useMemo(() => buildUidColorMap(accounts?.pool), [accounts?.pool]);
+
+  const filterRealPackages = (raw: QuotaPackage[] | undefined | null): QuotaPackage[] =>
+    Array.isArray(raw)
+      ? raw.filter((p) => Boolean(p && (p.name?.trim() || p.expiresAt || p.monthly)))
+      : [];
+
+  const resolveDesktopQuotaPackages = (a: AccountEntry): QuotaPackage[] => {
+    const uid = String(a.userId || a.account || '');
+    const uidQuota = uid ? accounts?.quotaByUid?.[uid] : undefined;
+    const raw = Array.isArray(a.quotaPackages)
+      ? a.quotaPackages
+      : (Array.isArray(uidQuota?.packages)
+        ? uidQuota.packages
+        : (Array.isArray(a.quota?.packages) ? a.quota.packages : []));
+    return filterRealPackages(raw);
+  };
+
+  const resolvePluginQuotaPackages = (uid: string): QuotaPackage[] =>
+    filterRealPackages(accounts?.quotaByUid?.[uid]?.packages);
+
+  const renderAcctBalanceBadge = (
+    rowKey: string,
+    label: string,
+    pkgs: ReturnType<typeof resolveDesktopQuotaPackages>,
+    titleText?: string,
+  ) => {
+    const isExp = expandedQuotaKey === rowKey;
+    if (pkgs.length > 0) {
+      return (
+        <button
+          type="button"
+          data-testid="acct-balance-toggle"
+          onClick={() => toggleAcctQuota(rowKey)}
+          aria-expanded={isExp}
+          className="acct-balance wb-tag wb-tag-warn cursor-pointer"
+          title={titleText || t('点击查看该账号积分来源明细', 'Click to view package breakdown')}
+        >
+          <Coins className="h-3 w-3" />
+          {label}
+          {isExp ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        </button>
+      );
+    }
+    return (
+      <span
+        className="acct-balance wb-tag wb-tag-warn"
+        title={titleText || t('账号积分余额', 'Account credit balance')}
+      >
+        <Coins className="h-3 w-3" />
+        {label}
+      </span>
+    );
+  };
+
+  const renderAcctQuotaDrawer = (rowKey: string, pkgs: ReturnType<typeof resolveDesktopQuotaPackages>) => {
+    if (pkgs.length === 0) return null;
+    return (
+      <Collapse open={expandedQuotaKey === rowKey} unmountOnExit>
+        <div
+          data-testid="acct-quota-drawer"
+          className="mt-2.5 pt-2.5 border-t"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <QuotaPackageGroupList packages={pkgs} compact />
+        </div>
+      </Collapse>
+    );
+  };
 
   const loadSafeSwitch = async () => {
     setSafeSwitchLoading(true);
@@ -163,7 +250,19 @@ export const AccountsPanel: React.FC = () => {
    */
   const titleOf = (a: AccountEntry) => a.alias || a.nickname || a.displayName || a.fileName || a.name;
 
-  // Auto-switch handler (fixes legacy missing handler & missing panel header!)
+  // Auto-switch & collaborative pool handlers
+  const poolMode = (autoSwitch?.mode || ((autoSwitch?.after ?? 0) > 0 ? 'dispatch' : 'off')) as 'off' | 'failover' | 'dispatch';
+  const poolStrategy = (autoSwitch?.strategy || accounts?.pool?.strategy || 'smart') as 'smart' | 'manual';
+  const poolRules = useMemo(
+    () => autoSwitch?.rules || accounts?.pool?.rules || {},
+    [autoSwitch?.rules, accounts?.pool?.rules],
+  );
+  const excludedUidSet = useMemo(
+    () => new Set((autoSwitch?.excludedUids || accounts?.pool?.excludedUids || []).map((u) => String(u))),
+    [autoSwitch?.excludedUids, accounts?.pool?.excludedUids],
+  );
+  const hasCustomPoolRules = poolStrategy === 'manual' || Object.keys(poolRules).length > 0 || excludedUidSet.size > 0;
+
   const handleAutoSwitch = async (after: number) => {
     setAutoSwitchBusy(true);
     try {
@@ -179,9 +278,247 @@ export const AccountsPanel: React.FC = () => {
             : t('已关闭自动换号', 'Automatic account switching disabled'),
           'good',
         );
-        await loadAutoSwitch();
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
       } else {
         setMsg(t('保存失败：', 'Save failed: ') + (r.error || ''), 'err');
+      }
+    } finally {
+      setAutoSwitchBusy(false);
+    }
+  };
+
+  const handlePoolMode = async (mode: 'off' | 'failover' | 'dispatch') => {
+    setAutoSwitchBusy(true);
+    try {
+      const r = await api<{ ok?: boolean; mode?: string; error?: string }>('/api/pool/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      if (r.ok) {
+        setMsg(
+          mode === 'dispatch'
+            ? t('已开启多号协同调度（并发分流 + 临期优先 + 异常容错）', 'Collaborative pool enabled (load-balanced + expiring priority + failover)')
+            : mode === 'failover'
+              ? t('已切为仅异常换号模式', 'Switched to failover-only mode')
+              : t('已关闭协同池与自动换号', 'Pool dispatch and auto-switching disabled'),
+          'good',
+        );
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
+      } else {
+        setMsg(t('保存失败：', 'Save failed: ') + (r.error || ''), 'err');
+      }
+    } finally {
+      setAutoSwitchBusy(false);
+    }
+  };
+
+  const handleTogglePoolAccount = async (uid: string, nextExcluded: boolean) => {
+    setAutoSwitchBusy(true);
+    try {
+      const r = await api<{ ok?: boolean; error?: string }>('/api/pool/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ toggleExcludeUid: uid, exclude: nextExcluded }),
+      });
+      if (r.ok) {
+        setMsg(
+          nextExcluded
+            ? t(`已暂停账号 ${uid.slice(0, 8)}… 参与协同调度`, `Paused ${uid.slice(0, 8)}… from pool dispatch`)
+            : t(`已将账号 ${uid.slice(0, 8)}… 加入协同池`, `Included ${uid.slice(0, 8)}… in pool dispatch`),
+          'good',
+        );
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
+      } else {
+        setMsg(t('保存失败：', 'Save failed: ') + (r.error || ''), 'err');
+      }
+    } finally {
+      setAutoSwitchBusy(false);
+    }
+  };
+
+  const handlePoolStrategy = async (strategy: 'smart' | 'manual') => {
+    setAutoSwitchBusy(true);
+    try {
+      const r = await api<{ ok?: boolean; error?: string }>('/api/pool/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ strategy }),
+      });
+      if (r.ok) {
+        setMsg(
+          strategy === 'manual'
+            ? t('已切为「手动配比」：严格按你设置的优先/备用顺位与权重分流', 'Switched to Manual allocation: follows your custom priority tiers, weights, and reserves')
+            : t('已切为「智能协同」：自动优先消耗 3 天内临期积分并结合手动权重均衡分流', 'Switched to Smart dispatch: drains <=3d expiring credits first alongside custom weights'),
+          'good',
+        );
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
+      } else {
+        setMsg(t('保存失败：', 'Save failed: ') + (r.error || ''), 'err');
+      }
+    } finally {
+      setAutoSwitchBusy(false);
+    }
+  };
+
+  const handleAccountPoolRule = async (
+    uid: string,
+    patch: { tier?: 'prefer' | 'auto' | 'backup' | 'exclude'; weight?: number; reserve?: number },
+  ) => {
+    setAutoSwitchBusy(true);
+    try {
+      const promotesManual = patch.tier === 'prefer' || patch.tier === 'backup'
+        || (typeof patch.weight === 'number' && patch.weight > 1)
+        || (typeof patch.reserve === 'number' && patch.reserve > 0);
+      const r = await api<{ ok?: boolean; error?: string }>('/api/pool/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ruleUid: uid,
+          ...patch,
+          ...(promotesManual ? { strategy: 'manual' } : {}),
+        }),
+      });
+      if (r.ok) {
+        setMsg(t('已更新协同配比', 'Updated pool allocation'), 'good');
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
+      } else {
+        setMsg(t('保存失败：', 'Save failed: ') + (r.error || ''), 'err');
+      }
+    } finally {
+      setAutoSwitchBusy(false);
+    }
+  };
+
+  const activePoolRegion = useMemo<'cn' | 'global'>(() => {
+    const r = String(accounts?.pool?.activeRegion || overview?.pool?.activeRegion || '').toLowerCase();
+    if (r === 'global' || r === 'intl') return 'global';
+    if (r === 'cn') return 'cn';
+    const actDom = String(overview?.credentials?.active?.domain || '');
+    return /workbuddy\.ai/i.test(actDom) ? 'global' : 'cn';
+  }, [accounts?.pool?.activeRegion, overview?.pool?.activeRegion, overview?.credentials?.active?.domain]);
+
+  const computeEffectiveShare = (uidStr: string, tier: string, weight: number, belowRes: boolean): { sharePct: number; peerWeightSum: number; activeCount: number } => {
+    const q = Array.isArray(accounts?.pool?.queuePreview) ? accounts.pool.queuePreview : [];
+    const pInfo = accounts?.pool?.priorityByUid?.[uidStr];
+    const hasPrefer = tier === 'prefer' || q.some((e) => e.uid !== uidStr && e.tier === 'prefer' && !e.belowReserve);
+    const activeTier = hasPrefer ? 'prefer' : 'auto';
+    const peers = q.filter((e) => e.uid !== uidStr && !e.belowReserve && (e.tier || 'auto') === activeTier);
+    const peerWeightSum = peers.reduce((s, e) => s + Math.max(1, Number(e.weight) || 1), 0);
+    const activeCount = peers.length + ((tier === activeTier && !belowRes) ? 1 : 0);
+    if (tier === 'exclude' || tier === 'backup' || belowRes || tier !== activeTier) {
+      return { sharePct: 0, peerWeightSum, activeCount };
+    }
+    if (typeof pInfo?.sharePct === 'number' && pInfo.sharePct > 0) {
+      return { sharePct: pInfo.sharePct, peerWeightSum, activeCount };
+    }
+    const denom = peerWeightSum + Math.max(1, weight);
+    return {
+      sharePct: denom > 0 ? Math.max(1, Math.round((Math.max(1, weight) / denom) * 100)) : 100,
+      peerWeightSum,
+      activeCount,
+    };
+  };
+
+  const renderPoolStatusPill = (
+    uidStr: string,
+    acctRegion: 'cn' | 'global',
+    overrides?: { tier?: string; weight?: number; reserve?: number; rank?: number | null; belowReserve?: boolean; expiringRemain?: number; inflight?: number },
+  ) => {
+    if (poolMode !== 'dispatch' || !uidStr) return null;
+    if (acctRegion !== activePoolRegion) {
+      return (
+        <span
+          className="wb-tag"
+          style={{ color: 'var(--faint)', background: 'var(--surface)', borderColor: 'var(--border-subtle)' }}
+          title={t(
+            '国内版与国际版额度按区域独立隔离；切换到该区域账号时会自动启用对应的多号池。',
+            'CN and Global quotas are region-isolated; switching to an account in this region activates its own pool.',
+          )}
+        >
+          {acctRegion === 'global' ? t('国际区 · 独立池', 'Global · Separate') : t('国内区 · 独立池', 'CN · Separate')}
+        </span>
+      );
+    }
+    const rule = poolRules?.[uidStr];
+    const pInfo = accounts?.pool?.priorityByUid?.[uidStr];
+    const tier = (overrides?.tier || rule?.tier || (excludedUidSet.has(uidStr) ? 'exclude' : 'auto')) as 'prefer' | 'auto' | 'backup' | 'exclude';
+    const weight = Number(overrides?.weight ?? rule?.weight ?? pInfo?.weight) || 1;
+    const reserve = Number(overrides?.reserve ?? rule?.reserve ?? pInfo?.reserve) || 0;
+    const rank = overrides?.rank ?? pInfo?.rank ?? null;
+    const belowRes = overrides?.belowReserve ?? pInfo?.belowReserve ?? false;
+    const expRem = overrides?.expiringRemain ?? pInfo?.expiringRemain ?? 0;
+    const { sharePct, activeCount } = computeEffectiveShare(uidStr, tier, weight, belowRes);
+    const color = getPoolColor(uidStr, poolColorMap);
+    const isPopOpen = activePop?.uid === uidStr;
+    const inLivePool = Boolean(pInfo);
+    const showPct = inLivePool && sharePct > 0 && activeCount > 1;
+
+    let labelText = t('一起用', 'Shared');
+    if (tier === 'exclude') {
+      labelText = t('先不用 · 设置', 'Paused · Edit');
+    } else if (!inLivePool) {
+      labelText = t('未入池 · 设置', 'Standby · Edit');
+    } else if (belowRes) {
+      labelText = t(`留底保护 ${fmtNum(reserve)}`, `Floor ${fmtNum(reserve)}`);
+    } else if (tier === 'backup') {
+      labelText = t('仅备用', 'Backup');
+    } else if (expRem > 0) {
+      labelText = `${rank ? `#${rank} ` : ''}${t('快到期先用', 'Exp first')}${showPct ? ` · ${sharePct}%` : ''}`;
+    } else if (tier === 'prefer') {
+      labelText = `${rank ? `#${rank} ` : ''}${t('优先用', 'First')}${showPct ? ` · ${sharePct}%` : ''}`;
+    } else {
+      labelText = `${rank ? `#${rank} ` : ''}${t('一起用', 'Shared')}${showPct ? ` · ${sharePct}%` : ''}`;
+    }
+    const suffix: string[] = [];
+    if (inLivePool && weight > 1 && tier !== 'exclude' && tier !== 'backup') suffix.push(t(`${weight}份`, `${weight}x`));
+    if (reserve > 0 && !belowRes && tier !== 'exclude') suffix.push(t(`留${fmtNum(reserve)}`, `r${fmtNum(reserve)}`));
+    if ((overrides?.inflight || 0) > 0) suffix.push(t(`在跑${overrides?.inflight}`, `${overrides?.inflight} live`));
+    const mutedPill = tier === 'exclude' || !inLivePool;
+
+    return (
+      <button
+        type="button"
+        onMouseEnter={() => inLivePool && setHoveredPoolUid(uidStr)}
+        onMouseLeave={() => setHoveredPoolUid((prev) => (prev === uidStr ? null : prev))}
+        onClick={(e) => {
+          const el = e.currentTarget;
+          setActivePop((prev) => (prev?.uid === uidStr ? null : { uid: uidStr, anchorEl: el }));
+        }}
+        className="wb-tag inline-flex items-center gap-1.5 cursor-pointer transition-all hover:brightness-95"
+        style={{
+          background: mutedPill
+            ? 'var(--surface)'
+            : (belowRes || expRem > 0 ? 'var(--warn-soft)' : color.soft),
+          borderColor: isPopOpen ? color.hex : (mutedPill ? 'var(--border)' : (belowRes || expRem > 0 ? 'var(--warn-border)' : color.border)),
+          color: mutedPill ? 'var(--muted)' : (belowRes || expRem > 0 ? 'var(--warn)' : color.text),
+          boxShadow: isPopOpen ? `0 0 0 2px ${color.soft}` : 'none',
+        }}
+        title={t('点此设置这个号谁先用、承担多少对话、留多少积分不动', 'Click to set priority, chat share, and protected reserve')}
+      >
+        <span
+          className="h-2 w-2 rounded-full shrink-0"
+          style={{ background: mutedPill ? 'var(--faint)' : (expRem > 0 ? 'var(--warn-dot)' : color.hex) }}
+        />
+        <span>{labelText}</span>
+        {suffix.length > 0 && <span className="mono opacity-80">{suffix.join(' · ')}</span>}
+      </button>
+    );
+  };
+
+  const handleResetPoolRules = async () => {
+    setAutoSwitchBusy(true);
+    try {
+      const r = await api<{ ok?: boolean; error?: string }>('/api/pool/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ resetRules: true }),
+      });
+      if (r.ok) {
+        setMsg(t('已重置所有账号的手动顺位、权重与保留底线', 'Reset all manual tiers, weights, and reserves'), 'good');
+        await Promise.all([loadAutoSwitch(), loadAccounts(), loadOverview()]);
+      } else {
+        setMsg(t('重置失败：', 'Reset failed: ') + (r.error || ''), 'err');
       }
     } finally {
       setAutoSwitchBusy(false);
@@ -645,40 +982,106 @@ export const AccountsPanel: React.FC = () => {
           </div>
         }
       >
-        {/* Auto-Switch Strip */}
+        {/* Auto-Switch & Collaborative Pool Strip */}
         <div
           id="autoSwitchBox"
-          className="wb-inset mb-4 p-3.5 flex flex-wrap items-center justify-between gap-3"
+          className="wb-inset mb-4 p-3.5 space-y-3"
         >
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Zap className="h-3.5 w-3.5" style={{ color: 'var(--muted)' }} />
-              <span className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>
-                {t('自动换号', 'Auto account switching')}
-              </span>
-              <span id="autoSwitchState" className={`wb-tag ${currentAfter > 0 ? 'wb-tag-ok' : ''}`}>
-                {currentAfter > 0 ? t(`已开启（${currentAfter} 次）`, `On (${currentAfter}x)`) : t('已关闭', 'Off')}
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Zap className="h-3.5 w-3.5" style={{ color: 'var(--muted)' }} />
+                <span className="text-[13px] font-semibold" style={{ color: 'var(--text)' }}>
+                  {t('多号协同与自动换号', 'Collaborative pool & auto-switch')}
+                </span>
+                <span id="autoSwitchState" className={`wb-tag ${currentAfter > 0 ? 'wb-tag-ok' : ''}`}>
+                  {currentAfter > 0 ? t(`已开启（${currentAfter} 次）`, `On (${currentAfter}x)`) : t('已关闭', 'Off')}
+                </span>
+                {poolMode === 'dispatch' && (accounts?.pool?.pooledCount ?? 0) >= 1 && (
+                  <span className="wb-tag wb-tag-info" data-testid="accounts-pool-summary">
+                    {accounts?.pool?.unlimited
+                      ? t(`协同池 ${accounts.pool.pooledCount} 号 · 不限量 ∞`, `Pool ${accounts.pool.pooledCount} · Unlimited ∞`)
+                      : accounts?.pool?.pooledCapacity
+                        ? t(
+                            `协同池 ${accounts.pool.pooledCount} 号 · 余 ${fmtNum(accounts.pool.pooledRemain ?? accounts.pool.pooledTotal ?? 0)} / ${fmtNum(accounts.pool.pooledCapacity)} (${accounts.pool.pooledPct ?? 0}%)`,
+                            `Pool ${accounts.pool.pooledCount} · ${fmtNum(accounts.pool.pooledRemain ?? accounts.pool.pooledTotal ?? 0)} / ${fmtNum(accounts.pool.pooledCapacity)} (${accounts.pool.pooledPct ?? 0}%)`,
+                          )
+                        : t(`协同池 ${accounts?.pool?.pooledCount} 号`, `Pool ${accounts?.pool?.pooledCount}`)}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                {t(
+                  '同一模型 10 分钟内限流达阈值后自动切号；额度用尽与风控一次即切。',
+                  'Auto-switches after hitting 429 threshold within 10m; quota & risk rejections switch immediately.',
+                )}
+              </p>
             </div>
-            <p className="mt-1 text-[11.5px]" style={{ color: 'var(--muted)' }}>
-              {t(
-                '同一模型 10 分钟内限流达阈值后自动切号；额度用尽与风控一次即切。',
-                'Auto-switches after hitting 429 threshold within 10m; quota & risk rejections switch immediately.',
-              )}
-            </p>
+            <SegmentedControl
+              value={String(currentAfter)}
+              ariaLabel={t('自动换号阈值', 'Auto account switching threshold')}
+              onChange={(v) => void handleAutoSwitch(Number(v) || 0)}
+              options={AUTO_SWITCH_OPTS.map((val) => ({
+                value: String(val),
+                label: val === 0 ? t('关闭', 'Off') : t(`${val} 次`, `${val}x`),
+                disabled: autoSwitchBusy,
+                dataAttr: { 'data-autoswitch': String(val) },
+                buttonClassName: currentAfter === val ? 'on' : '',
+              }))}
+            />
           </div>
-          <SegmentedControl
-            value={String(currentAfter)}
-            ariaLabel={t('自动换号阈值', 'Auto account switching threshold')}
-            onChange={(v) => void handleAutoSwitch(Number(v) || 0)}
-            options={AUTO_SWITCH_OPTS.map((val) => ({
-              value: String(val),
-              label: val === 0 ? t('关闭', 'Off') : t(`${val} 次`, `${val}x`),
-              disabled: autoSwitchBusy,
-              dataAttr: { 'data-autoswitch': String(val) },
-              buttonClassName: currentAfter === val ? 'on' : '',
-            }))}
-          />
+          <div className="pt-2.5 flex flex-wrap items-center justify-between gap-2.5" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+            <div className="flex flex-wrap items-center gap-2">
+              <SegmentedControl
+                value={poolMode}
+                ariaLabel={t('协同调度模式', 'Collaborative pool mode')}
+                onChange={(v) => void handlePoolMode((v === 'off' || v === 'failover' || v === 'dispatch') ? v : 'off')}
+                options={[
+                  { value: 'off', label: t('关闭', 'Off'), disabled: autoSwitchBusy, dataAttr: { 'data-pool-mode': 'off' } },
+                  { value: 'failover', label: t('仅异常换号', 'Failover only'), disabled: autoSwitchBusy, dataAttr: { 'data-pool-mode': 'failover' } },
+                  { value: 'dispatch', label: t('多号协同', 'Collaborative'), disabled: autoSwitchBusy, dataAttr: { 'data-pool-mode': 'dispatch' } },
+                ]}
+              />
+              {poolMode === 'dispatch' && (
+                <SegmentedControl
+                  value={poolStrategy}
+                  ariaLabel={t('分配策略', 'Allocation strategy')}
+                  onChange={(v) => void handlePoolStrategy(v === 'manual' ? 'manual' : 'smart')}
+                  options={[
+                    { value: 'smart', label: t('智能优先', 'Smart'), disabled: autoSwitchBusy, dataAttr: { 'data-pool-strategy': 'smart' } },
+                    { value: 'manual', label: t('自定义配比', 'Custom'), disabled: autoSwitchBusy, dataAttr: { 'data-pool-strategy': 'manual' } },
+                  ]}
+                />
+              )}
+            </div>
+            {poolMode === 'dispatch' && hasCustomPoolRules && (
+              <button
+                type="button"
+                disabled={autoSwitchBusy}
+                onClick={() => void handleResetPoolRules()}
+                className="wb-btn wb-btn-sm"
+                title={t('全部恢复为默认「智能优先 · 自动均衡 · 无留底」', 'Reset to smart default allocation')}
+              >
+                <RotateCcw className="h-3 w-3" />
+                {t('恢复智能', 'Reset smart')}
+              </button>
+            )}
+          </div>
+          {poolMode === 'dispatch' && accounts?.pool && (accounts.pool.totalAccountsInPool ?? accounts.pool.pooledCount ?? 0) >= 1 && (
+            <div
+              data-testid="accounts-pool-capacity"
+              className="pt-2.5"
+              style={{ borderTop: '1px solid var(--border-subtle)' }}
+            >
+              <PoolVisualizerBar
+                pool={accounts.pool}
+                variant="accounts"
+                hoveredUid={hoveredPoolUid}
+                onHoverUid={setHoveredPoolUid}
+                onSelectUid={(uid, el) => setActivePop((prev) => (prev?.uid === uid ? null : { uid, anchorEl: el }))}
+              />
+            </div>
+          )}
         </div>
 
         {/* Account Source Note */}
@@ -723,15 +1126,18 @@ export const AccountsPanel: React.FC = () => {
                 const willHotSwitch = isPluginOnly || a.preferredSource === 'plugin' || (pluginHealthy && !envLockedDesktop);
                 const accountRegion: 'cn' | 'global' = (a.pluginRegion === 'global' || /workbuddy\.ai/i.test(a.domain || '')) ? 'global' : 'cn';
                 const title = titleOf(a);
+                const acctUid = String(a.userId || '');
+                const poolHighlighted = Boolean(hoveredPoolUid && acctUid && hoveredPoolUid === acctUid);
+                const poolAccent = acctUid ? getPoolColor(acctUid, poolColorMap) : null;
                 return (
                   <div
                     key={a.name}
                     data-account={a.name}
-                    className="wb-account group rounded-[12px] p-3.5 transition-all"
+                    className="wb-account group rounded-[12px] p-3.5 transition-[border-color,background-color,box-shadow] duration-150"
                     style={{
-                      background: isEffective ? 'var(--surface-elevated)' : 'var(--surface-tint)',
-                      border: `1px solid ${isEffective ? 'var(--primary-border)' : 'var(--border-subtle)'}`,
-                      boxShadow: isEffective ? 'var(--shadow-xs), var(--specular)' : 'none',
+                      background: poolHighlighted ? 'var(--surface-elevated)' : (isEffective ? 'var(--surface-elevated)' : 'var(--surface-tint)'),
+                      border: `1px solid ${poolHighlighted && poolAccent ? poolAccent.hex : (isEffective ? 'var(--primary-border)' : 'var(--border-subtle)')}`,
+                      boxShadow: poolHighlighted && poolAccent ? `0 0 0 2px ${poolAccent.soft}` : (isEffective ? 'var(--shadow-xs), var(--specular)' : 'none'),
                       opacity: a.hidden ? 0.65 : 1,
                     }}
                   >
@@ -794,16 +1200,23 @@ export const AccountsPanel: React.FC = () => {
                             )}
                             {isPluginOnly && <span className="wb-tag wb-tag-info">{t('插件', 'Plugin')}</span>}
                             {hasDual && <span className="wb-tag wb-tag-info">{t('双凭据（独立会话）', 'Dual credentials (independent)')}</span>}
+                            {poolMode === 'dispatch' && a.userId && (a.usable || hasDual) && renderPoolStatusPill(String(a.userId), accountRegion, {
+                              tier: a.poolTier || (a.poolExcluded ? 'exclude' : undefined),
+                              weight: a.poolWeight,
+                              reserve: a.poolReserve,
+                              rank: a.poolPriorityRank,
+                              belowReserve: a.belowReserve,
+                              expiringRemain: a.expiringRemain,
+                              inflight: a.poolInflight,
+                            })}
                             {a.hidden && <span className="wb-tag">{t('已隐藏', 'Hidden')}</span>}
-                            {a.balance !== undefined && (
-                              <span
-                                className="acct-balance wb-tag wb-tag-warn"
-                                title={a.balanceError || t('账号积分余额', 'Account credit balance')}
-                              >
-                                <Coins className="h-3 w-3" />
-                                {typeof a.balance === 'number' ? fmtNum(a.balance) : '—'}
-                              </span>
-                            )}
+                            {a.balance !== undefined &&
+                              renderAcctBalanceBadge(
+                                `acct:${a.name}`,
+                                typeof a.balance === 'number' ? fmtNum(a.balance) : '—',
+                                resolveDesktopQuotaPackages(a),
+                                a.balanceError,
+                              )}
                           </div>
                           <div className="mt-1 text-[11.5px] mono break-words" style={{ color: 'var(--muted)' }}>
                             {[
@@ -813,6 +1226,14 @@ export const AccountsPanel: React.FC = () => {
                                */
                               (a.alias || a.nickname) && (a.account || a.name) ? (a.account || a.name) : '',
                               a.domain || '',
+                              (() => {
+                                const pInfo = a.userId ? accounts?.pool?.priorityByUid?.[String(a.userId)] : null;
+                                const cap = a.poolCapacity ?? pInfo?.capacity ?? null;
+                                const rem = a.poolRemain ?? pInfo?.remain ?? a.balance;
+                                return cap != null && cap > 0 && typeof rem === 'number'
+                                  ? t(`容量 ${fmtNum(rem)}/${fmtNum(cap)}`, `Cap ${fmtNum(rem)}/${fmtNum(cap)}`)
+                                  : '';
+                              })(),
                               a.remainingMs != null
                                 ? (a.authInvalid
                                   ? `${t('本地凭据剩余', 'Local TTL')} ${fmtDuration(a.remainingMs, en)} · ${a.error || t('上游已拒绝登录，需重新登录该账号', 'Upstream rejected this login — sign in again for this account')}`
@@ -837,6 +1258,7 @@ export const AccountsPanel: React.FC = () => {
                               )}
                             </div>
                           )}
+                          {renderAcctQuotaDrawer(`acct:${a.name}`, resolveDesktopQuotaPackages(a))}
                         </div>
                       </div>
 
@@ -883,6 +1305,18 @@ export const AccountsPanel: React.FC = () => {
                           >
                             <KeyRound className="h-3.5 w-3.5" />
                             {t('独立授权', 'Add OAuth')}
+                          </button>
+                        )}
+                        {poolMode === 'failover' && a.userId && (
+                          <button
+                            type="button"
+                            disabled={autoSwitchBusy}
+                            onClick={() => void handleTogglePoolAccount(String(a.userId), !(excludedUidSet.has(String(a.userId)) || a.poolExcluded))}
+                            className="wb-btn wb-btn-sm"
+                          >
+                            {(excludedUidSet.has(String(a.userId)) || a.poolExcluded)
+                              ? t('恢复换号', 'Include')
+                              : t('暂停换号', 'Exclude')}
                           </button>
                         )}
                         <button
@@ -946,13 +1380,17 @@ export const AccountsPanel: React.FC = () => {
               {/* Plugin-only accounts */}
               {pluginOnlyCreds.map((c) => {
                 const eff = c.active && activeSource === 'plugin';
+                const pUid = String(c.uid);
+                const poolHighlighted = Boolean(hoveredPoolUid && hoveredPoolUid === pUid);
+                const poolAccent = getPoolColor(pUid, poolColorMap);
                 return (
                   <div
                     key={c.uid}
-                    className="rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2.5"
+                    className="rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2.5 transition-[border-color,box-shadow] duration-150"
                     style={{
                       background: eff ? 'var(--primary-soft)' : 'var(--surface-subtle)',
-                      border: `1px solid ${eff ? 'var(--primary-border)' : 'var(--border)'}`,
+                      border: `1px solid ${poolHighlighted ? poolAccent.hex : (eff ? 'var(--primary-border)' : 'var(--border)')}`,
+                      boxShadow: poolHighlighted ? `0 0 0 2px ${poolAccent.soft}` : 'none',
                     }}
                   >
                     <div className="min-w-0 flex-1">
@@ -965,6 +1403,13 @@ export const AccountsPanel: React.FC = () => {
                           {eff ? t('使用中', 'In use') : t('未使用', 'Not in use')}
                         </span>
                         {c.enterpriseId && <span className="wb-tag wb-tag-promo">{t('企业版', 'Enterprise')}</span>}
+                        {poolMode === 'dispatch' && c.uid && !c.expired && renderPoolStatusPill(String(c.uid), c.region === 'global' ? 'global' : 'cn')}
+                        {(() => {
+                          const cq = accounts?.quotaByUid?.[String(c.uid)];
+                          if (!cq) return null;
+                          const balLabel = cq.unlimited ? '∞' : (typeof cq.total === 'number' ? fmtNum(cq.total) : '—');
+                          return renderAcctBalanceBadge(`plugin:${c.uid}`, balLabel, resolvePluginQuotaPackages(String(c.uid)), cq.error);
+                        })()}
                       </div>
                       <div className="mt-1 text-[11.5px] mono" style={{ color: 'var(--muted)' }}>
                         {[
@@ -975,8 +1420,21 @@ export const AccountsPanel: React.FC = () => {
                           .filter(Boolean)
                           .join(' · ')}
                       </div>
+                      {renderAcctQuotaDrawer(`plugin:${c.uid}`, resolvePluginQuotaPackages(String(c.uid)))}
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {poolMode === 'failover' && c.uid && (
+                        <button
+                          type="button"
+                          disabled={autoSwitchBusy}
+                          onClick={() => void handleTogglePoolAccount(String(c.uid), !excludedUidSet.has(String(c.uid)))}
+                          className="wb-btn wb-btn-sm"
+                        >
+                          {excludedUidSet.has(String(c.uid))
+                            ? t('恢复换号', 'Include')
+                            : t('暂停换号', 'Exclude')}
+                        </button>
+                      )}
                       {!eff && (
                         <button
                           type="button"
@@ -1293,10 +1751,23 @@ export const AccountsPanel: React.FC = () => {
                 >
                   <span style={{ color: 'var(--muted)' }}>{t('凭据存储', 'Credential store')}</span>
                   <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-secondary)' }}>
-                    <Shield className="h-3.5 w-3.5" style={{ color: pluginLogin.storeMode === 'dpapi' ? 'var(--ok-dot)' : 'var(--warn-dot)' }} />
+                    <Shield
+                      className="h-3.5 w-3.5"
+                      style={{
+                        color: ['dpapi', 'keychain', 'secret-service', 'file'].includes(String(pluginLogin.storeMode || ''))
+                          ? 'var(--ok-dot)'
+                          : 'var(--warn-dot)',
+                      }}
+                    />
                     {pluginLogin.storeMode === 'dpapi'
                       ? t('DPAPI 本机加密', 'DPAPI encrypted')
-                      : t('仅内存保存', 'Memory only')}
+                      : pluginLogin.storeMode === 'keychain'
+                        ? t('macOS 钥匙串', 'macOS Keychain')
+                        : pluginLogin.storeMode === 'secret-service'
+                          ? t('Linux Secret Service', 'Linux Secret Service')
+                          : pluginLogin.storeMode === 'file'
+                            ? t('0600 文件密钥', 'File key (0600)')
+                            : t('仅内存保存', 'Memory only')}
                   </span>
                 </div>
               </div>
@@ -1498,6 +1969,48 @@ export const AccountsPanel: React.FC = () => {
           )}
         </div>
       </Panel>
+      {activePop && poolMode === 'dispatch' && (() => {
+        const uidStr = activePop.uid;
+        const dMatch = desktopRows.find((a) => String(a.userId || '') === uidStr);
+        const cMatch = pluginCreds.find((c) => String(c.uid) === uidStr);
+        const pInfo = accounts?.pool?.priorityByUid?.[uidStr];
+        const qInfo = accounts?.quotaByUid?.[uidStr];
+        const rule = poolRules?.[uidStr];
+        const popLabel = pInfo?.label || (dMatch ? titleOf(dMatch) : '') || cMatch?.nickname || uidStr.slice(0, 8);
+        const popTier = (dMatch?.poolTier || rule?.tier || pInfo?.tier || (excludedUidSet.has(uidStr) ? 'exclude' : 'auto')) as 'prefer' | 'auto' | 'backup' | 'exclude';
+        const popWeight = Number(dMatch?.poolWeight ?? rule?.weight ?? pInfo?.weight) || 1;
+        const popReserve = Number(dMatch?.poolReserve ?? rule?.reserve ?? pInfo?.reserve) || 0;
+        const popUnlimited = pInfo?.remain === -1 || qInfo?.unlimited === true;
+        const popRemain = typeof pInfo?.remain === 'number'
+          ? (pInfo.remain < 0 ? null : pInfo.remain)
+          : (typeof dMatch?.balance === 'number' ? dMatch.balance : (typeof qInfo?.total === 'number' && qInfo.total >= 0 ? qInfo.total : null));
+        const popCap = typeof pInfo?.capacity === 'number' && pInfo.capacity > 0
+          ? pInfo.capacity
+          : (typeof dMatch?.poolCapacity === 'number' && dMatch.poolCapacity > 0 ? dMatch.poolCapacity : null);
+        const popBelow = Boolean(pInfo?.belowReserve ?? dMatch?.belowReserve);
+        const { peerWeightSum, activeCount } = computeEffectiveShare(uidStr, popTier, popWeight, popBelow);
+        return (
+          <PoolAllocPopover
+            uid={uidStr}
+            label={popLabel}
+            color={getPoolColor(uidStr, poolColorMap)}
+            anchorEl={activePop.anchorEl}
+            tier={popTier}
+            weight={popWeight}
+            reserve={popReserve}
+            remain={popRemain}
+            capacity={popCap}
+            unlimited={popUnlimited}
+            peerWeightSum={peerWeightSum}
+            activeCount={activeCount}
+            rank={pInfo?.rank ?? dMatch?.poolPriorityRank ?? null}
+            expiringRemain={Number(pInfo?.expiringRemain ?? dMatch?.expiringRemain) || 0}
+            busy={autoSwitchBusy}
+            onUpdate={(patch) => handleAccountPoolRule(uidStr, patch)}
+            onClose={() => setActivePop(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

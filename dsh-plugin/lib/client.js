@@ -2291,6 +2291,8 @@ body.dark .wb-root,
       '插件登录': 'Plugin sign-in',
       '（由环境变量锁定）': ' (pinned by an environment variable)',
       '凭据存储：DPAPI 加密': 'Credential store: DPAPI encrypted',
+      '凭据存储：macOS 钥匙串': 'Credential store: macOS Keychain',
+      '凭据存储：Linux Secret Service': 'Credential store: Linux Secret Service',
       '凭据存储：文件加密': 'Credential store: encrypted file',
       '凭据存储：文件加密（环境变量密钥）': 'Credential store: encrypted file (key from env)',
       '凭据存储：仅内存': 'Credential store: memory only',
@@ -3232,6 +3234,8 @@ body.dark .wb-root,
       '已关闭自动换号。': 'Auto switch disabled.',
       '同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响。':
         'After this many rate-limit hits on the same model in 10 minutes, switch to the next available account. Account-level quota exhaustion and risk control switch immediately, regardless of this threshold.',
+      '同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响（开启后默认启用多号协同分流，可在控制台「账号」页调整协同模式或单号入池）。':
+        'Auto-switches once a model hits this many rate limits in 10 minutes; quota & risk rejections switch immediately. Collaborative multi-account dispatch is active by default when enabled (fine-tune mode/exclusions in the Console Account tab).',
       '测速': 'Speed test',
       '测速中…': 'Testing…',
       '测速失败': 'Speed test failed',
@@ -6629,9 +6633,11 @@ body.dark .wb-root,
               }),
             h('span', { className: 'wb-note' },
               data?.storeMode === 'dpapi' ? '凭据存储：DPAPI 加密'
-                : data?.storeMode === 'file'
-                  ? (data?.storeKeySource === 'env' ? '凭据存储：文件加密（环境变量密钥）' : '凭据存储：文件加密')
-                  : '凭据存储：仅内存'),
+                : data?.storeMode === 'keychain' ? '凭据存储：macOS 钥匙串'
+                  : data?.storeMode === 'secret-service' ? '凭据存储：Linux Secret Service'
+                    : data?.storeMode === 'file'
+                      ? (data?.storeKeySource === 'env' ? '凭据存储：文件加密（环境变量密钥）' : '凭据存储：文件加密')
+                      : '凭据存储：仅内存'),
             h('span', { className: 'wb-note' }, '实际使用：'),
             h('span', { className: 'wb-note' }, credentialSourceLabel(effectiveSource)))
           : null,
@@ -7372,7 +7378,7 @@ body.dark .wb-root,
           }, v === 0 ? t('关闭') : String(v) + ' ' + t('次'))),
           ),
           h('p', { className: 'wb-note' },
-          t('同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响。')),
+          t('同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响（开启后默认启用多号协同分流，可在控制台「账号」页调整协同模式或单号入池）。')),
           ),
           error ? h(Alert, { bad: true }, error) : null,
           quotaLimit

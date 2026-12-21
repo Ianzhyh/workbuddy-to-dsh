@@ -73,6 +73,17 @@
       "name": "对话测试的采样参数（max_tokens / temperature / 思考强度）",
       "plugin": { "file": "dsh-plugin/lib/client.js", "markers": ["采样温度 0~2；留空 = 上游默认"] },
       "console": { "file": "dashboard/public/index.html", "markers": ["chatMaxTokens", "chatTemperature", "chatEffort", "chatOverrides"] }
+    },
+    {
+      "name": "积分来源明细（按套餐分组与到期）",
+      "plugin": { "file": "dsh-plugin/lib/client.js", "markers": ["wb-quota-pkgs"] },
+      "console": { "file": "dashboard/public/index.html", "markers": ["sec-quota", "acct-balance"] },
+      "shared": { "file": "lib/quota-packages.mjs", "markers": ["export function groupQuotaPackages"] }
+    },
+    {
+      "name": "积分独立刷新端点",
+      "plugin": { "file": "dsh-plugin/lib/routes.mjs", "markers": ["/workbuddy/quota"] },
+      "console": { "file": "dashboard/server.mjs", "markers": ["/api/quota/refresh"] }
     }
   ]
 }

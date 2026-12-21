@@ -172,6 +172,7 @@ export function loadShape() {
  */
 const DYNAMIC_MAP_PARENTS = new Set([
   '$.results', // /api/probe-results：{ results: { <模型 id>: {...} } }
+  '$.quotaByUid', // /api/accounts：{ quotaByUid: { <uid>: {...} } }
 ]);
 
 /**

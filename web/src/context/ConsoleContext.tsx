@@ -11,6 +11,7 @@ import {
   singleFlight,
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { scrollToPageSection } from '../components/ui/PageContents';
 import type {
   AccentId,
   AccountsResponse,
@@ -28,6 +29,7 @@ import type {
   PluginLoginResponse,
   ProbeRecord,
   ProbeResultsResponse,
+  QuotaInfo,
   RequestsResponse,
   Theme,
   UsageData,
@@ -117,6 +119,10 @@ export interface ConsoleContextValue {
   // Loaders
   refreshingAll: boolean;
   refreshAll: () => Promise<void>;
+  quotaRefreshing: boolean;
+  quotaExpandTick: number;
+  refreshQuota: () => Promise<boolean>;
+  openQuotaDetails: () => void;
   loadOverview: () => Promise<boolean>;
   loadModels: (opts?: { refresh?: boolean }) => Promise<ModelsResponse | null>;
   /** 保存按模型预算后本地更新 modelPrefs（不重拉整份模型目录） */
@@ -239,6 +245,8 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [connect, setConnect] = useState<ConnectResponse | null>(null);
   const [connectError, setConnectError] = useState<{ status: number; message: string; netError?: string } | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false);
+  const [quotaExpandTick, setQuotaExpandTick] = useState(0);
 
   // Refs for stable polling without recreating timers
   const activeTabRef = useRef(activeTab);
@@ -408,6 +416,41 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }),
     [loadCheckin],
   );
+
+  const refreshQuota = useCallback(async () => {
+    setQuotaRefreshing(true);
+    try {
+      const d = await api<{ ok?: boolean; quota?: QuotaInfo; error?: string }>('/api/quota/refresh', {
+        method: 'POST',
+        timeoutMs: 25_000,
+      });
+      if (!d._httpOk || d.ok === false || !d.quota) {
+        setMsg(
+          d.error ? tu(d.error) : t('刷新积分失败：桥未运行或上游超时', 'Quota refresh failed: bridge offline or timeout'),
+          'err',
+        );
+        return false;
+      }
+      if (overviewRef.current) {
+        setOverview((prev) => (prev ? { ...prev, quota: d.quota! } : prev));
+        setOverviewStamp(fmtClock());
+      } else {
+        await loadOverview();
+      }
+      setMsg(t(`积分已刷新（${fmtClock()}）`, `Credits refreshed (${fmtClock()})`), 'good');
+      return true;
+    } finally {
+      setQuotaRefreshing(false);
+    }
+  }, [loadOverview, setMsg, t, tu]);
+
+  const openQuotaDetails = useCallback(() => {
+    lsSet('wb.quotaOpen', '1');
+    setQuotaExpandTick((n) => n + 1);
+    window.requestAnimationFrame(() => {
+      scrollToPageSection('sec-quota');
+    });
+  }, []);
 
   const loadModels = useCallback(async (opts?: { refresh?: boolean }) => {
     const refresh = opts?.refresh === true;
@@ -631,10 +674,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
     t,
   ]);
 
-  // Failure watermark helpers
+  // Failure watermark helpers (excluding diagnostic probes and unauthenticated local 401 pings)
   const countNewFailures = useCallback(() => {
     const list = requests?.requests || [];
-    return list.filter((r) => !r.ok && r.probe !== true && Number(r.t) > failSeenTs).length;
+    return list.filter((r) => !r.ok && r.probe !== true && r.localAuth !== true && Number(r.t) > failSeenTs).length;
   }, [failSeenTs, requests]);
 
   const advanceFailWatermark = useCallback(() => {
@@ -970,6 +1013,10 @@ export const ConsoleProvider: React.FC<{ children: React.ReactNode }> = ({ child
         connectError,
         refreshingAll,
         refreshAll,
+        quotaRefreshing,
+        quotaExpandTick,
+        refreshQuota,
+        openQuotaDetails,
         loadOverview,
         loadModels,
         patchModelPrefs,

@@ -51,5 +51,5 @@ try {
   else fail(`页面报错：${errors.join(' | ').slice(0, 200)}`);
 } finally {
   cleanup();
-  if (failures) process.exitCode = 1;
 }
+process.exit(failures ? 1 : 0);

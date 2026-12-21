@@ -311,7 +311,7 @@ export const CheckinPanel: React.FC = () => {
                 {activeTotal > 0 && (
                   <div className="h-2 w-full rounded-full overflow-hidden" style={{ background: 'var(--surface-muted)' }} aria-label={t('今日签到完成度', "Today's check-in progress")}>
                     <div
-                      className="h-full rounded-full transition-all duration-500"
+                      className="h-full rounded-full transition-[width] duration-300"
                       style={{ width: `${pct}%`, background: pct === 100 ? 'var(--ok-dot)' : 'var(--primary)' }}
                     />
                   </div>

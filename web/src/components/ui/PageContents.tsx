@@ -15,6 +15,7 @@ export interface PageSection {
  */
 export const PAGE_SECTIONS: PageSection[] = [
   { id: 'cards', zh: '概览指标', en: 'Overview' },
+  { id: 'sec-quota', zh: '积分来源', en: 'Credit sources' },
   { id: 'sec-accounts', zh: '账号', en: 'Accounts' },
   { id: 'sec-limits', zh: '用量上限', en: 'Usage limits' },
   { id: 'sec-usage', zh: '用量统计', en: 'Usage & analytics' },
@@ -28,11 +29,37 @@ export const PAGE_SECTIONS: PageSection[] = [
   { id: 'sec-settings', zh: '设置', en: 'Settings' },
 ];
 
-/** 把某一块滚进视野（CSS 的 scroll-margin-top 负责避开吸顶栏） */
+let activeScrollRaf = 0;
+
+/** Smoothly jump to a section with natural 240ms cubic-out deceleration (respects reduced motion). */
 export function scrollToPageSection(id: string): void {
   const el = document.getElementById(id);
   if (!el) return;
-  el.scrollIntoView({ block: 'start' });
+  if (activeScrollRaf) {
+    window.cancelAnimationFrame(activeScrollRaf);
+    activeScrollRaf = 0;
+  }
+  const marginTop = parseFloat(getComputedStyle(el).scrollMarginTop || '72') || 72;
+  const targetY = Math.max(0, el.getBoundingClientRect().top + window.scrollY - marginTop);
+  const startY = window.scrollY;
+  const delta = targetY - startY;
+  if (Math.abs(delta) < 2 || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    window.scrollTo(0, targetY);
+    return;
+  }
+  const duration = 240;
+  const t0 = performance.now();
+  const tick = (now: number) => {
+    const p = Math.min(1, (now - t0) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+    window.scrollTo(0, startY + delta * eased);
+    if (p < 1) {
+      activeScrollRaf = window.requestAnimationFrame(tick);
+    } else {
+      activeScrollRaf = 0;
+    }
+  };
+  activeScrollRaf = window.requestAnimationFrame(tick);
 }
 
 export const PageContents: React.FC = () => {
@@ -66,6 +93,39 @@ export const PageContents: React.FC = () => {
 
   useEffect(() => {
     if (activeTab !== 'all') return undefined;
+    // 用 IntersectionObserver 监听分节进入视口顶部区域，避免每次 scroll 帧循环调用 getBoundingClientRect() 触发强同步重排
+    const intersecting = new Set<string>();
+    const pickActive = () => {
+      for (const s of PAGE_SECTIONS) {
+        if (intersecting.has(s.id)) {
+          setActiveId((prev) => (prev === s.id ? prev : s.id));
+          return;
+        }
+      }
+    };
+    const obs = typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const id = entry.target.id;
+              if (!id) continue;
+              if (entry.isIntersecting) intersecting.add(id);
+              else intersecting.delete(id);
+            }
+            pickActive();
+          },
+          { rootMargin: '-90px 0px -72% 0px', threshold: 0 },
+        )
+      : null;
+
+    if (obs) {
+      for (const s of PAGE_SECTIONS) {
+        const el = document.getElementById(s.id);
+        if (el) obs.observe(el);
+      }
+      return () => obs.disconnect();
+    }
+
     let raf = 0;
     const compute = () => {
       raf = 0;
@@ -76,7 +136,7 @@ export const PageContents: React.FC = () => {
         if (el.getBoundingClientRect().top <= 150) current = s.id;
         else break;
       }
-      setActiveId(current);
+      setActiveId((prev) => (prev === current ? prev : current));
     };
     const onScroll = () => {
       if (!raf) raf = window.requestAnimationFrame(compute);

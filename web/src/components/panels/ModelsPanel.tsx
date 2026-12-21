@@ -1135,7 +1135,7 @@ export const ModelsPanel: React.FC = () => {
           <div className="h-2 w-full rounded-full overflow-hidden" style={{ background: 'var(--surface)' }}>
             <div
               id="probeFill"
-              className="h-full rounded-full transition-all duration-300"
+              className="h-full rounded-full transition-[width] duration-300"
               style={{
                 width: `${probeProgress.total > 0 ? Math.round((probeProgress.done / probeProgress.total) * 100) : 0}%`,
                 background: 'var(--primary)',

@@ -7,6 +7,11 @@ const I18N_LANG_KEY = 'wb-lang';
 /** Upstream proper nouns & server-generated strings translated cleanly in English mode.
  *  Synced with shared `window.I18N_TERMS_EN` (aligned 1:1 with dsh-plugin/lib/client.js). */
 const DEFAULT_TERMS: Record<string, string> = {
+  'Buddy AI个人版拉新权益包': 'Buddy AI Personal Referral Pack',
+  'Buddy AI个人版国内运营裂变包': 'Buddy AI Personal Domestic Viral Pack',
+  'Buddy AI个人拉新权益包': 'Buddy AI Personal Referral Pack',
+  'Buddy AI个人国内运营裂变包': 'Buddy AI Personal Domestic Viral Pack',
+  'Buddy AI个人体验版': 'Buddy AI Personal Trial',
   'CodeBuddy个人版拉新权益包': 'CodeBuddy Personal Referral Pack',
   'CodeBuddy个人版国内运营裂变包': 'CodeBuddy Personal Domestic Viral Pack',
   'CodeBuddy个人体验版': 'CodeBuddy Personal Trial',

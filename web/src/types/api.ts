@@ -79,6 +79,7 @@ export interface QuotaInfo {
   ok?: boolean;
   total: number;
   unlimited?: boolean;
+  quotaAt?: number;
   packages?: QuotaPackage[];
   productCode?: string;
   account?: string;
@@ -130,6 +131,74 @@ export interface DshInfo {
   registeredModels: string[];
 }
 
+export interface PoolRuleEntry {
+  tier: 'prefer' | 'auto' | 'backup' | 'exclude' | string;
+  weight: number;
+  reserve: number;
+}
+
+export interface PoolPriorityEntry {
+  uid?: string;
+  rank: number | null;
+  reason?: string;
+  label?: string;
+  tier?: string;
+  weight?: number;
+  reserve?: number;
+  belowReserve?: boolean;
+  remain?: number;
+  allocatable?: number;
+  capacity?: number;
+  sharePct?: number;
+  capPct?: number;
+  expiringRemain?: number;
+  earliestExpiry?: number;
+  daysLeft?: number | null;
+}
+
+export interface PoolExpiringItem {
+  uid: string;
+  label?: string;
+  name?: string;
+  remain: number;
+  expiresAt?: string;
+  ms?: number;
+  daysLeft?: number;
+}
+
+export interface PoolSummary {
+  mode?: 'off' | 'failover' | 'dispatch' | string;
+  strategy?: 'smart' | 'manual' | string;
+  autoSwitchAfter?: number;
+  pooledCount?: number;
+  totalAccountsInPool?: number;
+  pooledTotal?: number | null;
+  pooledRemain?: number | null;
+  pooledAllocatable?: number | null;
+  pooledReserved?: number | null;
+  pooledCapacity?: number | null;
+  pooledPct?: number;
+  allocatablePct?: number;
+  reservedPct?: number;
+  unlimited?: boolean;
+  expiringTotal?: number;
+  expiringPct?: number;
+  expiringAccountsCount?: number;
+  expiringItems?: PoolExpiringItem[];
+  nextDispatchUid?: string;
+  nextDispatchLabel?: string;
+  nextDispatchReason?: string;
+  nextDispatchExpiring?: number;
+  nextDispatchDaysLeft?: number | null;
+  queuePreview?: PoolPriorityEntry[];
+  priorityByUid?: Record<string, PoolPriorityEntry>;
+  rules?: Record<string, PoolRuleEntry>;
+  activeUids?: string[];
+  excludedUids?: string[];
+  activeRegion?: string;
+  live?: boolean;
+}
+
 export interface OverviewResponse {
   bridge: BridgeInfo;
   console: {
@@ -141,6 +210,7 @@ export interface OverviewResponse {
   credentials: CredentialsInfo;
   quota: QuotaInfo | null;
   dsh: DshInfo;
+  pool?: PoolSummary;
   error?: string;
 }
 
@@ -276,6 +346,8 @@ export interface AccountEntry {
   sameAccount?: number;
   balance?: number | null;
   balanceError?: string;
+  quota?: { packages?: QuotaPackage[] };
+  quotaPackages?: QuotaPackage[];
   /** 上游实测已拒绝这个登录（401 / 会话被撤销）。本地 remainingMs 仍可能为正。 */
   authInvalid?: boolean;
   upstreamError?: string;
@@ -295,6 +367,21 @@ export interface AccountEntry {
   effectiveSource?: 'desktop' | 'plugin' | string;
   desktopSelected?: boolean;
   desktopRevoked?: boolean;
+  inPool?: boolean;
+  poolExcluded?: boolean;
+  poolTier?: 'prefer' | 'auto' | 'backup' | 'exclude' | string;
+  poolWeight?: number;
+  poolReserve?: number;
+  poolInflight?: number;
+  poolDispatches?: number;
+  poolPriorityRank?: number | null;
+  poolPriorityReason?: string;
+  poolCapacity?: number | null;
+  poolRemain?: number | null;
+  poolAllocatable?: number | null;
+  belowReserve?: boolean;
+  expiringRemain?: number;
+  expiringDays?: number | null;
 }
 
 export interface DesktopSafeSwitchEditionStatus {
@@ -341,14 +428,23 @@ export interface DesktopSafeSwitchResult {
   error?: string;
 }
 
+export interface QuotaByUidEntry {
+  total: number | null;
+  unlimited?: boolean;
+  packages: QuotaPackage[];
+  error?: string;
+}
+
 export interface AccountsResponse {
   dir?: string;
   active?: string;
   desktopAuth?: string;
   desktopUid?: string;
   accounts: AccountEntry[];
+  quotaByUid?: Record<string, QuotaByUidEntry>;
   archivedAccounts?: ArchivedAccountRow[];
   archive?: { ok: boolean; dir?: string; lastSweepAt?: string; count?: number; error?: string };
+  pool?: PoolSummary;
   error?: string;
   keyError?: string | null;
 }
@@ -375,7 +471,7 @@ export interface PluginLoginResponse {
   credentials: PluginCredential[];
   sameAccount?: boolean;
   failover?: string;
-  storeMode?: 'dpapi' | 'memory' | string;
+  storeMode?: 'dpapi' | 'keychain' | 'secret-service' | 'file' | 'memory' | string;
   fallbackReason?: string | null;
   loginRegion?: 'cn' | 'global' | string;
   error?: string;
@@ -433,6 +529,11 @@ export interface AccountArchiveResponse {
 export interface AutoSwitchResponse {
   ok: boolean;
   after: number;
+  mode?: 'off' | 'failover' | 'dispatch' | string;
+  strategy?: 'smart' | 'manual' | string;
+  rules?: Record<string, PoolRuleEntry>;
+  excludedUids?: string[];
+  poolCount?: number;
   envKey?: string;
   saved?: boolean;
   error?: string;
@@ -469,6 +570,10 @@ export interface UsageModelRow {
   ms: number;
   credit: number;
   creditCalls: number;
+  upstreamCreditCalls?: number;
+  deltaCreditCalls?: number;
+  cacheKnownPromptTokens?: number;
+  cacheHitRate?: number | null;
 }
 
 export interface UsageBucket {
@@ -499,10 +604,26 @@ export interface UsageData {
     ms: number;
     credit: number;
     creditCalls: number;
+    upstreamCredit?: number;
+    upstreamCreditCalls?: number;
+    deltaCredit?: number;
+    deltaCreditCalls?: number;
     failed: number;
+    localAuthFailed?: number;
+    probeCalls?: number;
+    probeCredit?: number;
     cacheHitRate?: number | null;
     cacheKnownCalls?: number;
+    cacheKnownPromptTokens?: number;
     cachedTokens?: number;
+    cacheMissTokens?: number;
+    balanceReconcile?: {
+      accounts: number;
+      snapshots: number;
+      startTotal: number;
+      endTotal: number;
+      netSpent: number;
+    };
     searches?: number;
     searchFailed?: number;
     videos?: number;
@@ -609,6 +730,9 @@ export interface RequestEntry {
   error?: string | null;
   failureClass?: string | null;
   probe?: boolean;
+  localAuth?: boolean;
+  creditSource?: string;
+  uid?: string;
 }
 
 export interface ActiveRequestEntry {

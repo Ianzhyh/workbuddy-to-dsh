@@ -12,8 +12,8 @@
  * ========================================================================== */
 
 @theme {
-  --font-sans: system-ui, 'Inter', 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
-  --font-mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Inter', 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', 'Consolas', monospace;
 }
 
 :root {
@@ -29,8 +29,8 @@
   --surface-muted: #e5e5ea;
   --surface-tint: rgba(0, 0, 0, 0.026);
   --seg-track: rgba(118, 118, 128, 0.12);
-  --glass-bg: rgba(245, 245, 247, 0.80);
-  --glass-popover: rgba(255, 255, 255, 0.90);
+  --glass-bg: rgba(245, 245, 247, 0.88);
+  --glass-popover: rgba(255, 255, 255, 0.95);
   --glass-border: rgba(0, 0, 0, 0.075);
 
   /* ── Typography Hierarchy (Primary / Secondary / Tertiary Scale) ── */
@@ -93,6 +93,8 @@
 
   /* ── Motion & Z-Index ── */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --z-sticky: 30;
   --z-sidebar: 40;
   --z-dropdown: 65;
@@ -113,8 +115,8 @@
   --surface-muted: #323236;
   --surface-tint: rgba(255, 255, 255, 0.036);
   --seg-track: rgba(118, 118, 128, 0.22);
-  --glass-bg: rgba(18, 18, 20, 0.78);
-  --glass-popover: rgba(34, 34, 37, 0.88);
+  --glass-bg: rgba(18, 18, 20, 0.86);
+  --glass-popover: rgba(34, 34, 37, 0.93);
   --glass-border: rgba(255, 255, 255, 0.08);
 
   --text: #f5f5f7;
@@ -255,8 +257,7 @@
     color: var(--text);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
-    scroll-behavior: smooth;
+    scroll-behavior: auto;
   }
 
   body {
@@ -298,6 +299,12 @@
     border: 1px solid var(--border);
     box-shadow: var(--shadow-card), var(--specular);
     border-radius: 16px;
+    contain: layout style;
+  }
+
+  .wb-defer-render {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 480px;
   }
 
   .wb-kpi {
@@ -322,15 +329,17 @@
 
   .wb-glass {
     background: var(--glass-bg);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    backdrop-filter: blur(12px) saturate(140%);
     border-bottom: 1px solid var(--glass-border);
+    contain: layout style;
+    will-change: transform;
   }
 
   .wb-popover {
     background: var(--glass-popover);
-    -webkit-backdrop-filter: blur(28px) saturate(190%);
-    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-popover), var(--specular);
   }
@@ -585,41 +594,42 @@
   100% { background-position: -200% 0; }
 }
 
-/* ── Spring Motion & Smooth Collapse/Enter/Exit Transitions ── */
+/* ── Asymmetric Natural Spring Collapse & Enter/Exit Motion ── */
 .wb-collapse {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
   transition:
-    grid-template-rows 280ms cubic-bezier(0.32, 0.72, 0, 1),
-    opacity 220ms cubic-bezier(0.32, 0.72, 0, 1);
+    grid-template-rows 170ms var(--ease-exit),
+    opacity 110ms ease-out;
 }
 .wb-collapse.open {
   grid-template-rows: 1fr;
   opacity: 1;
+  transition:
+    grid-template-rows 240ms var(--ease-enter),
+    opacity 180ms ease-out 20ms;
 }
 .wb-collapse-inner {
   overflow: hidden;
   min-height: 0;
-  transform: translateY(-4px);
-  transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
-}
-.wb-collapse.open > .wb-collapse-inner {
-  transform: translateY(0);
 }
 
-/* 模型详情行：190ms 高度补间（旧静态版同款时序；关闭后再卸载 tr） */
+/* 模型详情行：与全局一致的非对称展开/收起曲线 */
 .wb-detail-collapse {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
   transition:
-    grid-template-rows 190ms cubic-bezier(0.32, 0.72, 0, 1),
-    opacity 160ms cubic-bezier(0.32, 0.72, 0, 1);
+    grid-template-rows 150ms var(--ease-exit),
+    opacity 100ms ease-out;
 }
 .wb-detail-collapse.open {
   grid-template-rows: 1fr;
   opacity: 1;
+  transition:
+    grid-template-rows 200ms var(--ease-enter),
+    opacity 150ms ease-out 15ms;
 }
 .wb-detail-collapse-inner {
   overflow: hidden;
@@ -665,22 +675,22 @@
   to { opacity: 1; transform: translateY(0); }
 }
 .wb-animate-in {
-  animation: wb-fade-up 240ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+  animation: wb-fade-up 240ms var(--ease-enter) backwards;
 }
 
 @keyframes wb-pop-in {
-  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  from { opacity: 0; transform: translateY(-4px) scale(0.975); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes wb-pop-out {
   from { opacity: 1; transform: translateY(0) scale(1); }
-  to { opacity: 0; transform: translateY(-3px) scale(0.97); }
+  to { opacity: 0; transform: translateY(-2px) scale(0.98); }
 }
 .wb-pop-in {
-  animation: wb-pop-in 175ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-pop-in 180ms var(--ease-enter) both;
 }
 .wb-pop-out {
-  animation: wb-pop-out 145ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-pop-out 120ms var(--ease-exit) both;
 }
 
 @keyframes wb-backdrop-in {
@@ -692,25 +702,25 @@
   to { opacity: 0; }
 }
 .wb-backdrop-in {
-  animation: wb-backdrop-in 180ms ease both;
+  animation: wb-backdrop-in 180ms ease-out both;
 }
 .wb-backdrop-out {
-  animation: wb-backdrop-out 160ms ease both;
+  animation: wb-backdrop-out 130ms ease-in both;
 }
 
 @keyframes wb-modal-in {
-  from { opacity: 0; transform: translateY(8px) scale(0.965); }
+  from { opacity: 0; transform: translateY(6px) scale(0.972); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes wb-modal-out {
   from { opacity: 1; transform: translateY(0) scale(1); }
-  to { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 0; transform: translateY(4px) scale(0.98); }
 }
 .wb-modal-in {
-  animation: wb-modal-in 210ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-modal-in 220ms var(--ease-enter) both;
 }
 .wb-modal-out {
-  animation: wb-modal-out 160ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-modal-out 140ms var(--ease-exit) both;
 }
 
 @keyframes wb-drawer-in {
@@ -722,25 +732,25 @@
   to { transform: translateX(-100%); }
 }
 .wb-drawer-in {
-  animation: wb-drawer-in 260ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-drawer-in 240ms var(--ease-enter) both;
 }
 .wb-drawer-out {
-  animation: wb-drawer-out 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-drawer-out 170ms var(--ease-exit) both;
 }
 
 @keyframes wb-toast-in {
-  from { opacity: 0; transform: translateY(14px) scale(0.95); }
+  from { opacity: 0; transform: translateY(12px) scale(0.96); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes wb-toast-out {
   from { opacity: 1; transform: translateY(0) scale(1); }
-  to { opacity: 0; transform: translateY(10px) scale(0.96); }
+  to { opacity: 0; transform: translateY(8px) scale(0.97); }
 }
 .wb-toast-in {
-  animation: wb-toast-in 240ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-toast-in 220ms var(--ease-enter) both;
 }
 .wb-toast-out {
-  animation: wb-toast-out 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: wb-toast-out 150ms var(--ease-exit) both;
 }
 
 @keyframes wb-alert-exit {
@@ -750,7 +760,7 @@
 .wb-alert-exit {
   overflow: hidden;
   pointer-events: none;
-  animation: wb-alert-exit 240ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  animation: wb-alert-exit 180ms var(--ease-exit) forwards;
 }
 
 @keyframes wb-pulse-dot {
@@ -966,7 +976,7 @@ summary:focus-visible,
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
 .wb-imp-btn:hover:not(:disabled) {
   background: var(--surface-hover);
@@ -1440,4 +1450,45 @@ html[data-comfort="1"] .wb-select {
   padding: 12px 14px 13px;
   background: var(--surface);
   border: 1px solid var(--border);
+}
+
+/* ── Collaborative Pool Stacked Visualizer & Popover ── */
+.wb-pool-hatched {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(127, 127, 140, 0.35),
+    rgba(127, 127, 140, 0.35) 3px,
+    rgba(127, 127, 140, 0.14) 3px,
+    rgba(127, 127, 140, 0.14) 6px
+  );
+}
+.wb-pool-seg {
+  transition: width 280ms cubic-bezier(0.22, 1, 0.36, 1), filter 140ms ease, opacity 140ms ease, transform 140ms ease;
+}
+.wb-pool-seg:hover,
+.wb-pool-seg.is-hovered {
+  filter: brightness(1.08);
+  transform: scaleY(1.16);
+}
+@keyframes wb-pool-exp-pulse {
+  0%, 100% { box-shadow: inset 0 0 0 0 rgba(255, 191, 36, 0); }
+  50% { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.38); }
+}
+.wb-pool-seg.is-expiring {
+  background-image: linear-gradient(90deg, rgba(251, 191, 36, 0.35) 0%, rgba(251, 191, 36, 0) 68%);
+  animation: wb-pool-exp-pulse 2.4s ease-in-out infinite;
+}
+@keyframes wb-popover-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.wb-pool-popover {
+  animation: wb-popover-in 150ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+}
+.wb-pool-range {
+  height: 5px;
+  border-radius: 999px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wb-pool-seg, .wb-pool-popover { transition: none !important; animation: none !important; }
 }

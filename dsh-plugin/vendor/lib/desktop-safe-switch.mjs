@@ -40,10 +40,26 @@ const EDITION_SPECS = {
     fileName: 'workbuddy-desktop.info',
     prefix: 'workbuddy-desktop',
     sharedDirName: '.workbuddy',
-    exeMatch: (base) => /^(?:workbuddy(?:-app)?|codebuddy(?:-app)?)\.exe$/i.test(base)
-      || /^workbuddy$/i.test(base),
-    procMatch: (name) => /^(?:workbuddy(?:-app)?|codebuddy(?:-app)?)$/i.test(name),
-    launcherName: 'WorkBuddy.exe',
+    exeMatch: (base, fullPath = '') => {
+      if (process.platform === 'darwin' || /\.app\/contents\/macos\//i.test(String(fullPath || '').replace(/\\/g, '/'))) {
+        const norm = String(fullPath || '').replace(/\\/g, '/');
+        if (/\/workbuddy(?:\s*ai)?\/|\/codebuddy\//i.test(norm) && !/workbuddy\s*ai|codebuddy\s*ai/i.test(norm)) return true;
+        const m = /\/([^/]+)\.app\/contents\/macos\//i.exec(norm);
+        if (m) return !/workbuddy\s*ai|codebuddy\s*ai/i.test(m[1]) && /workbuddy|codebuddy/i.test(m[1]);
+      }
+      return /^(?:workbuddy(?:-app)?|codebuddy(?:-app)?)\.exe$/i.test(base)
+        || /^(?:workbuddy|codebuddy)(?:-app)?(?:\.appimage)?$/i.test(base);
+    },
+    procMatch: (name, path = '') => {
+      const p = String(path || '').replace(/\\/g, '/');
+      if (/workbuddy-bridge|\.m?js$/i.test(p) || /workbuddy-bridge/i.test(name)) return false;
+      if (p && /\/[^/]*\.app\/contents\/macos\//i.test(p)) {
+        return !/workbuddy\s*ai|codebuddy\s*ai/i.test(p) && /workbuddy|codebuddy/i.test(p);
+      }
+      return /^(?:workbuddy(?:-app)?|codebuddy(?:-app)?)$/i.test(name);
+    },
+    launcherName: process.platform === 'win32' ? 'WorkBuddy.exe' : 'WorkBuddy',
+    macAppName: 'WorkBuddy',
   },
   global: {
     edition: 'global',
@@ -52,10 +68,24 @@ const EDITION_SPECS = {
     fileName: 'workbuddy-desktop-ai.info',
     prefix: 'workbuddy-desktop-ai',
     sharedDirName: '.workbuddy-ai',
-    exeMatch: (base) => /^(?:workbuddy\s*ai(?:-app)?|codebuddy\s*ai(?:-app)?)\.exe$/i.test(base)
-      || /^workbuddy\s*ai$/i.test(base),
-    procMatch: (name) => /^(?:workbuddy\s*ai(?:-app)?|codebuddy\s*ai(?:-app)?)$/i.test(name),
-    launcherName: 'WorkBuddyAI.exe',
+    exeMatch: (base, fullPath = '') => {
+      const norm = String(fullPath || '').replace(/\\/g, '/');
+      if (/\/([^/]+)\.app\/contents\/macos\//i.test(norm)) {
+        return /workbuddy\s*ai|codebuddy\s*ai/i.test(norm);
+      }
+      return /^(?:workbuddy\s*ai(?:-app)?|codebuddy\s*ai(?:-app)?)\.exe$/i.test(base)
+        || /^(?:workbuddy(?:\s*|-)?ai|codebuddy(?:\s*|-)?ai)(?:-app)?(?:\.appimage)?$/i.test(base);
+    },
+    procMatch: (name, path = '') => {
+      const p = String(path || '').replace(/\\/g, '/');
+      if (/workbuddy-bridge|\.m?js$/i.test(p) || /workbuddy-bridge/i.test(name)) return false;
+      if (p && /\/[^/]*\.app\/contents\/macos\//i.test(p)) {
+        return /workbuddy\s*ai|codebuddy\s*ai/i.test(p);
+      }
+      return /^(?:workbuddy(?:\s*|-)?ai(?:-app)?|codebuddy(?:\s*|-)?ai(?:-app)?)$/i.test(name);
+    },
+    launcherName: process.platform === 'win32' ? 'WorkBuddyAI.exe' : 'WorkBuddy AI',
+    macAppName: 'WorkBuddy AI',
   },
 };
 
@@ -111,7 +141,7 @@ function pickEditionLauncher(ed, spec, rawList) {
   const existing = rawList.filter((p) => p && existsSync(p));
   const matched = existing.filter((p) => {
     const base = basename(p);
-    if (spec.exeMatch(base)) return true;
+    if (spec.exeMatch(base, p)) return true;
     // 版本化目录 `.../versions/<ver>/WorkBuddy-app.exe`：通过父目录或 launcher 名称区分国内版与国际版
     if (/-app\.exe$/i.test(base)) {
       const rootDir = dirname(dirname(dirname(p)));
@@ -201,7 +231,53 @@ function matchEditionProcessRows(rows, edition) {
   return out;
 }
 
-/** 查询指定版本正在运行的客户端进程 PID 列表（Windows / POSIX）。 */
+/** 解析 `ps -axo pid=,comm=,args=` / `ps -eo pid=,comm=,args=` 的每行。 */
+export function parsePsProcessRows(stdout) {
+  const rows = [];
+  for (const raw of String(stdout || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = /^(\d+)\s+(\S+)(?:\s+(.*))?$/u.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const comm = m[2];
+    const args = (m[3] || comm || '').trim();
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const name = basename(comm.replace(/\\/g, '/'));
+    const path = args;
+    rows.push({ id: pid, name, path });
+  }
+  return rows;
+}
+
+/** 匹配 POSIX 进程行（精确排除 workbuddy-bridge 与 node 宿主脚本）。 */
+export function matchPosixEditionProcesses(rows, edition) {
+  const ed = normalizeEdition(edition);
+  const spec = EDITION_SPECS[ed];
+  if (!spec) return [];
+  const out = [];
+  for (const row of rows || []) {
+    const pid = Number(row?.id ?? row?.pid);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    const name = String(row.name || '').trim();
+    const path = String(row.path || '').trim();
+    if (/(?:^|\/)node(?:\s|$)|workbuddy-bridge|dashboard\/server\.mjs/i.test(path)) continue;
+    const appHit = /\/([^/]+\.app)\/contents\/macos\//i.exec(path.replace(/\\/g, '/'));
+    if (appHit) {
+      const isGlobalApp = /workbuddy\s*ai|codebuddy\s*ai/i.test(appHit[1]);
+      if ((ed === 'global') === isGlobalApp && /workbuddy|codebuddy/i.test(appHit[1])) {
+        out.push({ pid, name: appHit[1], path });
+      }
+      continue;
+    }
+    if (spec.procMatch(name, path)) {
+      out.push({ pid, name, path });
+    }
+  }
+  return out;
+}
+
+/** 查询指定版本正在运行的客户端进程 PID 列表（Windows / macOS / Linux）。 */
 export function findRunningEditionProcesses(edition, opts = {}) {
   const ed = normalizeEdition(edition);
   const spec = EDITION_SPECS[ed];
@@ -219,19 +295,13 @@ export function findRunningEditionProcesses(edition, opts = {}) {
     const rows = decodeProcessRows(r.stdout);
     return rows ? matchEditionProcessRows(rows, ed) : [];
   }
-  // macOS / Linux：只按精确可执行名查
-  const pattern = ed === 'global' ? 'WorkBuddy AI' : 'WorkBuddy';
-  const r = spawnSync('pgrep', ['-f', pattern], {
+  const r = spawnSync('ps', ['-axo', 'pid=,comm=,args='], {
     encoding: 'utf8',
     timeout: 5000,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (r.error || r.status !== 0 || !r.stdout) return [];
-  const pids = String(r.stdout)
-    .split(/\r?\n/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isInteger(n) && n > 0 && n !== process.pid);
-  return pids.map((pid) => ({ pid, name: pattern, path: '' }));
+  return matchPosixEditionProcesses(parsePsProcessRows(r.stdout), ed);
 }
 
 /** 优雅关闭指定 PID 列表：先发关闭主窗口/SIGTERM，未退出再结束剩余已校验 PID。 */
@@ -276,6 +346,18 @@ export async function stopEditionProcesses(edition, deps = {}) {
     return { closed: Math.max(0, initial.length - remaining.length), remaining };
   }
 
+  if (platform === 'darwin') {
+    const spec = EDITION_SPECS[normalizeEdition(edition)];
+    if (spec?.macAppName) {
+      spawnSync('osascript', ['-e', `tell application "${spec.macAppName}" to quit`], {
+        stdio: ['ignore', 'pipe', 'pipe'], timeout: 4000,
+      });
+      for (let i = 0; i < 6; i += 1) {
+        await sleep(350);
+        if (!findProcs(edition).length) return { closed: initial.length, remaining: [] };
+      }
+    }
+  }
   for (const pid of pids) {
     try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ }
   }
@@ -346,15 +428,17 @@ export function inspectDesktopEditions(opts = {}) {
   return { ok: true, editions, platform: opts.platform || process.platform };
 }
 
-/** 异步列出全部版本进程行（单次 PowerShell，spawn 不阻塞事件循环）。 */
+/** 异步列出全部版本进程行（Windows / macOS / Linux，spawn 不阻塞事件循环）。 */
 function listEditionProcessRowsAsync() {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') { resolve(null); return; }
+    const isWin = process.platform === 'win32';
     let child;
     try {
-      child = spawn(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', LIST_RUNNING_SCRIPT], {
-        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = isWin
+        ? spawn(powershellExe(), ['-NoProfile', '-NonInteractive', '-Command', LIST_RUNNING_SCRIPT], {
+          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        : spawn('ps', ['-axo', 'pid=,comm=,args='], { stdio: ['ignore', 'pipe', 'pipe'] });
     } catch {
       resolve(null);
       return;
@@ -391,7 +475,9 @@ export async function inspectDesktopEditionsAsync(opts = {}) {
   const resolveExe = opts.resolveEditionLauncherExe || resolveEditionLauncherExeAsync;
   const injected = typeof opts.findRunningEditionProcesses === 'function' ? opts.findRunningEditionProcesses : null;
   const allRows = injected ? null : await listEditionProcessRowsAsync();
-  const rows = allRows === null ? null : decodeProcessRows(allRows);
+  const rows = allRows === null
+    ? null
+    : (process.platform === 'win32' ? decodeProcessRows(allRows) : parsePsProcessRows(allRows));
   const editions = {};
   for (const ed of ['cn', 'global']) {
     const spec = EDITION_SPECS[ed];
@@ -400,7 +486,7 @@ export async function inspectDesktopEditionsAsync(opts = {}) {
     let procs;
     if (injected) procs = injected(ed, opts) || [];
     else if (process.platform === 'win32') procs = rows ? matchEditionProcessRows(rows, ed) : [];
-    else procs = findRunningEditionProcesses(ed, opts);
+    else procs = rows ? matchPosixEditionProcesses(rows, ed) : findRunningEditionProcesses(ed, opts);
     const meta = activePath ? peekSafeAccountMeta(activePath) : { uid: '', uin: '', domain: '', nickname: '' };
     editions[ed] = {
       edition: ed,
@@ -446,7 +532,12 @@ export async function prepareDesktopSafeSwitch(input = {}, deps = {}) {
   const launchFn = typeof deps.launchClient === 'function'
     ? deps.launchClient
     : (exe) => {
-      const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
+      const macBundleMatch = process.platform === 'darwin'
+        ? /^(.*\.app)(?:\/Contents\/MacOS\/.*)?$/i.exec(String(exe || '').replace(/\\/g, '/'))
+        : null;
+      const child = macBundleMatch
+        ? spawn('open', ['-a', macBundleMatch[1]], { detached: true, stdio: 'ignore' })
+        : spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
       child.on('error', () => {});
       child.unref();
       return true;

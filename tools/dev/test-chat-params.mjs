@@ -57,7 +57,7 @@ const routes = {
 
 const server = await startStaticServer(PORT);
 const { cdp, close } = await openPage(URL_, routes);
-const cleanup = () => { try { cdp.close(); } catch { /* 忽略 */ } try { server.close(); } catch { /* 忽略 */ } };
+const cleanup = () => { try { close(); } catch { /* 忽略 */ } try { server.close(); } catch { /* 忽略 */ } };
 process.on('exit', cleanup);
 
 const chatPosts = () => q(cdp, `window.__posts.filter((p) => p.path === '/api/chat').map((p) => p.body)`);
@@ -189,3 +189,4 @@ if (failures) {
   process.exit(1);
 }
 console.log('✓ 对话采样参数验收全部通过');
+process.exit(0);

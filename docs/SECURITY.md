@@ -169,9 +169,7 @@ icacls "%USERPROFILE%\.workbuddy-bridge\client-configs" /T
   缓存 6 小时（最多 500 条），桥重启即消失。**缓存按账号作用域**（endpoint + userId；
   没有 userId 的 API key 模式回退到 token 指纹），切换账号后不会读到上一个账号的产物。
   产物文件只写到用户显式给的 `save_to`。
-- **默认不做多账号池化/转售**：只驱动当前登录的本人账号；临时 key 只在内存，不导出、
-  不写日志。可选的限流自动切号（插件 `accountFailoverAfter`，默认 `0`）仅在本机已配置的
-  自有账号间切换，由使用者显式开启并自行承担上游风控风险；不提供公网中转或代他人调用。
+- **仅限本机自有账号协同/自用（严禁转售与代调）**：只驱动你本人名下在本机已登录或已授权的自有账号（支持同区自有账号协同分流与故障切换），仅监听 `127.0.0.1`；临时 key 只在内存，不导出、不写日志。多号协同/自动换号（`WORKBUDDY_POOL_MODE` / `WORKBUDDY_ACCOUNT_FAILOVER_AFTER`）由使用者在本机显式启用并自行承担上游风控风险；**严禁**用于第三方账号汇聚、公网中转、代他人调用或商业转售/托管。
 
 ---
 
@@ -184,7 +182,7 @@ icacls "%USERPROFILE%\.workbuddy-bridge\client-configs" /T
 | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\*.info` | 加密后的 access/refresh token |
 | `~/.dsh/.credentials.yaml` | 各 provider 的 API key（含本项目写入的占位值） |
 | `~/.workbuddy/keyblob` | 客户端主密钥的包裹信息 |
-| `%USERPROFILE%\.workbuddy-bridge\credentials\` | **插件登录凭据**：`store.key`（Windows DPAPI 保护；file 模式为 0600 密钥文件）+ `.cred`（AES-GCM 密文）。DPAPI 模式复制到别的机器/用户不可用；file 模式若连同 `store.key` 一起被拷走则可解密。无论哪种都按敏感文件对待 |
+| `%USERPROFILE%\.workbuddy-bridge\credentials\` | **插件登录凭据**：`store.key`（Windows DPAPI / macOS 钥匙串 Keychain / Linux Secret Service 或 `0600` 密钥文件保护）+ `.cred`（AES-GCM 密文）。硬件/系统密钥库保护模式下复制到别的机器或用户不可用；仅 `0600` 文件密钥模式若连同 `store.key` 被拷走才可解密。无论哪种都按敏感文件对待 |
 | `%USERPROFILE%\.workbuddy-bridge\bridge-token` | 本地回环令牌（随机生成；已 gitignore；`WORKBUDDY_DATA_DIR` 可覆盖） |
 | `~/.codex/config.toml`、`~/.claude/settings.json`、`opencode.json` | 一键接入写进去的**回环令牌**（写入后自动收紧权限） |
 | `.backup/client-configs/**` | 上述配置的**整份备份**（含历史令牌；已自动收紧） |

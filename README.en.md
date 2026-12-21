@@ -10,7 +10,8 @@
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/forks"><img height="20" src="https://img.shields.io/github/forks/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub forks"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/LICENSE"><img height="20" src="https://img.shields.io/github/license/Ianzhyh/workbuddy-to-dsh?style=flat" alt="MIT license"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/package.json"><img height="20" src="https://img.shields.io/badge/node-%3E%3D18-339933?style=flat&amp;logo=node.js&amp;logoColor=white" alt="Node.js 18+"></a>
-  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.en.md#quick-start-windows"><img height="20" src="https://img.shields.io/badge/platform-Windows%20verified-0078D6?style=flat&amp;logo=windows&amp;logoColor=white" alt="Windows verified"></a>
+  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.en.md#quick-start"><img height="20" src="https://img.shields.io/badge/Windows-verified-0078D6?style=flat&amp;logo=windows&amp;logoColor=white" alt="Windows verified"></a>
+  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.en.md#quick-start"><img height="20" src="https://img.shields.io/badge/macOS%20%2F%20Linux-CI%20parity%20(PRs%20welcome)-555555?style=flat&amp;logo=apple&amp;logoColor=white" alt="macOS and Linux parity"></a>
   <br>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.en.md"><img height="20" src="https://img.shields.io/badge/OpenAI-compatible-412991?style=flat&amp;logo=openai&amp;logoColor=white" alt="OpenAI compatible"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.en.md"><img height="20" src="https://img.shields.io/badge/Anthropic-compatible-D97757?style=flat" alt="Anthropic compatible"></a>
@@ -104,10 +105,11 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
   credential formats (plugin sign-in does **not** need the desktop app, but still uses
   an unofficial device-code flow). The upstream may change protocols or tighten risk
   control at any time (it already happened) — **no availability or compatibility guarantee**.
-- **Only drives YOUR account.** It uses the desktop account logged in on **your own
-  machine**, or the plugin account you explicitly authorized, and consumes that
-  account's quota. **Do not** use it for multi-account pooling, proxying for others,
-  or any resale/hosting service.
+- **Personal local accounts only.** It drives only the desktop or browser-authorized
+  accounts on **your own machine** (supports optional local collaborative quota
+  sharing & failover across your own same-region accounts). **Strictly do not** use it
+  to harvest third-party accounts, relay traffic publicly, proxy for others, or build
+  any resale/hosting service.
 - **Check WorkBuddy's Terms of Service** before use; if they disallow this, don't use it.
 - **No warranty.** Provided "as is" under MIT. Use a real API contract for anything
   long-term or commercial.
@@ -120,17 +122,28 @@ request ledger when the host exposes them, otherwise a clearly-labelled estimate
 - **Opposite direction to claude-code-router (CCR)**: CCR injects other providers'
   APIs *into* Claude Code; this project exports *from* WorkBuddy to standard APIs.
   Complementary, not competing.
-- **vs the WorkBuddy2API cluster (20+ projects)**: this one deliberately stays
-  **single-account · no plaintext credentials · zero runtime dependencies ·
-  self-contained bridge** (desktop credentials are read on demand; plugin-sign-in
-  credentials are stored with DPAPI / file-key + AES-GCM); no multi-account pooling by
-  default and no task automation (an opt-in rate-limit failover among your own local
-  accounts is off by default; no credential export or public relay).
+- **vs public WorkBuddy2API relays**: this project stays strictly
+  **local-only (`127.0.0.1`) · no plaintext credentials on disk · zero runtime
+  dependencies · self-contained** (desktop keys fetched on demand; browser OAuth
+  tokens protected via Windows DPAPI, macOS Keychain, or Linux Secret Service +
+  AES-GCM). Collaborative multi-account quota sharing is supported strictly for your
+  own local accounts — zero public proxying or commercial resale.
 
-## Quick start (Windows)
+## Quick start
+
+> **macOS & Linux PRs are very welcome!** The maintainer's daily driver is Windows, so
+> macOS (`启动.command`, LaunchAgent, Keychain, optional SwiftBar) and Linux
+> (`./启动.sh`, `systemd --user` / XDG autostart, Secret Service) parity was designed
+> carefully and verified in CI, but has **not** been tested long-term on physical Mac or
+> Linux hardware by the author. PRs and feedback on real Mac/Linux UX are welcome!
 
 1. `git clone https://github.com/Ianzhyh/workbuddy-to-dsh && cd workbuddy-to-dsh`
-2. Double-click `启动.cmd` — it locates Node.js, starts the bridge + console **silently
+2. Start bridge + console in one step (no `npm install` needed):
+   - **Windows**: double-click `启动.cmd` — locates Node.js, launches bridge + console silently with tray icon & opens `http://127.0.0.1:8792`.
+   - **macOS**: double-click `启动.command` (or `bash scripts/start.sh`); optional menu bar integration via `tools/swiftbar/workbuddy-bridge.5s.sh`.
+   - **Linux**: run `./启动.sh` (or `bash scripts/start.sh`).
+
+   On Windows, 
    in the background with a system tray icon**, and opens `http://127.0.0.1:8792` in
    your browser. The launcher window closes itself; the console + tray keep running.
    The tray icon may sit under the `^` hidden-icons area — double-click it to open the
@@ -199,10 +212,15 @@ instead of the DeepSeek wallet.
 
 - **Zero runtime dependencies** — the bridge is a self-contained Node script
   (`bridge/workbuddy-bridge.mjs` plus a tiny promotion-schedule helper).
+- **Collaborative multi-account quota sharing** — when multiple same-region local
+  accounts are present, collaborative `dispatch` balances healthy concurrent calls,
+  keeps per-conversation sticky affinity for upstream prefix cache, prioritizes credits
+  expiring within 3 days, fails over transparently on 429/6004/out-of-credit, and
+  supports live per-account pause/join without restarting the bridge.
 - **No plaintext credentials on disk** — desktop AtRest keys are fetched via
   `ELECTRON_RUN_AS_NODE` on demand; plugin-sign-in credentials are stored as
-  AES-GCM envelopes protected by DPAPI (Windows) or a file key (other platforms).
-  Plaintext tokens stay in memory only.
+  AES-GCM envelopes protected by Windows DPAPI, macOS Keychain, Linux Secret Service,
+  or a `0600` file key. Plaintext tokens stay in memory only.
 - **Native web search, automatic by default** — dsh search can run through WorkBuddy
   instead of the DeepSeek wallet; the plugin stores the bridge token in a separate
   credential reference, self-tests the full chain, respects explicit user settings,
@@ -269,14 +287,85 @@ Key knobs: `WORKBUDDY_PORT` / `WORKBUDDY_LOCAL_TOKEN` / `WORKBUDDY_ANTHROPIC_MOD
 
 Many of the fixes in this project came from users who did not just report symptoms but traced them to specific lines of code. Code contributions (merged PRs) and problem reports are listed separately below — both matter, in different ways.
 
-<a href="https://github.com/Ianzhyh/workbuddy-to-dsh/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=Ianzhyh/workbuddy-to-dsh&max=100" alt="Contributors" />
-</a>
+<!-- AUTO-CONTRIBUTORS:START -->
+<table>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/Ianzhyh" title="Ianzhyh: Creator &amp; maintainer (bridge, AtRest decryption, Web Console, DSH plugin, collaborative pool)">
+        <img src="https://github.com/Ianzhyh.png?size=96&amp;s=96" width="54" height="54" alt="@Ianzhyh" style="border-radius: 50%;" /><br />
+        <sub><b>@Ianzhyh</b></sub>
+      </a><br />
+      <sub>490 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/BOIEN227" title="BOIEN227: PR #38 / #40: Windows system tray, silent launcher, autostart, and update notifications">
+        <img src="https://github.com/BOIEN227.png?size=96&amp;s=96" width="54" height="54" alt="@BOIEN227" style="border-radius: 50%;" /><br />
+        <sub><b>@BOIEN227</b></sub>
+      </a><br />
+      <sub>14 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/CherishLJ" title="CherishLJ: PR #22 / #23: Enterprise/edu account quota endpoint support and hardening">
+        <img src="https://github.com/CherishLJ.png?size=96&amp;s=96" width="54" height="54" alt="@CherishLJ" style="border-radius: 50%;" /><br />
+        <sub><b>@CherishLJ</b></sub>
+      </a><br />
+      <sub>2 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31: Reversible aliasing for &gt;64-char MCP tool names across all three APIs">
+        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
+        <sub><b>@fanyinghao</b></sub>
+      </a><br />
+      <sub>1 commit</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/lenychang520" title="lenychang520: PR #2: Add `imageRequestPricing` / `imageRequestTarget`, fix compact crash">
+        <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
+        <sub><b>@lenychang520</b></sub>
+      </a><br />
+      <sub>1 commit</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/liugangnhm" title="liugangnhm: PR #19 (via PR #20): Claude Code `[1m]` suffix and 1M context beta header">
+        <img src="https://github.com/liugangnhm.png?size=96&amp;s=96" width="54" height="54" alt="@liugangnhm" style="border-radius: 50%;" /><br />
+        <sub><b>@liugangnhm</b></sub>
+      </a><br />
+      <sub>1 commit</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/secretZZy" title="secretZZy: PR #29: README punctuation cleanup">
+        <img src="https://github.com/secretZZy.png?size=96&amp;s=96" width="54" height="54" alt="@secretZZy" style="border-radius: 50%;" /><br />
+        <sub><b>@secretZZy</b></sub>
+      </a><br />
+      <sub>1 commit</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/sti-233" title="sti-233: PR #41: Detect WorkBuddy 5.12.3+ `WorkBuddy-app.exe` and `versions/` layout for AtRest key extraction">
+        <img src="https://github.com/sti-233.png?size=96&amp;s=96" width="54" height="54" alt="@sti-233" style="border-radius: 50%;" /><br />
+        <sub><b>@sti-233</b></sub>
+      </a><br />
+      <sub>1 commit</sub>
+    </td>
+  </tr>
+</table>
 
-> That avatar wall is generated by [contrib.rocks](https://contrib.rocks) from GitHub commit identities, so it only covers **merged PRs**. People who filed issues, shared an approach, or helped reproduce a bug are not in it — they are in the tables below (in Chinese, matching the main README).
+> Synced automatically from GitHub contributors by [`.github/workflows/contributors.yml`](.github/workflows/contributors.yml) (`node tools/sync-contributors.mjs`).
 
-- [Code contributions (merged PRs)](README.md#代码贡献已合并-pr)
-- [Problem reports & approaches](README.md#问题定位与思路)
+| Contributor | Contribution |
+|---|---|
+| [@Ianzhyh](https://github.com/Ianzhyh) | Creator & maintainer (bridge, AtRest decryption, Web Console, DSH plugin, collaborative pool) |
+| [@BOIEN227](https://github.com/BOIEN227) | PR #38 / #40: Windows system tray, silent launcher, autostart, and update notifications |
+| [@CherishLJ](https://github.com/CherishLJ) | PR #22 / #23: Enterprise/edu account quota endpoint support and hardening |
+| [@fanyinghao](https://github.com/fanyinghao) | PR #31: Reversible aliasing for >64-char MCP tool names across all three APIs |
+| [@lenychang520](https://github.com/lenychang520) | PR #2: Add `imageRequestPricing` / `imageRequestTarget`, fix compact crash |
+| [@liugangnhm](https://github.com/liugangnhm) | PR #19 (via PR #20): Claude Code `[1m]` suffix and 1M context beta header |
+| [@secretZZy](https://github.com/secretZZy) | PR #29: README punctuation cleanup |
+| [@sti-233](https://github.com/sti-233) | PR #41: Detect WorkBuddy 5.12.3+ `WorkBuddy-app.exe` and `versions/` layout for AtRest key extraction |
+<!-- AUTO-CONTRIBUTORS:END -->
+
+- [Problem reports & approaches (Chinese table)](README.md#问题定位与思路)
 
 If you contributed and are missing above, your commit email is probably not linked to your GitHub account — open an issue and we will add you.
 

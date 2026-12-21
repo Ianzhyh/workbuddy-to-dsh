@@ -77,8 +77,14 @@ import {
   updateModelBudget,
   updateModelBudgetsBatch,
 } from '../lib/model-prefs.mjs';
-import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readState, writeAccountAlias, writeAccountHidden, writeAccountOrder, writeState, writeStateStrict } from '../lib/state.mjs';
-import { failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
+import {
+  effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts,
+  readPoolExcludedUids, readPoolMode, readPoolRules, readPoolStrategy, readState,
+  setAccountPoolExcluded, setAccountPoolRule,
+  writeAccountAlias, writeAccountHidden, writeAccountOrder, writePoolExcludedUids,
+  writePoolMode, writePoolRules, writePoolStrategy, writeState, writeStateStrict,
+} from '../lib/state.mjs';
+import { accountRegionOf, describePoolPlan, failoverSignal, isAccountExpired, pickAccountFailoverTarget, pickFailoverTarget } from '../lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../lib/account-health.mjs';
 import { inspectDesktopEditionsAsync, prepareDesktopSafeSwitch } from '../lib/desktop-safe-switch.mjs';
@@ -539,10 +545,20 @@ function startBridge(opts = {}) {
   const logPath = config.paths.bridgeLog;
   const logOffset = existsSync(logPath) ? statSync(logPath).size : 0;
   const logFd = openSync(logPath, 'a');
+  const poolCfg = effectivePoolConfig();
   const child = spawn(process.execPath, [script], {
     cwd: config.paths.root,
     // 自动签到的开关随启动注入一次 —— 桥侧读 env，改了要重启桥才生效
-    env: bridgeEnv({ authFile: pinnedAuth, autoCheckin: readCheckinState().auto, followAuthFile, followUid }),
+    env: bridgeEnv({
+      authFile: pinnedAuth,
+      autoCheckin: readCheckinState().auto,
+      followAuthFile,
+      followUid,
+      poolMode: poolCfg.mode,
+      poolExcludedUids: poolCfg.excludedUids,
+      poolStrategy: poolCfg.strategy,
+      poolRules: poolCfg.rules,
+    }),
     detached: true,
     stdio: ['ignore', logFd, logFd],
     windowsHide: true,
@@ -1436,15 +1452,7 @@ async function maybeAutoSwitchAccount() {
         archiveEntries: Array.isArray(archiveRes?.accounts) ? archiveRes.accounts : [],
       });
       if (quotaAll && Array.isArray(quotaAll.accounts)) {
-        const byUid = new Map(quotaAll.accounts.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
-        for (const a of listed.accounts) {
-          const row = a ? byUid.get(String(a.userId || a.account || '')) : null;
-          if (!row) continue;
-          if (typeof row.total === 'number') {
-            a.balance = row.total;
-            a.quota = { packages: [{ remain: row.total, size: row.total, monthly: false }] };
-          }
-        }
+        applyQuotaAllToAccounts(listed.accounts, quotaAll.accounts);
         annotateAccountUpstreamHealth(listed.accounts, quotaAll.accounts);
       }
       if (health.body?.accountHealth) {
@@ -1497,6 +1505,84 @@ function startAccountFailoverWatchdog() {
 function restartAccountFailoverWatchdog() {
   if (accountFailoverTimer) { clearInterval(accountFailoverTimer); accountFailoverTimer = null; }
   startAccountFailoverWatchdog();
+}
+
+let lastQuotaAllAccounts = [];
+let lastQuotaAllWarmAt = 0;
+
+function triggerBackgroundQuotaAllWarm() {
+  const now = Date.now();
+  if (now - lastQuotaAllWarmAt < 15_000) return;
+  lastQuotaAllWarmAt = now;
+  fetch(`${config.bridge.url}/v1/quota/all`, {
+    headers: { Authorization: `Bearer ${config.bridge.token}` },
+    signal: AbortSignal.timeout(15000),
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((q) => { if (Array.isArray(q?.accounts)) lastQuotaAllAccounts = q.accounts; })
+    .catch(() => {});
+}
+
+function effectivePoolConfig() {
+  const after = Number(config.dashboard.accountFailoverAfter) || 0;
+  const fromState = readPoolMode();
+  const fromEnv = String(config.dashboard.poolMode || '').trim().toLowerCase();
+  let mode = fromState || fromEnv;
+  if (!mode) mode = after > 0 ? 'dispatch' : 'off';
+  if (after <= 0 && mode !== 'dispatch') mode = 'off';
+  const excludedUids = readPoolExcludedUids();
+  const strategy = readPoolStrategy();
+  const rules = readPoolRules();
+  return { after, mode, strategy, rules, excludedUids };
+}
+
+async function pushPoolConfigToBridge(cfg) {
+  try {
+    await fetch(`${config.bridge.url}/v1/pool/config`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.bridge.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: cfg.mode,
+        strategy: cfg.strategy,
+        failoverAfter: cfg.after,
+        excludedUids: cfg.excludedUids,
+        rules: cfg.rules,
+      }),
+      signal: AbortSignal.timeout(2500),
+    });
+  } catch { /* 桥未运行，启动时会带入最新 env */ }
+}
+
+function computePoolQuotaSummary({ activeRegion = '', primaryUid = '', accountHealth = null, bridgePool = null } = {}) {
+  const cfg = effectivePoolConfig();
+  const rows = Array.isArray(lastQuotaAllAccounts) ? lastQuotaAllAccounts : [];
+  const strategy = bridgePool?.strategy || cfg.strategy || 'smart';
+  const rules = bridgePool?.rules || cfg.rules || {};
+  const plan = describePoolPlan(rows, {
+    activeRegion,
+    primaryUid,
+    excludedUids: cfg.excludedUids,
+    poolRules: rules,
+    strategy,
+    accountHealth,
+    inflightByUid: bridgePool?.activeInflight || null,
+    dispatchCountByUid: bridgePool?.dispatchCounts || null,
+    aliases: readAccountAliases(),
+  });
+  return {
+    enabled: cfg.mode !== 'off' && (cfg.after > 0 || cfg.mode === 'dispatch'),
+    mode: bridgePool?.mode || cfg.mode,
+    failoverAfter: cfg.after,
+    excludedUids: cfg.excludedUids,
+    rules,
+    activeInflight: bridgePool?.activeInflight || {},
+    dispatchCounts: bridgePool?.dispatchCounts || {},
+    activeRegion,
+    ...plan,
+  };
 }
 
 // ── 首屏热路径「系统状态」缓存（autostart / safe-switch / checkin/accounts）──
@@ -1568,7 +1654,10 @@ async function warmOverviewCaches() {
       fetch(`${config.bridge.url}/v1/quota/all`, {
         headers: { Authorization: `Bearer ${config.bridge.token}` },
         signal: AbortSignal.timeout(15000),
-      }).then((r) => r.arrayBuffer()).catch(() => {}),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((q) => { if (Array.isArray(q?.accounts)) lastQuotaAllAccounts = q.accounts; })
+        .catch(() => {}),
     ]);
   } catch { /* 同上 */ }
 }
@@ -2279,6 +2368,27 @@ const server = createServer(async (req, res) => {
         : { ok: false, error: 'bridge identity unavailable' });
     }
 
+    if (route === '/api/quota/refresh' && req.method === 'POST') {
+      // 用户主动刷新积分：核对当前桥生效账号后作废控制台 SWR 缓存，强制直打桥 `/v1/quota`。
+      const health = await bridgeHealth();
+      if (!health.running) {
+        return sendJson(res, 503, {
+          ok: false,
+          error: health.error || '桥未运行，无法刷新积分',
+        });
+      }
+      const bridgeAccount = health.body?.auth?.userId || '';
+      invalidateQuotaCache();
+      const quota = await bridgeQuota({ force: true, expectedAccount: bridgeAccount });
+      if (!quota || quota.ok === false) {
+        return sendJson(res, 502, {
+          ok: false,
+          error: quota?.error || '查询积分失败或超时',
+        });
+      }
+      return sendJson(res, 200, { ok: true, quota: quotaForOverview(quota) });
+    }
+
     if (route === '/api/overview') {      // 只包含页面真正使用的字段：**不带** model 目录（另有 /api/models），
       // 桥冷启动时抓目录要串行打两个上游端点，不能让徽章陪着一起等。
       /*
@@ -2393,6 +2503,17 @@ const server = createServer(async (req, res) => {
         console: { version: consoleVersion(), build: consoleBuild(), pid: process.pid, node: process.version },
         credentials: creds,
         quota: quotaForOverview(quota),
+        pool: (() => {
+          if (health.running && lastQuotaAllAccounts.length === 0) triggerBackgroundQuotaAllWarm();
+          const ep = String(health.body?.auth?.endpoint || '');
+          const reg = ep ? (/workbuddy\.ai|codebuddy\.ai/i.test(ep) ? 'global' : 'cn') : accountRegionOf(creds.active);
+          return computePoolQuotaSummary({
+            activeRegion: reg,
+            primaryUid: bridgeAccount,
+            accountHealth: health.body?.accountHealth || null,
+            bridgePool: health.body?.pool || null,
+          });
+        })(),
         dsh: {
           settingsExists: dsh.settingsExists,
           settingsHasRoute: dsh.settingsHasRoute,
@@ -3061,21 +3182,22 @@ const server = createServer(async (req, res) => {
    * 自动换号：读写阈值。与插件面板共用 .env 里同一个键，
    * 所以用户在哪儿改都一样，两边看到同一个值。
    */
-  if (route === '/api/auto-switch') {
+  if (route === '/api/auto-switch' || route === '/api/pool/config') {
     if (req.method === 'GET') {
+      const cfg = effectivePoolConfig();
       sendJson(res, 200, {
         ok: true,
-        after: Number(config.dashboard.accountFailoverAfter) || 0,
+        after: cfg.after,
+        mode: cfg.mode,
+        strategy: cfg.strategy,
+        rules: cfg.rules,
+        excludedUids: cfg.excludedUids,
         envKey: 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
       });
       return;
     }
     if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'GET or POST only' }); return; }
     try {
-      /*
-       * 读体失败不能吞成空串：`.catch(() => '')` 会让 after 变成 0 并**清掉 .env 里的
-       * 阈值**（静默关闭自动换号）。超限回 413、非法 JSON 回 400，都不改配置。
-       */
       let rawBody;
       try {
         rawBody = await readBody(req);
@@ -3090,18 +3212,68 @@ const server = createServer(async (req, res) => {
         sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
         return;
       }
-      const raw = Number(body && body.after);
-      const after = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 0;
-      /*
-       * 写 .env（下次启动生效）+ 改内存（本次立即生效）。
-       *
-       * 看门狗 `startAccountFailoverWatchdog()` 在启动时按阈值决定要不要起定时器；
-       * 这里改完必须让它重新判断，否则"开了但不起作用"要等下次重启。
-       */
-      const written = updateProjectEnv(config.projectRoot, "WORKBUDDY_ACCOUNT_FAILOVER_AFTER", after > 0 ? String(after) : "");
+      const prev = effectivePoolConfig();
+      let after = prev.after;
+      if (body && body.after !== undefined) {
+        const raw = Number(body.after);
+        after = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 0;
+      }
+      let mode = prev.mode;
+      if (body && body.mode !== undefined) {
+        const m = String(body.mode || '').trim().toLowerCase();
+        if (m === 'off' || m === 'failover' || m === 'dispatch') {
+          mode = m;
+          if (m === 'off') after = 0;
+          else if (after <= 0) after = 10;
+        }
+      } else if (body && body.after !== undefined) {
+        mode = after > 0 ? (prev.mode === 'failover' ? 'failover' : 'dispatch') : 'off';
+      }
+      if (body && body.strategy !== undefined) {
+        writePoolStrategy(body.strategy);
+      }
+      if (body && body.resetRules) {
+        writePoolRules({});
+        writePoolStrategy('smart');
+      } else if (body && body.ruleUid) {
+        setAccountPoolRule(String(body.ruleUid), {
+          ...(body.tier !== undefined ? { tier: body.tier } : {}),
+          ...(body.weight !== undefined ? { weight: body.weight } : {}),
+          ...(body.reserve !== undefined ? { reserve: body.reserve } : {}),
+        });
+        if (body.strategy === undefined) {
+          const tVal = String(body.tier || '').toLowerCase();
+          const wVal = Number(body.weight);
+          const rVal = Number(body.reserve);
+          if (tVal === 'prefer' || tVal === 'backup' || (Number.isFinite(wVal) && wVal > 1) || (Number.isFinite(rVal) && rVal > 0)) {
+            writePoolStrategy('manual');
+          }
+        }
+      } else if (body && body.rules && typeof body.rules === 'object') {
+        writePoolRules(body.rules);
+      } else if (body && body.toggleExcludeUid) {
+        setAccountPoolExcluded(String(body.toggleExcludeUid), body.exclude !== false);
+      } else if (body && Array.isArray(body.excludedUids)) {
+        writePoolExcludedUids(body.excludedUids);
+      }
+      const written = updateProjectEnv(config.projectRoot, 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', after > 0 ? String(after) : '');
+      updateProjectEnv(config.projectRoot, 'WORKBUDDY_POOL_MODE', mode === 'off' ? '' : mode);
       config.dashboard.accountFailoverAfter = after;
+      config.dashboard.poolMode = mode === 'off' ? '' : mode;
+      writePoolMode(mode);
+      const nextCfg = effectivePoolConfig();
       try { restartAccountFailoverWatchdog(); } catch { /* 看门狗不存在时忽略 */ }
-      sendJson(res, 200, { ok: true, after, saved: written.ok, envFile: written.file });
+      await pushPoolConfigToBridge(nextCfg);
+      sendJson(res, 200, {
+        ok: true,
+        after: nextCfg.after,
+        mode: nextCfg.mode,
+        strategy: nextCfg.strategy,
+        rules: nextCfg.rules,
+        excludedUids: nextCfg.excludedUids,
+        saved: written.ok,
+        envFile: written.file,
+      });
     } catch (error) {
       sendJson(res, 200, { ok: false, error: String(error?.message || error) });
     }
@@ -3134,6 +3306,7 @@ const server = createServer(async (req, res) => {
       let archivedAccounts = [];
       /** `/v1/quota/all` 的上游行：既用于给账号附余额，也用于判「这个隐藏号现在还能不能用」。 */
       let quotaAccounts = null;
+      let bridgePoolHealth = null;
       /** @type {{ok: boolean, dir: string, lastSweepAt: string, count: number, error: string}} */
       let archiveMeta = { ok: false, dir: '', lastSweepAt: '', count: 0, error: '' };
       try {
@@ -3147,6 +3320,7 @@ const server = createServer(async (req, res) => {
          * 而不是等两个请求各自超时。
          */
         const alive = await bridgeHealth(1200);
+        bridgePoolHealth = alive?.body || null;
         if (alive?.running === true) {
     const [quotaAll, archiveRes, credsRes] = await Promise.all([
             fetch(`${config.bridge.url}/v1/quota/all`, {
@@ -3196,23 +3370,8 @@ const server = createServer(async (req, res) => {
      */
     if (quotaAll && Array.isArray(quotaAll.accounts) && Array.isArray(listed?.accounts)) {
       quotaAccounts = quotaAll.accounts;
-      const byUid = new Map(quotaAll.accounts
-        .filter((r) => r && r.uid)
-        .map((r) => [String(r.uid), r]));
-      for (const a of listed.accounts) {
-        if (!a || typeof a !== 'object') continue;
-        const id = String(a.userId || a.account || '');
-        const row = id ? byUid.get(id) : null;
-        if (!row) continue;
-        if (typeof row.total === 'number') {
-          a.balance = row.total;
-          a.quota = { packages: [{ remain: row.total, size: row.total, monthly: false }] };
-        } else {
-          /* 读不到：明确给 null，前端据此显示破折号 */
-          a.balance = null;
-        }
-        if (row.error) a.balanceError = String(row.error).slice(0, 160);
-      }
+      lastQuotaAllAccounts = quotaAll.accounts;
+      applyQuotaAllToAccounts(listed.accounts, quotaAll.accounts, { setNullOnMissing: true });
       /*
        * 上游实测裁决：本地「解得开 + 剩余约 27 天」只是 JWT 的 exp，不代表上游还认。
        * /v1/quota/all 明确返回 401 的号必须显示成不可用（且不可作为切号候选）——
@@ -3244,18 +3403,7 @@ const server = createServer(async (req, res) => {
         // 放回的账号若之前被当作归档-only 算过，重新按 live 列表合并（避免同一号两处显示）。
         archivedAccounts = mergeArchivedAccounts(listed.accounts, archiveEntries, readAccountAliases());
         if (quotaAccounts && Array.isArray(listed.accounts)) {
-          const byUid = new Map(quotaAccounts.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
-          for (const a of listed.accounts) {
-            const row = a ? byUid.get(String(a.userId || a.account || '')) : null;
-            if (!row) continue;
-            if (typeof row.total === 'number') {
-              a.balance = row.total;
-              a.quota = { packages: [{ remain: row.total, size: row.total, monthly: false }] };
-            } else {
-              a.balance = null;
-            }
-            if (row.error) a.balanceError = String(row.error).slice(0, 160);
-          }
+          applyQuotaAllToAccounts(listed.accounts, quotaAccounts, { setNullOnMissing: true });
           annotateAccountUpstreamHealth(listed.accounts, quotaAccounts);
           if (alive?.body?.accountHealth) {
             const { authedUids, positiveUids } = quotaEvidence(quotaAccounts);
@@ -3275,8 +3423,46 @@ const server = createServer(async (req, res) => {
          */
         console.warn(`账号积分包附加失败（不影响账号列表）：${error?.message || error}`);
       }
+      const poolCfg = effectivePoolConfig();
+      const poolExcludedSet = new Set(poolCfg.excludedUids || []);
+      const ep = String(bridgePoolHealth?.auth?.endpoint || '');
+      const activeReg = ep ? (/workbuddy\.ai|codebuddy\.ai/i.test(ep) ? 'global' : 'cn') : '';
+      const primaryUid = String(bridgePoolHealth?.auth?.userId || '');
+      const poolBodyRef = bridgePoolHealth?.pool || null;
+      const poolSummary = computePoolQuotaSummary({
+        activeRegion: activeReg,
+        primaryUid,
+        accountHealth: bridgePoolHealth?.accountHealth || null,
+        bridgePool: poolBodyRef,
+      });
+      if (Array.isArray(listed?.accounts)) {
+        for (const row of listed.accounts) {
+          const u = String(row.userId || row.account || '');
+          const rule = u ? poolCfg.rules?.[u] : null;
+          row.poolTier = rule?.tier || (u && poolExcludedSet.has(u) ? 'exclude' : 'auto');
+          row.poolWeight = rule?.weight || 1;
+          row.poolReserve = rule?.reserve || 0;
+          row.poolExcluded = row.poolTier === 'exclude';
+          row.inPool = Boolean(u && !row.poolExcluded && row.usable !== false && row.available !== false && row.authInvalid !== true && !row.health?.excludedBy && row.hidden !== true);
+          if (u && poolBodyRef?.dispatchCounts?.[u] != null) row.poolDispatches = Number(poolBodyRef.dispatchCounts[u]) || 0;
+          if (u && poolBodyRef?.activeInflight?.[u] != null) row.poolInflight = Number(poolBodyRef.activeInflight[u]) || 0;
+          const pInfo = u ? poolSummary.priorityByUid?.[u] : null;
+          if (pInfo) {
+            row.poolPriorityRank = pInfo.rank;
+            row.poolPriorityReason = pInfo.reason;
+            row.poolCapacity = pInfo.capacity;
+            row.poolRemain = pInfo.remain;
+            row.poolAllocatable = pInfo.allocatable;
+            row.belowReserve = pInfo.belowReserve;
+            row.expiringRemain = pInfo.expiringRemain;
+            row.expiringDays = pInfo.daysLeft;
+          }
+        }
+      }
       sendJson(res, 200, {
         ...listed,
+        pool: poolSummary,
+        quotaByUid: buildQuotaByUidMap(quotaAccounts),
         archivedAccounts,
         archive: archiveMeta,
         pin: {
@@ -3985,6 +4171,69 @@ function openBrowser(url) {
   } catch {
     /* 同上 */
   }
+}
+
+function normalizeQuotaPackageList(packageList) {
+  if (!Array.isArray(packageList)) return [];
+  return packageList.map((p) => ({
+    name: typeof p?.name === 'string' ? p.name : '',
+    remain: Number(p?.remain) || 0,
+    size: Number(p?.size) || 0,
+    monthly: p?.monthly === true,
+    ...(p?.expiresAt ? { expiresAt: String(p.expiresAt) } : {}),
+  }));
+}
+
+/**
+ * 将 `/v1/quota/all` 返回的余额与真实套餐明细合并到账号数组。
+ * 保留真实 `packageList`（含 `monthly` 与 `expiresAt`），使优先级排序和账号列表都能用到精准临期数据。
+ */
+function applyQuotaAllToAccounts(accounts, quotaRows, { setNullOnMissing = false } = {}) {
+  if (!Array.isArray(accounts) || !Array.isArray(quotaRows)) return;
+  const byUid = new Map(quotaRows.filter((r) => r && r.uid).map((r) => [String(r.uid), r]));
+  for (const a of accounts) {
+    if (!a || typeof a !== 'object') continue;
+    const id = String(a.userId || a.account || '');
+    const row = id ? byUid.get(id) : null;
+    if (!row) continue;
+    if (typeof row.total === 'number') {
+      a.balance = row.total;
+      const hasList = Array.isArray(row.packageList);
+      const pkgs = hasList ? normalizeQuotaPackageList(row.packageList) : [];
+      a.quota = {
+        packages: pkgs.length > 0
+          ? pkgs
+          : (hasList && row.total <= 0 ? [] : [{ remain: row.total, size: row.total, monthly: false }]),
+      };
+      if (hasList) a.quotaPackages = pkgs;
+    } else if (setNullOnMissing) {
+      /* 读不到：明确给 null，前端据此显示破折号 */
+      a.balance = null;
+    }
+    if (row.error) a.balanceError = String(row.error).slice(0, 160);
+  }
+}
+
+/**
+ * 构建 `uid -> 余额与套餐` 索引，供插件凭据行等无桌面条目直接展示细粒度套餐。
+ */
+function buildQuotaByUidMap(quotaRows) {
+  /** @type {Record<string, { total: number | null, unlimited?: boolean, packages: ReturnType<typeof normalizeQuotaPackageList>, error?: string }>} */
+  const out = {};
+  if (!Array.isArray(quotaRows)) return out;
+  for (const row of quotaRows) {
+    const uid = row?.uid ? String(row.uid) : '';
+    if (!uid) continue;
+    const total = typeof row.total === 'number' ? row.total : null;
+    const unlimited = row.unlimited === true || (total !== null && total < 0);
+    out[uid] = {
+      total,
+      ...(unlimited ? { unlimited: true } : {}),
+      packages: normalizeQuotaPackageList(row.packageList),
+      ...(row.error ? { error: String(row.error).slice(0, 160) } : {}),
+    };
+  }
+  return out;
 }
 
 /**

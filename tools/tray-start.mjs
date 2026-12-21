@@ -1,13 +1,5 @@
 /**
- * 托盘模式一键启动（给根目录 `启动.cmd` 双击用，零依赖）。
- *
- * 普通用户不该记「先 node tools/launch-detached.mjs，再 node tools/launch-tray.mjs」：
- * 这里一次做完三件事，并把结果说人话打出来 ——
- *   1. 控制台没在跑就静默拉起（launch-detached.mjs，无黑窗），并等端口真的就绪；
- *   2. 拉起托盘（launch-tray.mjs；ps1 里有命名互斥量，重复启动不会叠图标）；
- *   3. 在浏览器打开控制台（Chrome 普通标签页，没有 Chrome 退回默认浏览器）。
- *
- * 所有子进程都 detached + windowsHide，本脚本退出后它们继续常驻。
+ * 一键启动控制台与后台服务（Windows 托盘模式 / macOS & Linux 守护模式，零依赖）。
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -16,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
-/** 控制台地址：进程环境变量 > .env 的 DASHBOARD_PORT > 默认 8792（与 tray-actions 同口径）。 */
 function resolveDashboardPort() {
   const fromEnv = Number(process.env.DASHBOARD_PORT);
   if (Number.isFinite(fromEnv) && fromEnv > 0) return Math.trunc(fromEnv);
@@ -43,7 +34,7 @@ async function serverUp() {
 
 function launch(script) {
   const cleanEnv = { ...process.env };
-  delete cleanEnv.NODE_OPTIONS; // 不把会话注入的版本化 shim 带进常驻进程
+  delete cleanEnv.NODE_OPTIONS;
   const child = spawn(process.execPath, [join(ROOT, 'tools', script)], {
     cwd: ROOT,
     detached: true,
@@ -66,15 +57,15 @@ if (!alreadyRunning) {
   }
   if (!up) {
     console.error('[X] 控制台没能在 12 秒内启动。');
-    console.error('    请查看日志：dashboard\\server.err.log（或 dashboard\\server.log）');
+    console.error(`    请查看日志：${join('dashboard', 'server.err.log')}（或 ${join('dashboard', 'server.log')}）`);
     process.exit(1);
   }
 }
 
-// 托盘：已有实例时重复启动会被 tray-manager.ps1 的命名互斥量挡掉（不会叠图标）
-launch('launch-tray.mjs');
+if (process.platform === 'win32') {
+  launch('launch-tray.mjs');
+}
 
-// 打开控制台（与托盘「打开控制台」走同一个脚本）
 const openEnv = { ...process.env };
 delete openEnv.NODE_OPTIONS;
 spawnSync(process.execPath, [join(ROOT, 'tools', 'tray-actions.mjs'), 'open'], {
@@ -87,7 +78,15 @@ spawnSync(process.execPath, [join(ROOT, 'tools', 'tray-actions.mjs'), 'open'], {
 
 console.log('');
 console.log(alreadyRunning ? `[OK] 控制台已在运行：${BASE}/` : `[OK] 控制台已启动：${BASE}/`);
-console.log('[OK] 托盘图标已就绪：在任务栏右下角「^」隐藏区里找 WorkBuddy 图标');
-console.log('     双击图标 = 打开控制台');
-console.log('     右键图标 = 检测更新 / 开机自动启动 / 重启或停止服务 / 退出托盘');
+if (process.platform === 'win32') {
+  console.log('[OK] 托盘图标已就绪：在任务栏右下角「^」隐藏区里找 WorkBuddy 图标');
+  console.log('     双击图标 = 打开控制台');
+  console.log('     右键图标 = 检测更新 / 开机自动启动 / 重启或停止服务 / 退出托盘');
+} else if (process.platform === 'darwin') {
+  console.log('[OK] 后台服务已常驻运行。可在「设置 → 开机自启动」开启 macOS LaunchAgent 登录自启。');
+  console.log('     如装有 SwiftBar/xbar，可将 tools/swiftbar/workbuddy-bridge.5s.sh 放进插件目录获得顶部状态栏图标。');
+} else {
+  console.log('[OK] 后台服务已常驻运行。可在「设置 → 开机自启动」开启 systemd/XDG 自启。');
+  console.log('     管理命令：./启动.sh status | stop | restart | logs');
+}
 console.log('');

@@ -279,7 +279,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           style={{ borderTop: '1px solid var(--border-subtle)', background: 'var(--surface-tint)', color: 'var(--faint)' }}
         >
           <span>{t('↑↓ 导航 · ↵ 执行 · Alt+1–7 切页签', '↑↓ Navigate · ↵ Run · Alt+1–7 switch tabs')}</span>
-          <span className="mono">⌘K</span>
+          <span className="mono">{typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'}</span>
         </div>
       </div>
     </div>

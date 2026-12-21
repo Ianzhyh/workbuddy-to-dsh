@@ -280,6 +280,9 @@ function doScan() {
     // 包名可能被改（如 `WorkBuddy 5.8.app`）：按名字找 .app，再读 plist
     return macAppDirs().flatMap(macAppExeCandidates).filter((p) => existsSync(p));
   }
+  if (process.platform === 'linux') {
+    return linuxScanWorkBuddyExes();
+  }
   if (process.platform !== 'win32') return [];
   const found = [];
   const seen = new Set();
@@ -411,13 +414,99 @@ export function macAppDirs(roots = ['/Applications', join(homedir(), 'Applicatio
   for (const root of roots) {
     try {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory() && /\.app$/i.test(entry.name) && DIR_KEYWORD_RE.test(entry.name)) {
-          out.push(join(root, entry.name));
+        if (!entry.isDirectory()) continue;
+        const full = join(root, entry.name);
+        if (/\.app$/i.test(entry.name) && DIR_KEYWORD_RE.test(entry.name)) {
+          out.push(full);
+          continue;
+        }
+        try {
+          for (const sub of readdirSync(full, { withFileTypes: true })) {
+            if (sub.isDirectory() && /\.app$/i.test(sub.name) && DIR_KEYWORD_RE.test(sub.name)) {
+              out.push(join(full, sub.name));
+            }
+          }
+        } catch {
+          /* 子目录不可读 */
         }
       }
     } catch {
       /* 目录不存在 / 无权限 */
     }
+  }
+  return out;
+}
+
+const LINUX_BIN_NAME_RE = /^(?:workbuddy(?:\s*|-)?ai|workbuddy|codebuddy(?:\s*|-)?ai|codebuddy)(?:-[A-Za-z0-9._-]+)?(?:\.AppImage)?$/i;
+
+/** 从 Linux `.desktop` 文本提取 WorkBuddy 客户端可执行路径（跳过桥脚本）。 */
+export function parseLinuxDesktopExec(content) {
+  const m = /^\s*Exec\s*=\s*(.+?)\s*$/mu.exec(String(content || ''));
+  if (!m) return '';
+  const line = m[1].trim();
+  if (/workbuddy-bridge|dashboard\/server\.mjs|\.m?js\b/i.test(line)) return '';
+  let raw = line;
+  if (raw.startsWith('"')) {
+    const end = raw.indexOf('"', 1);
+    if (end > 1) raw = raw.slice(1, end);
+  } else {
+    raw = raw.replace(/\s+%[fFuUdDnNickvm]\b/gu, '').trim().split(/\s+/)[0] || '';
+  }
+  if (!raw || !/(?:workbuddy|codebuddy)/i.test(basename(raw))) return '';
+  return raw;
+}
+
+/** Linux 浅扫描：/opt、~/.local/opt、/usr/local/bin、.desktop 启动器与 AppImage。 */
+export function linuxScanWorkBuddyExes({
+  home = homedir(),
+  env = process.env,
+  roots = ['/opt', '/usr/lib', join(home, '.local', 'opt'), join(home, 'Applications')],
+  desktopDirs = [
+    join(String(env?.XDG_DATA_HOME || join(home, '.local', 'share')), 'applications'),
+    '/usr/share/applications',
+    '/usr/local/share/applications',
+  ],
+  binDirs = [join(home, '.local', 'bin'), '/usr/local/bin', '/usr/bin'],
+} = {}) {
+  const out = [];
+  const push = (p) => { if (p && !out.includes(p)) out.push(p); };
+  for (const dir of desktopDirs) {
+    try {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (!e.isFile() || !e.name.endsWith('.desktop') || !DIR_KEYWORD_RE.test(e.name)) continue;
+        try {
+          const exe = parseLinuxDesktopExec(readFileSync(join(dir, e.name), 'utf8'));
+          if (exe && existsSync(exe)) push(exe);
+        } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+  for (const root of roots) {
+    try {
+      for (const e of readdirSync(root, { withFileTypes: true })) {
+        const full = join(root, e.name);
+        if (!DIR_KEYWORD_RE.test(e.name)) continue;
+        if (!e.isDirectory()) {
+          if (/\.AppImage$/i.test(e.name) && !/bridge/i.test(e.name) && LINUX_BIN_NAME_RE.test(e.name) && existsSync(full)) push(full);
+          continue;
+        }
+        pushVersionedAppCandidates(full, out);
+        for (const name of ['workbuddy', 'workbuddy-ai', 'WorkBuddy', 'WorkBuddyAI', 'codebuddy']) {
+          const p = join(full, name);
+          if (existsSync(p)) push(p);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  for (const binDir of binDirs) {
+    try {
+      for (const e of readdirSync(binDir, { withFileTypes: true })) {
+        if (e.isDirectory()) continue;
+        if (!LINUX_BIN_NAME_RE.test(e.name) || /bridge/i.test(e.name)) continue;
+        const p = join(binDir, e.name);
+        if (existsSync(p)) push(p);
+      }
+    } catch { /* ignore */ }
   }
   return out;
 }
@@ -470,7 +559,18 @@ export function staticWorkBuddyExeCandidates({ platform = process.platform, env 
       out.push(...macAppExeCandidates(app));
     }
   } else {
-    out.push('/opt/WorkBuddy/workbuddy');
+    for (const p of [
+      '/opt/WorkBuddy/workbuddy',
+      '/opt/WorkBuddy AI/workbuddy-ai',
+      '/opt/WorkBuddyAI/workbuddy-ai',
+      '/opt/CodeBuddy/codebuddy',
+      '/usr/lib/workbuddy/workbuddy',
+      '/usr/local/bin/workbuddy',
+      join(home, '.local', 'bin', 'workbuddy'),
+      join(home, '.local', 'opt', 'WorkBuddy', 'workbuddy'),
+    ]) {
+      out.push(p);
+    }
   }
   return out;
 }
@@ -668,13 +768,69 @@ export function extractExePathsFromSignals(signal) {
  * 与扫描层同理：缓存要校验文件仍在 —— 客户端被卸载/移走后，陈旧的命中
  * 会让兜底层永远失效，直至进程重启。
  */
+/** 从 POSIX `mdfind` / `ps` 输出提取客户端可执行文件（排除 workbuddy-bridge 自身）。 */
+export function extractPosixExePaths(stdout, { platform = process.platform, exists = existsSync } = {}) {
+  const out = [];
+  const push = (p) => {
+    const clean = String(p || '').trim();
+    if (!clean || clean.includes('workbuddy-bridge') || /\.m?js$/i.test(clean)) return;
+    if (!out.includes(clean) && exists(clean)) out.push(clean);
+  };
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (platform === 'darwin') {
+      if (/\.app$/i.test(line) && DIR_KEYWORD_RE.test(line)) {
+        for (const p of macAppExeCandidates(line)) push(p);
+        continue;
+      }
+      const mApp = /(\/[^\n]*?\.app\/Contents\/MacOS\/[^\s]+)/i.exec(line);
+      if (mApp && DIR_KEYWORD_RE.test(mApp[1])) push(mApp[1]);
+      continue;
+    }
+    if (platform === 'linux') {
+      const mBin = /(\/[^\s]*(?:workbuddy|codebuddy)[^\s]*)/i.exec(line);
+      if (mBin && LINUX_BIN_NAME_RE.test(basename(mBin[1]))) push(mBin[1]);
+    }
+  }
+  return out;
+}
+
+function probePosixSignalsSync(platform) {
+  const hits = [];
+  const add = (list) => { for (const p of list) if (!hits.includes(p)) hits.push(p); };
+  if (platform === 'darwin') {
+    const rMd = spawnSync('mdfind', ["kMDItemKind == 'Application' && (kMDItemFSName == '*WorkBuddy*' || kMDItemFSName == '*CodeBuddy*')"], {
+      encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!rMd.error && rMd.status === 0) add(extractPosixExePaths(rMd.stdout, { platform: 'darwin' }));
+    const rPs = spawnSync('ps', ['-axo', 'comm='], {
+      encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!rPs.error && rPs.status === 0) add(extractPosixExePaths(rPs.stdout, { platform: 'darwin' }));
+  } else if (platform === 'linux') {
+    const rPs = spawnSync('ps', ['-eo', 'args='], {
+      encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!rPs.error && rPs.status === 0) add(extractPosixExePaths(rPs.stdout, { platform: 'linux' }));
+  }
+  if (hits.length) {
+    sysHitsCache = hits;
+    saveSysHitsToDisk(hits);
+  }
+  return hits;
+}
+
 export function probeSystemSignalsExe() {
   loadSysHitsFromDisk();
   if (sysHitsCache && sysHitsCache.some((p) => existsSync(p))) return sysHitsCache;
   sysHitsCache = null; // 陈旧：命中都已不存在 → 允许重探（由防抖限制频率）
-  if (process.platform !== 'win32') return [];
   if (Date.now() - sysProbeAt < SYS_PROBE_MIN_INTERVAL_MS) return [];
   sysProbeAt = Date.now();
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    return probePosixSignalsSync(process.platform);
+  }
+  if (process.platform !== 'win32') return [];
 
   try {
     const res = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', SYS_PROBE_SCRIPT], {
@@ -700,10 +856,42 @@ export function probeSystemSignalsExeAsync() {
   loadSysHitsFromDisk();
   if (sysHitsCache && sysHitsCache.some((p) => existsSync(p))) return Promise.resolve(sysHitsCache);
   sysHitsCache = null;
-  if (process.platform !== 'win32') return Promise.resolve([]);
   if (sysProbeInflight) return sysProbeInflight;
   if (Date.now() - sysProbeAt < SYS_PROBE_MIN_INTERVAL_MS) return Promise.resolve([]);
   sysProbeAt = Date.now();
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    sysProbeInflight = new Promise((resolve) => {
+      const [cmdExe, cmdArgs] = process.platform === 'darwin'
+        ? ['mdfind', ["kMDItemKind == 'Application' && (kMDItemFSName == '*WorkBuddy*' || kMDItemFSName == '*CodeBuddy*')"]]
+        : ['ps', ['-eo', 'args=']];
+      let child;
+      try {
+        child = spawn(cmdExe, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch {
+        resolve([]);
+        return;
+      }
+      let stdout = '';
+      let done = false;
+      const finish = (hits) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (hits.length) {
+          sysHitsCache = hits;
+          saveSysHitsToDisk(hits);
+        }
+        resolve(hits);
+      };
+      const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } finish([]); }, 10_000);
+      child.stdout?.setEncoding?.('utf8');
+      child.stdout?.on('data', (chunk) => { if (stdout.length < 512 * 1024) stdout += chunk; });
+      child.on('error', () => finish([]));
+      child.on('close', () => finish(extractPosixExePaths(stdout, { platform: process.platform })));
+    }).finally(() => { sysProbeInflight = null; });
+    return sysProbeInflight;
+  }
+  if (process.platform !== 'win32') return Promise.resolve([]);
   sysProbeInflight = new Promise((resolve) => {
     let child;
     try {
@@ -764,11 +952,21 @@ export function findWorkBuddyExe() {
  * **后装的会把前一套的 resources 覆盖掉**，前一套的 exe 就成了跑错版本的壳。
  */
 function clientProductOf(exePath) {
-  const base = basename(String(exePath || '')).toLowerCase();
-  // 5.12.3+ 主程序名带 `-app`（WorkBuddy-app.exe / WorkBuddyAI-app.exe），不认就漏检合并安装
-  if (/^workbuddy\s*ai(?:-app)?\.exe$/.test(base)) return 'workbuddy-ai';
-  if (/^workbuddy(?:-app)?\.exe$/.test(base)) return 'workbuddy';
-  if (/^codebuddy(?:\s*ai)?(?:-app)?\.exe$/.test(base)) return 'codebuddy';
+  const full = String(exePath || '').replace(/\\/g, '/').toLowerCase();
+  const base = basename(full);
+  const appMatch = /\/([^/]+)\.app\/contents\/macos\//i.exec(full);
+  if (appMatch) {
+    const appName = appMatch[1];
+    if (/workbuddy\s*ai/i.test(appName)) return 'workbuddy-ai';
+    if (/workbuddy/i.test(appName)) return 'workbuddy';
+    if (/codebuddy\s*ai/i.test(appName)) return 'workbuddy-ai';
+    if (/codebuddy/i.test(appName)) return 'codebuddy';
+  }
+  // 5.12.3+ 主程序名带 `-app`（WorkBuddy-app.exe / WorkBuddyAI-app.exe）+ Linux ELF 二进制
+  if (/^workbuddy(?:\s*|-)?ai(?:-app)?(?:\.exe|\.appimage)?$/.test(base)) return 'workbuddy-ai';
+  if (/^workbuddy(?:-app)?(?:\.exe|\.appimage)?$/.test(base)) return 'workbuddy';
+  if (/^codebuddy(?:\s*|-)?ai(?:-app)?(?:\.exe|\.appimage)?$/.test(base)) return 'workbuddy-ai';
+  if (/^codebuddy(?:-app)?(?:\.exe|\.appimage)?$/.test(base)) return 'codebuddy';
   return '';
 }
 

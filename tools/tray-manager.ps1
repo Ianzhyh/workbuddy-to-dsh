@@ -29,6 +29,10 @@ Write-TrayTrace 'mutex acquired'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+Add-Type -AssemblyName WindowsFormsIntegration
 
 $Root        = Split-Path -Parent $PSScriptRoot
 $NodeExe     = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
@@ -73,6 +77,7 @@ $Url         = "http://127.0.0.1:$DashboardPort/"
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -89,6 +94,13 @@ public static class WbTrayWin32 {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("gdi32.dll")] public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
   [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+  [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+  public static bool TryRoundCornersWin11(IntPtr hwnd) {
+    try {
+      int pref = 2; // DWMWCP_ROUND
+      return DwmSetWindowAttribute(hwnd, 33, ref pref, 4) == 0;
+    } catch { return false; }
+  }
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   public const int SW_HIDE = 0;
   public const int SW_SHOW = 5;
@@ -130,56 +142,188 @@ public static class WbDraw {
 
 // 与控制台同一套 Tactile Surface 配色 + 细线矢量图标（Lucide 风格，16 单位网格）。
 // 菜单打开频繁，按 emil-design-eng 原则不做入场动画：即时响应、悬停 100ms 内出反馈。
+public class WbMenuAnim {
+  public float CurY;
+  public float CurH;
+  public float CurA;
+  public float TargetY;
+  public float TargetH;
+  public float TargetA;
+  public bool HasPos;
+  public Timer Timer;
+  public DateTime OpenStarted;
+  public bool FadingIn;
+}
+
 public class WbRoundedRenderer : ToolStripProfessionalRenderer {
   public bool Dark = false;
+  public bool Win11Rounded = false;
   private Font titleFont;
   private Font subFont;
+  private Font itemFont;
   private Font hintFont;
+  private Dictionary<ToolStrip, WbMenuAnim> anims = new Dictionary<ToolStrip, WbMenuAnim>();
   public WbRoundedRenderer() : base(new WbPalette()) {
-    titleFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-    subFont = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular);
-    hintFont = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular);
+    titleFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+    subFont = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
+    itemFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular);
+    hintFont = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Regular);
   }
-  private Color Pane { get { return Dark ? Color.FromArgb(34, 34, 37) : Color.FromArgb(255, 255, 255); } }
-  private Color Border { get { return Dark ? Color.FromArgb(60, 60, 65) : Color.FromArgb(223, 223, 228); } }
-  private Color Text { get { return Dark ? Color.FromArgb(245, 245, 247) : Color.FromArgb(29, 29, 31); } }
-  private Color Muted { get { return Dark ? Color.FromArgb(142, 142, 147) : Color.FromArgb(110, 110, 115); } }
-  private Color IconMuted { get { return Dark ? Color.FromArgb(142, 142, 147) : Color.FromArgb(134, 134, 139); } }
-  private Color Faint { get { return Dark ? Color.FromArgb(99, 99, 102) : Color.FromArgb(174, 174, 178); } }
-  private Color Hover { get { return Dark ? Color.FromArgb(46, 46, 50) : Color.FromArgb(238, 238, 242); } }
-  private Color Divider { get { return Dark ? Color.FromArgb(52, 52, 56) : Color.FromArgb(232, 232, 237); } }
-  private Color GoodDot { get { return Dark ? Color.FromArgb(48, 209, 88) : Color.FromArgb(52, 199, 89); } }
-  private Color GoodText { get { return Dark ? Color.FromArgb(48, 209, 88) : Color.FromArgb(31, 122, 56); } }
-  private Color WarnDot { get { return Dark ? Color.FromArgb(255, 159, 10) : Color.FromArgb(255, 149, 0); } }
-  private Color WarnText { get { return Dark ? Color.FromArgb(255, 159, 10) : Color.FromArgb(166, 82, 0); } }
+  private Color Pane { get { return Dark ? Color.FromArgb(30, 30, 33) : Color.FromArgb(255, 255, 255); } }
+  private Color Border { get { return Dark ? Color.FromArgb(54, 54, 59) : Color.FromArgb(228, 228, 232); } }
+  private Color Text { get { return Dark ? Color.FromArgb(242, 242, 245) : Color.FromArgb(24, 24, 27); } }
+  private Color Muted { get { return Dark ? Color.FromArgb(142, 142, 149) : Color.FromArgb(113, 113, 122); } }
+  private Color IconMuted { get { return Dark ? Color.FromArgb(156, 156, 164) : Color.FromArgb(113, 113, 122); } }
+  private Color Faint { get { return Dark ? Color.FromArgb(92, 92, 98) : Color.FromArgb(161, 161, 170); } }
+  private Color HoverBase { get { return Dark ? Color.FromArgb(52, 52, 58) : Color.FromArgb(238, 238, 242); } }
+  private Color Divider { get { return Dark ? Color.FromArgb(46, 46, 51) : Color.FromArgb(236, 236, 240); } }
+  private Color GoodDot { get { return Dark ? Color.FromArgb(48, 209, 88) : Color.FromArgb(34, 197, 94); } }
+  private Color GoodText { get { return Dark ? Color.FromArgb(74, 222, 128) : Color.FromArgb(22, 163, 74); } }
+  private Color WarnDot { get { return Dark ? Color.FromArgb(251, 191, 36) : Color.FromArgb(245, 158, 11); } }
+  private Color WarnText { get { return Dark ? Color.FromArgb(251, 191, 36) : Color.FromArgb(217, 119, 6); } }
+
+  private WbMenuAnim EnsureAnim(ToolStrip strip) {
+    if (strip == null) return null;
+    WbMenuAnim st;
+    if (anims.TryGetValue(strip, out st)) return st;
+    st = new WbMenuAnim();
+    st.Timer = new Timer();
+    st.Timer.Interval = 15;
+    st.Timer.Tick += delegate(object s, EventArgs e) { StepAnim(strip, st); };
+    strip.MouseLeave += delegate(object s, EventArgs e) {
+      st.TargetA = 0f;
+      if (!st.Timer.Enabled) st.Timer.Start();
+    };
+    strip.MouseMove += delegate(object s, MouseEventArgs e) {
+      ToolStripItem hit = strip.GetItemAt(e.Location);
+      if (hit == null || hit is ToolStripSeparator || !hit.Enabled || hit.Name == "wbHeader") {
+        if (st.TargetA > 0f) {
+          st.TargetA = 0f;
+          if (!st.Timer.Enabled) st.Timer.Start();
+        }
+      }
+    };
+    strip.VisibleChanged += delegate(object s, EventArgs e) {
+      if (!strip.Visible) {
+        st.CurA = 0f; st.TargetA = 0f; st.HasPos = false; st.FadingIn = false;
+        st.Timer.Stop();
+      }
+    };
+    anims[strip] = st;
+    return st;
+  }
+
+  public void BeginReveal(ToolStripDropDown strip) {
+    if (strip == null) return;
+    WbMenuAnim st = EnsureAnim(strip);
+    st.CurA = 0f; st.TargetA = 0f; st.HasPos = false;
+    try {
+      strip.AllowTransparency = true;
+      strip.Opacity = 0.08;
+      st.OpenStarted = DateTime.Now;
+      st.FadingIn = true;
+      if (!st.Timer.Enabled) st.Timer.Start();
+    } catch {
+      st.FadingIn = false;
+    }
+  }
+
+  private void StepAnim(ToolStrip strip, WbMenuAnim st) {
+    bool dirty = false;
+    if (st.FadingIn && strip is ToolStripDropDown) {
+      ToolStripDropDown dd = (ToolStripDropDown)strip;
+      double elapsed = (DateTime.Now - st.OpenStarted).TotalMilliseconds;
+      const double dur = 115.0;
+      if (elapsed >= dur) {
+        try { dd.Opacity = 1.0; } catch { }
+        st.FadingIn = false;
+      } else {
+        double t = elapsed / dur;
+        double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+        try { dd.Opacity = 0.08 + 0.92 * ease; } catch { st.FadingIn = false; }
+      }
+    }
+    if (st.HasPos) {
+      float dy = st.TargetY - st.CurY;
+      float dh = st.TargetH - st.CurH;
+      float da = st.TargetA - st.CurA;
+      if (Math.Abs(dy) > 0.35f || Math.Abs(dh) > 0.35f || Math.Abs(da) > 0.02f) {
+        st.CurY += dy * 0.38f;
+        st.CurH += dh * 0.38f;
+        st.CurA += da * 0.34f;
+        dirty = true;
+      } else {
+        st.CurY = st.TargetY;
+        st.CurH = st.TargetH;
+        st.CurA = st.TargetA;
+        if (st.CurA <= 0.01f) st.HasPos = false;
+        dirty = true;
+      }
+    }
+    if (dirty && !strip.IsDisposed && strip.Visible) {
+      strip.Invalidate();
+    }
+    bool hoverDone = !st.HasPos || (Math.Abs(st.TargetY - st.CurY) < 0.35f && Math.Abs(st.TargetH - st.CurH) < 0.35f && Math.Abs(st.TargetA - st.CurA) < 0.02f);
+    if (!st.FadingIn && hoverDone) {
+      st.Timer.Stop();
+    }
+  }
+
+  private static StringFormat MakeFmt(StringAlignment align) {
+    StringFormat sf = new StringFormat(StringFormatFlags.NoWrap);
+    sf.Alignment = align;
+    sf.LineAlignment = StringAlignment.Center;
+    sf.Trimming = StringTrimming.EllipsisCharacter;
+    return sf;
+  }
 
   protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) {
     Graphics g = e.Graphics;
     g.SmoothingMode = SmoothingMode.AntiAlias;
     float s = WbDraw.Scale(g);
-    RectangleF r = new RectangleF(0, 0, e.ToolStrip.Width, e.ToolStrip.Height);
-    using (GraphicsPath p = WbDraw.Round(r, 10f * s)) {
-      using (SolidBrush b = new SolidBrush(Pane)) g.FillPath(b, p);
+    using (SolidBrush bg = new SolidBrush(Pane)) {
+      if (Win11Rounded) {
+        g.FillRectangle(bg, 0, 0, e.ToolStrip.Width, e.ToolStrip.Height);
+      } else {
+        RectangleF r = new RectangleF(0, 0, e.ToolStrip.Width, e.ToolStrip.Height);
+        using (GraphicsPath p = WbDraw.Round(r, 9f * s)) g.FillPath(bg, p);
+      }
+    }
+    WbMenuAnim st = EnsureAnim(e.ToolStrip);
+    if (st != null && st.HasPos && st.CurA > 0.02f) {
+      int alpha = Math.Max(0, Math.Min(255, (int)(255f * st.CurA)));
+      Color c = Color.FromArgb(alpha, HoverBase.R, HoverBase.G, HoverBase.B);
+      RectangleF hr = new RectangleF(6f * s, st.CurY, e.ToolStrip.Width - 12f * s, Math.Max(4f, st.CurH));
+      using (GraphicsPath p = WbDraw.Round(hr, 6f * s))
+      using (SolidBrush hb = new SolidBrush(c)) {
+        g.FillPath(hb, p);
+      }
     }
   }
   protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) {
     Graphics g = e.Graphics;
     g.SmoothingMode = SmoothingMode.AntiAlias;
     float s = WbDraw.Scale(g);
-    RectangleF r = new RectangleF(0.5f, 0.5f, e.ToolStrip.Width - 1f, e.ToolStrip.Height - 1f);
-    using (GraphicsPath p = WbDraw.Round(r, 10f * s)) {
+    float rad = (Win11Rounded ? 8f : 9f) * s;
+    RectangleF r = new RectangleF(0.5f, 0.5f, e.ToolStrip.Width - 1.5f, e.ToolStrip.Height - 1.5f);
+    using (GraphicsPath p = WbDraw.Round(r, rad)) {
       using (Pen pen = new Pen(Border, 1f)) g.DrawPath(pen, p);
     }
   }
   protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
-    if (e.Item.Name == "wbHeader") return;
-    if (e.Item.Selected && e.Item.Enabled) {
-      Graphics g = e.Graphics;
-      g.SmoothingMode = SmoothingMode.AntiAlias;
-      float s = WbDraw.Scale(g);
-      RectangleF r = new RectangleF(4f * s, 2f * s, e.Item.Width - 8f * s, e.Item.Height - 4f * s);
-      using (GraphicsPath p = WbDraw.Round(r, 7f * s)) {
-        using (SolidBrush b = new SolidBrush(Hover)) g.FillPath(b, p);
+    if (e.Item.Name == "wbHeader" || !e.Item.Enabled) return;
+    WbMenuAnim st = EnsureAnim(e.ToolStrip);
+    if (e.Item.Selected && st != null) {
+      float s = WbDraw.Scale(e.Graphics);
+      float ty = e.Item.Bounds.Y + 2f * s;
+      float th = e.Item.Height - 4f * s;
+      if (!st.HasPos || st.CurA <= 0.02f) {
+        st.CurY = ty; st.CurH = th; st.CurA = 0.25f;
+        st.HasPos = true;
+      }
+      if (Math.Abs(st.TargetY - ty) > 0.35f || Math.Abs(st.TargetH - th) > 0.35f || st.TargetA < 0.99f) {
+        st.TargetY = ty; st.TargetH = th; st.TargetA = 1f;
+        if (!st.Timer.Enabled) st.Timer.Start();
       }
     }
   }
@@ -189,7 +333,7 @@ public class WbRoundedRenderer : ToolStripProfessionalRenderer {
     Rectangle r = e.Item.Bounds;
     using (Pen pen = new Pen(Divider, 1f)) {
       if (e.Vertical) g.DrawLine(pen, r.X + r.Width / 2f, r.Y + 4f * s, r.X + r.Width / 2f, r.Bottom - 4f * s);
-      else g.DrawLine(pen, r.X + 12f * s, r.Y + r.Height / 2f, r.Right - 12f * s, r.Y + r.Height / 2f);
+      else g.DrawLine(pen, 14f * s, r.Y + r.Height / 2f, e.ToolStrip.Width - 14f * s, r.Y + r.Height / 2f);
     }
   }
   protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
@@ -197,74 +341,86 @@ public class WbRoundedRenderer : ToolStripProfessionalRenderer {
     Graphics g = e.Graphics;
     g.SmoothingMode = SmoothingMode.AntiAlias;
     float s = WbDraw.Scale(g);
-    Rectangle r = e.ArrowRectangle;
-    using (Pen pen = new Pen(Muted, 1.4f * s)) {
+    using (Pen pen = new Pen(Faint, 1.25f * s)) {
       pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
-      float cx = r.X + r.Width * 0.5f;
-      float cy = r.Y + r.Height * 0.5f;
+      float cx = e.Item.Width - 17f * s;
+      float cy = e.Item.Height * 0.5f;
       g.DrawLines(pen, new PointF[] {
-        new PointF(cx - 2.2f * s, cy - 4.2f * s),
-        new PointF(cx + 2.0f * s, cy),
-        new PointF(cx - 2.2f * s, cy + 4.2f * s),
+        new PointF(cx - 2.0f * s, cy - 3.6f * s),
+        new PointF(cx + 1.8f * s, cy),
+        new PointF(cx - 2.0f * s, cy + 3.6f * s),
       });
     }
   }
   protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
     Graphics g = e.Graphics;
+    g.SmoothingMode = SmoothingMode.HighQuality;
+    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
     ToolStripItem item = e.Item;
     WbMenuItemTag tag = item.Tag as WbMenuItemTag;
     float s = WbDraw.Scale(g);
     if (item.Name == "wbHeader") {
       string state = tag != null ? (tag.Icon ?? "") : "";
       Color dot = state == "ok" ? GoodDot : (state == "warn" ? WarnDot : Faint);
-      float dotSize = 6f * s;
+      float dotSize = 6.5f * s;
+      float dotCx = 19f * s;
+      float dotCy = 18.5f * s;
       using (SolidBrush b = new SolidBrush(dot)) {
-        g.FillEllipse(b, 14f * s, 17f * s - dotSize / 2f, dotSize, dotSize);
+        g.FillEllipse(b, dotCx - dotSize / 2f, dotCy - dotSize / 2f, dotSize, dotSize);
       }
-      float tx = 27f * s;
-      TextRenderer.DrawText(g, "WorkBuddy 本地 API 桥", titleFont,
-        new Rectangle((int)tx, (int)(8f * s), item.Width - (int)tx - (int)(12f * s), (int)(18f * s)), Text,
-        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-      if (tag != null && !string.IsNullOrEmpty(tag.Hint)) {
-        TextRenderer.DrawText(g, tag.Hint, subFont,
-          new Rectangle((int)tx, (int)(25f * s), item.Width - (int)tx - (int)(12f * s), (int)(16f * s)), Muted,
-          TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+      float tx = 31f * s;
+      float tw = Math.Max(40f, item.Width - tx - 14f * s);
+      using (StringFormat lf = MakeFmt(StringAlignment.Near))
+      using (SolidBrush tb = new SolidBrush(Text))
+      using (SolidBrush mb = new SolidBrush(Muted)) {
+        g.DrawString("WorkBuddy Bridge", titleFont, tb, new RectangleF(tx, 7f * s, tw, 21f * s), lf);
+        if (tag != null && !string.IsNullOrEmpty(tag.Hint)) {
+          g.DrawString(tag.Hint, subFont, mb, new RectangleF(tx, 27f * s, tw, 17f * s), lf);
+        }
       }
       return;
     }
     string icon = tag != null ? (tag.Icon ?? "") : "";
     string hint = tag != null ? (tag.Hint ?? "") : "";
-    float textX = icon.Length > 0 ? 35f * s : 14f * s;
-    if (icon.Length > 0) {
+    float iconX = 16f * s;
+    float textX = 39f * s;
+    if (icon == "dot-ok" || icon == "dot-warn" || icon == "dot-off") {
+      Color dc = icon == "dot-ok" ? GoodDot : (icon == "dot-warn" ? WarnDot : Faint);
+      float ds = 6f * s;
+      float dcx = iconX + 7.5f * s;
+      float dcy = item.Height * 0.5f;
+      using (SolidBrush b = new SolidBrush(dc)) {
+        g.FillEllipse(b, dcx - ds / 2f, dcy - ds / 2f, ds, ds);
+      }
+    } else if (icon.Length > 0) {
       Color ic = item.Selected && item.Enabled ? Text : (item.Enabled ? IconMuted : Faint);
-      DrawIcon(g, icon, 12f * s, (item.Height - 16f * s) / 2f, 16f * s, ic);
+      DrawIcon(g, icon, iconX, (item.Height - 15f * s) / 2f, 15f * s, ic);
+    } else {
+      textX = 16f * s;
     }
     bool hasSub = (item is ToolStripDropDownItem) && ((ToolStripDropDownItem)item).HasDropDownItems;
-    float rightEdge = item.Width - 12f * s - (hasSub ? 14f * s : 0f);
+    float rightEdge = item.Width - 16f * s - (hasSub ? 14f * s : 0f);
     float hintReserve = 0f;
     if (hint.Length > 0) {
-      Size hs = TextRenderer.MeasureText(g, hint, hintFont, new Size(1000, item.Height), TextFormatFlags.NoPrefix);
-      float hw = Math.Min(hs.Width, 130f * s);
-      bool positive = hint.StartsWith("运行中") || hint.StartsWith("已开启");
-      bool warn = hint.StartsWith("部分");
-      float dotReserve = (positive || warn) ? 9f * s : 0f;
-      hintReserve = hw + dotReserve + 4f * s;
-      float hx = rightEdge - hw;
-      if (positive || warn) {
-        float d = 5f * s;
-        using (SolidBrush b = new SolidBrush(warn ? WarnDot : GoodDot)) {
-          g.FillEllipse(b, hx - 4f * s - d, item.Height / 2f - d / 2f, d, d);
+      using (StringFormat rf = MakeFmt(StringAlignment.Far)) {
+        SizeF hs = g.MeasureString(hint, hintFont, 300, rf);
+        float hw = Math.Min(hs.Width + 4f * s, 140f * s);
+        bool isSubDotRow = (icon == "dot-ok" || icon == "dot-warn" || icon == "dot-off");
+        bool positive = isSubDotRow && hint.StartsWith("运行中");
+        bool warn = !isSubDotRow && hint.StartsWith("部分");
+        hintReserve = hw + 6f * s;
+        float hx = rightEdge - hw;
+        Color hc = positive ? GoodText : (warn ? WarnText : Muted);
+        using (SolidBrush hb = new SolidBrush(hc)) {
+          g.DrawString(hint, hintFont, hb, new RectangleF(hx, 0f, hw, item.Height), rf);
         }
       }
-      TextRenderer.DrawText(g, hint, hintFont,
-        new Rectangle((int)hx, 0, (int)hw + 1, item.Height), positive ? GoodText : (warn ? WarnText : Muted),
-        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
     }
-    float textWidth = rightEdge - textX - hintReserve - (hintReserve > 0f ? 6f * s : 0f);
-    TextRenderer.DrawText(g, item.Text, item.Font,
-      new Rectangle((int)textX, 0, Math.Max(12, (int)textWidth), item.Height),
-      item.Enabled ? Text : Muted,
-      TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    float textWidth = rightEdge - textX - hintReserve;
+    using (StringFormat lf = MakeFmt(StringAlignment.Near))
+    using (SolidBrush tb = new SolidBrush(item.Enabled ? Text : Muted)) {
+      g.DrawString(item.Text, itemFont, tb, new RectangleF(textX, 0f, Math.Max(12f, textWidth), item.Height), lf);
+    }
   }
   public static void DrawIcon(Graphics g, string name, float x, float y, float size, Color color) {
     GraphicsState st = g.Save();
@@ -272,7 +428,7 @@ public class WbRoundedRenderer : ToolStripProfessionalRenderer {
     g.TranslateTransform(x, y);
     float k = size / 16f;
     g.ScaleTransform(k, k);
-    using (Pen pen = new Pen(color, 1.35f)) {
+    using (Pen pen = new Pen(color, 1.25f)) {
       pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
       switch (name) {
         case "console":
@@ -455,15 +611,21 @@ public class WbToastForm : Form {
       g.FillEllipse(b, 16f * s, 18f * s - dot / 2f, dot, dot);
     }
     float tx = 30f * s;
-    using (Font ft = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold)) {
-      TextRenderer.DrawText(g, mTitle, ft,
-        new Rectangle((int)tx, (int)(9f * s), Width - (int)tx - (int)(14f * s), (int)(20f * s)), mFg,
-        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    using (Font ft = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular))
+    using (SolidBrush tb = new SolidBrush(mFg)) {
+      StringFormat sf = new StringFormat(StringFormatFlags.NoWrap);
+      sf.LineAlignment = StringAlignment.Center;
+      sf.Trimming = StringTrimming.EllipsisCharacter;
+      g.DrawString(mTitle, ft, tb, new RectangleF(tx, 9f * s, Width - tx - 14f * s, 20f * s), sf);
+      sf.Dispose();
     }
-    using (Font fb = new Font("Microsoft YaHei UI", 8.25f)) {
-      TextRenderer.DrawText(g, mText, fb,
-        new Rectangle((int)tx, (int)(31f * s), Width - (int)tx - (int)(14f * s), (int)(32f * s)), mMuted,
-        TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+    using (Font fb = new Font("Microsoft YaHei UI", 8.0f, FontStyle.Regular))
+    using (SolidBrush mb = new SolidBrush(mMuted)) {
+      StringFormat sf = new StringFormat();
+      sf.Trimming = StringTrimming.EllipsisCharacter;
+      g.DrawString(mText, fb, mb, new RectangleF(tx, 31f * s, Width - tx - 14f * s, 32f * s), sf);
+      sf.Dispose();
     }
   }
 }
@@ -1121,7 +1283,7 @@ function Handle-ServiceResult {
   param([string]$action, [string]$out, [string]$err)
   $info = $null
   if ($out) { try { $info = $out | ConvertFrom-Json } catch { $info = $null } }
-  Update-StatusItems
+  if ($script:wpfVisible) { Update-WpfStatus }
   if ($info -and $info.ok) {
     $title = '服务已启动'
     if ($action -eq 'stop') { $title = '服务已停止' }
@@ -1164,138 +1326,511 @@ function Test-AutoStartEnabled {
   } catch { return $false }
 }
 
-# ---------------- tray icon + context menu (console-matched aesthetic) ----------------
-# 尺寸统一用 DIP，再按屏幕 DPI 换算成像素：自绘渲染器按 DPI 缩放，字体按 pt 缩放，
-# 菜单宽高 / Padding 必须同步缩放，否则高 DPI 下图标、文字和右侧提示会错位或被裁掉。
+# ---------------- tray icon + DirectWrite WPF animated menu ----------------
 $script:uiScale = [WbDraw]::ScreenScale()
-function Get-MenuPx([double]$Dip) { return [int][Math]::Round($Dip * $script:uiScale) }
-$script:menuRenderer = New-Object WbRoundedRenderer
-$menu = New-Object System.Windows.Forms.ContextMenuStrip
-$menu.Renderer = $script:menuRenderer
-$menu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-$menu.ShowImageMargin = $false
-$menu.ShowCheckMargin = $false
-$script:menuPad = Get-MenuPx 4
-$menu.Padding = New-Object System.Windows.Forms.Padding(0, $script:menuPad, 0, $script:menuPad)
-$script:menuMinW = Get-MenuPx 252
-$menu.MinimumSize = New-Object System.Drawing.Size($script:menuMinW, 0)
-$menu.DropShadowEnabled = $true
-$script:rgnApplied = $false
-$script:subRgnApplied = $false
-
-function New-MenuItem {
-  param(
-    [System.Windows.Forms.ToolStripDropDownMenu]$Owner,
-    [string]$Text,
-    [string]$Icon = '',
-    [string]$Hint = '',
-    [int]$Width = 252,
-    [int]$Height = 32
-  )
-  $it = New-Object System.Windows.Forms.ToolStripMenuItem($Text)
-  $it.AutoSize = $false
-  $it.Width = (Get-MenuPx $Width)
-  $it.Height = (Get-MenuPx $Height)
-  $it.Padding = New-Object System.Windows.Forms.Padding(0)
-  $it.Tag = New-Object WbMenuItemTag($Icon, $Hint)
-  $Owner.Items.Add($it) | Out-Null
-  return $it
+function New-Ease([double]$power = 3.0, [bool]$out = $true) {
+  $e = New-Object System.Windows.Media.Animation.CubicEase
+  $e.EasingMode = if ($out) { [System.Windows.Media.Animation.EasingMode]::EaseOut } else { [System.Windows.Media.Animation.EasingMode]::EaseIn }
+  return $e
 }
-function Add-MenuSeparator([System.Windows.Forms.ToolStripDropDownMenu]$Owner, [int]$Width = 252) {
-  $sep = New-Object System.Windows.Forms.ToolStripSeparator
-  $sep.AutoSize = $false
-  $sep.Width = (Get-MenuPx $Width)
-  $sep.Height = (Get-MenuPx 7)
-  $Owner.Items.Add($sep) | Out-Null
-  return $sep
-}
-function Set-MenuPaddingIfPossible($strip, [int]$Width = 232) {
-  try {
-    $strip.Padding = New-Object System.Windows.Forms.Padding(0, $script:menuPad, 0, $script:menuPad)
-    $minW = Get-MenuPx $Width
-    $strip.MinimumSize = New-Object System.Drawing.Size($minW, 0)
-    $strip.ShowImageMargin = $false
-    $strip.ShowCheckMargin = $false
-    $strip.Font = $menu.Font
-    $strip.Renderer = $script:menuRenderer
-  } catch { }
+function New-Brush([string]$hex) {
+  return [System.Windows.Media.BrushConverter]::new().ConvertFromString($hex)
 }
 
-# 顶部标题（状态点 + 名称 + 副标题服务摘要）—— 与对应控制台卡片一致的中性配色。
-$script:itemHeader = New-MenuItem $menu 'WorkBuddy 本地 API 桥' '' '正在检查服务…' 252 48
-$script:itemHeader.Name = 'wbHeader'
-$script:itemHeader.Enabled = $false
+$trayXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ShowInTaskbar="False" Topmost="True" ResizeMode="NoResize"
+        SizeToContent="Height" Width="346"
+        SnapsToDevicePixels="True" UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType">
+  <Grid Name="Root" Background="Transparent" Width="346">
+    <Border Name="Card" Margin="14" CornerRadius="12" BorderThickness="1" Opacity="0" RenderTransformOrigin="0.5,0.85">
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.24" Color="#000000"/>
+      </Border.Effect>
+      <Border.RenderTransform>
+        <TransformGroup>
+          <ScaleTransform x:Name="CardScale" ScaleX="0.96" ScaleY="0.96"/>
+          <TranslateTransform x:Name="CardTrans" Y="8"/>
+        </TransformGroup>
+      </Border.RenderTransform>
+      <StackPanel Margin="0,12,0,12">
+        <!-- 顶部极简状态头 -->
+        <Grid Margin="22,6,22,12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Ellipse Name="HeaderDot" Width="7" Height="7" VerticalAlignment="Top" Margin="0,6,11,0"/>
+          <StackPanel Grid.Column="1">
+            <TextBlock Name="HeaderTitle" Text="WorkBuddy Bridge" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13.5" FontWeight="SemiBold"/>
+            <TextBlock Name="HeaderSub" Text="正在检查服务…" FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="11.5" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+        </Grid>
 
-$itemOpen = New-MenuItem $menu '打开控制台' 'console'
-$itemOpen.add_Click({ Show-Console })
-$itemLog = New-MenuItem $menu '查看实时日志' 'log'
-$itemLog.add_Click({ Show-Log })
-$itemUpdate = New-MenuItem $menu '检测更新' 'update'
-$itemUpdate.add_Click({ Check-Updates })
+        <Border Name="Div0" Height="1" Margin="0,2,0,8"/>
 
-[void](Add-MenuSeparator $menu)
+        <!-- 菜单主体（带底层 60fps 滑动高亮胶囊 HoverPill） -->
+        <Grid Name="ItemsArea">
+          <Canvas IsHitTestVisible="False">
+            <Border Name="HoverPill" Width="298" Height="38" CornerRadius="8" Opacity="0" Canvas.Left="10">
+              <Border.RenderTransform>
+                <TranslateTransform x:Name="PillTrans" Y="0"/>
+              </Border.RenderTransform>
+            </Border>
+          </Canvas>
+          <StackPanel Name="ItemsStack">
+            <Border Name="RowOpen" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Path Data="M2,3 H14 V11 H2 Z M8,11 V14 M5,14 H11" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="0,1,0,0"/>
+                <TextBlock Grid.Column="1" Text="打开控制台" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
 
-# 服务状态：父项右侧 hint 显示整体状态；子菜单展示控制台 / 桥详情与启停操作。
-$script:itemStatus = New-MenuItem $menu '服务状态' 'server' '检查中…'
-$sub = $script:itemStatus.DropDown
-Set-MenuPaddingIfPossible $sub 232
-$script:itemConsole = New-MenuItem $sub '控制台服务' '' '检查中…' 232 28
-$script:itemConsole.Enabled = $false
-$script:itemBridge = New-MenuItem $sub 'API 桥' '' '检查中…' 232 28
-$script:itemBridge.Enabled = $false
-[void](Add-MenuSeparator $sub 232)
+            <Border Name="RowLog" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Path Data="M3,2 H13 V14 H3 Z M6,6 H10 M6,9 H10 M6,12 H8" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="查看实时日志" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
 
-$itemStart2 = New-MenuItem $sub '启动服务' 'play' '' 232 30
-$itemStart2.add_Click({
-  Show-Toast '正在启动服务' '正在启动控制台与 API 桥…'
-  Start-NodeAsync @($Actions, 'start-services') { param($o, $e) Handle-ServiceResult 'start' $o $e } 45000
-})
-$itemRestart2 = New-MenuItem $sub '重启服务' 'restart' '' 232 30
-$itemRestart2.add_Click({
-  Show-Toast '正在重启服务' '正在重启控制台与 API 桥…'
-  Start-NodeAsync @($Actions, 'restart-services') { param($o, $e) Handle-ServiceResult 'restart' $o $e } 45000
-})
-$itemStop2 = New-MenuItem $sub '停止服务' 'stop' '' 232 30
-$itemStop2.add_Click({
-  Show-Toast '正在停止服务' '正在停止控制台与 API 桥…'
-  Start-NodeAsync @($Actions, 'stop-services') { param($o, $e) Handle-ServiceResult 'stop' $o $e } 30000
-})
+            <Border Name="RowUpdate" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Path Data="M8,2 V10 M5,7 L8,10 L11,7 M3,11 V13 H13 V11" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="检测更新" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
 
-function Update-StatusItems {
+            <Border Name="Div1" Height="1" Margin="0,7,0,7"/>
+
+            <Border Name="RowStatus" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="18"/></Grid.ColumnDefinitions>
+                <Path Data="M2,3 H14 V7 H2 Z M2,9 H14 V13 H2 Z" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="服务状态" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+                <TextBlock Name="StatusHint" Grid.Column="2" Text="检查中…" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+                <Path Name="StatusChevron" Grid.Column="3" Data="M6,4 L10,8 L6,12" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" HorizontalAlignment="Right" RenderTransformOrigin="0.5,0.5">
+                  <Path.RenderTransform><RotateTransform Angle="0"/></Path.RenderTransform>
+                </Path>
+              </Grid>
+            </Border>
+
+            <!-- 展开式服务状态与启停抽屉（带平滑 ScaleY + Opacity 动画） -->
+            <Border Name="StatusDrawer" Margin="14,4,14,4" CornerRadius="9" BorderThickness="1" Visibility="Collapsed" Opacity="0">
+              <Border.LayoutTransform><ScaleTransform ScaleY="0"/></Border.LayoutTransform>
+              <StackPanel Margin="12,10,12,10">
+                <Grid Margin="0,0,0,7">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Ellipse Name="ConsoleDot" Width="6" Height="6" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                  <TextBlock Name="ConsoleLbl" Grid.Column="1" Text="控制台服务" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+                  <TextBlock Name="ConsoleHint" Grid.Column="2" Text="—" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="11.5" VerticalAlignment="Center"/>
+                </Grid>
+                <Grid Margin="0,0,0,10">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Ellipse Name="BridgeDot" Width="6" Height="6" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                  <TextBlock Name="BridgeLbl" Grid.Column="1" Text="API 桥" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+                  <TextBlock Name="BridgeHint" Grid.Column="2" Text="—" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="11.5" VerticalAlignment="Center"/>
+                </Grid>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Border Name="BtnStartSrv" Grid.Column="0" CornerRadius="6" Height="28" BorderThickness="1" Cursor="Hand">
+                    <TextBlock Text="启动" FontFamily="Microsoft YaHei UI" FontSize="11.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <Border Name="BtnRestartSrv" Grid.Column="2" CornerRadius="6" Height="28" BorderThickness="1" Cursor="Hand">
+                    <TextBlock Text="重启" FontFamily="Microsoft YaHei UI" FontSize="11.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                  <Border Name="BtnStopSrv" Grid.Column="4" CornerRadius="6" Height="28" BorderThickness="1" Cursor="Hand">
+                    <TextBlock Text="停止" FontFamily="Microsoft YaHei UI" FontSize="11.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  </Border>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <Border Name="Div2" Height="1" Margin="0,7,0,7"/>
+
+            <Border Name="RowAutoStart" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Path Data="M5,4 A5,5 0 1,0 11,4 M8,2 V7" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="开机自动启动" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+                <TextBlock Name="AutoStartHint" Grid.Column="2" Text="未开启" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+
+            <Border Name="RowRefresh" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Path Data="M13,8 A5,5 0 1,1 11.5,4.5 M13,3 V6 H10" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="刷新状态" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+
+            <Border Name="Div3" Height="1" Margin="0,7,0,7"/>
+
+            <Border Name="RowExit" Tag="action" Margin="10,1" CornerRadius="8" Height="38" Background="Transparent" Cursor="Hand">
+              <Grid Margin="12,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <Path Data="M6,2 H3 V14 H6 M8,8 H14 M11,5 L14,8 L11,11" Stretch="None" StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                <TextBlock Grid.Column="1" Text="退出托盘" FontFamily="Microsoft YaHei UI" FontSize="13" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="2" Text="后台保留服务" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+          </StackPanel>
+        </Grid>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+$script:wpfWin = [System.Windows.Markup.XamlReader]::Parse($trayXaml)
+[System.Windows.Forms.Integration.ElementHost]::EnableModelessKeyboardInterop($script:wpfWin) | Out-Null
+$script:wpfHelper = New-Object System.Windows.Interop.WindowInteropHelper($script:wpfWin)
+[void]$script:wpfHelper.EnsureHandle()
+$script:wpfExiting = $false
+$script:wpfVisible = $false
+$script:wpfAnimGen = 0
+$script:drawerAnimGen = 0
+$script:drawerExpanded = $false
+
+function Get-UiElem([string]$name) { return $script:wpfWin.FindName($name) }
+$script:uiRoot       = Get-UiElem 'Root'
+$script:uiCard       = Get-UiElem 'Card'
+$script:uiCardScale  = Get-UiElem 'CardScale'
+$script:uiCardTrans  = Get-UiElem 'CardTrans'
+$script:uiHeaderDot  = Get-UiElem 'HeaderDot'
+$script:uiHeaderT    = Get-UiElem 'HeaderTitle'
+$script:uiHeaderSub  = Get-UiElem 'HeaderSub'
+$script:uiItemsArea  = Get-UiElem 'ItemsArea'
+$script:uiItemsStack = Get-UiElem 'ItemsStack'
+$script:uiHoverPill  = Get-UiElem 'HoverPill'
+$script:uiPillTrans  = Get-UiElem 'PillTrans'
+$script:uiStatusHint = Get-UiElem 'StatusHint'
+$script:uiStatusChev = Get-UiElem 'StatusChevron'
+$script:uiDrawer     = Get-UiElem 'StatusDrawer'
+$script:uiConsoleDot = Get-UiElem 'ConsoleDot'
+$script:uiConsoleLbl = Get-UiElem 'ConsoleLbl'
+$script:uiConsoleH   = Get-UiElem 'ConsoleHint'
+$script:uiBridgeDot  = Get-UiElem 'BridgeDot'
+$script:uiBridgeLbl  = Get-UiElem 'BridgeLbl'
+$script:uiBridgeH    = Get-UiElem 'BridgeHint'
+$script:uiAutoHint   = Get-UiElem 'AutoStartHint'
+
+$script:actionRows = @(
+  (Get-UiElem 'RowOpen'), (Get-UiElem 'RowLog'), (Get-UiElem 'RowUpdate'),
+  (Get-UiElem 'RowStatus'), (Get-UiElem 'RowAutoStart'), (Get-UiElem 'RowRefresh'), (Get-UiElem 'RowExit')
+)
+$script:drawerBtns = @((Get-UiElem 'BtnStartSrv'), (Get-UiElem 'BtnRestartSrv'), (Get-UiElem 'BtnStopSrv'))
+
+function Apply-WpfTheme([bool]$dark) {
+  $cardBg   = New-Brush $(if ($dark) { '#FC1E1E22' } else { '#FEFFFFFF' })
+  $cardBdr  = New-Brush $(if ($dark) { '#2AFFFFFF' } else { '#1A000000' })
+  $fg       = New-Brush $(if ($dark) { '#F4F4F6' } else { '#18181B' })
+  $muted    = New-Brush $(if ($dark) { '#9A9AA4' } else { '#71717A' })
+  $iconB    = New-Brush $(if ($dark) { '#A1A1AA' } else { '#71717A' })
+  $div      = New-Brush $(if ($dark) { '#14FFFFFF' } else { '#0E000000' })
+  $pill     = New-Brush $(if ($dark) { '#19FFFFFF' } else { '#0B000000' })
+  $subBg    = New-Brush $(if ($dark) { '#12FFFFFF' } else { '#06000000' })
+  $subBdr   = New-Brush $(if ($dark) { '#1CFFFFFF' } else { '#10000000' })
+  $btnBg    = New-Brush $(if ($dark) { '#16FFFFFF' } else { '#FFFFFFFF' })
+  $btnHover = New-Brush $(if ($dark) { '#26FFFFFF' } else { '#F4F4F6' })
+
+  $script:uiCard.Background = $cardBg
+  $script:uiCard.BorderBrush = $cardBdr
+  $script:uiHeaderT.Foreground = $fg
+  $script:uiHeaderSub.Foreground = $muted
+  $script:uiHoverPill.Background = $pill
+  foreach ($d in @('Div0', 'Div1', 'Div2', 'Div3')) { (Get-UiElem $d).Background = $div }
+  foreach ($r in $script:actionRows) {
+    $grid = $r.Child
+    foreach ($ch in $grid.Children) {
+      if ($ch -is [System.Windows.Shapes.Path]) { $ch.Stroke = $iconB }
+      elseif ($ch -is [System.Windows.Controls.TextBlock]) {
+        if ($ch.Name -in @('StatusHint', 'AutoStartHint') -or $ch.Text -eq '后台保留服务') { $ch.Foreground = $muted }
+        else { $ch.Foreground = $fg }
+      }
+    }
+  }
+  $script:uiStatusChev.Stroke = $muted
+  $script:uiDrawer.Background = $subBg
+  $script:uiDrawer.BorderBrush = $subBdr
+  $script:uiConsoleLbl.Foreground = $fg
+  $script:uiBridgeLbl.Foreground = $fg
+  $script:btnBgNorm = $btnBg; $script:btnBgHover = $btnHover
+  foreach ($b in $script:drawerBtns) {
+    $b.Background = $btnBg; $b.BorderBrush = $subBdr
+    $b.Child.Foreground = $fg
+  }
+}
+
+function Update-AutoStartItem {
+  $dark = Test-SystemDarkTheme
+  $goodTxt = New-Brush $(if ($dark) { '#4ADE80' } else { '#16A34A' })
+  $muted = New-Brush $(if ($dark) { '#9A9AA4' } else { '#71717A' })
+  if (Test-AutoStartEnabled) {
+    $script:uiAutoHint.Text = '已开启'
+    $script:uiAutoHint.Foreground = $goodTxt
+  } else {
+    $script:uiAutoHint.Text = '未开启'
+    $script:uiAutoHint.Foreground = $muted
+  }
+}
+
+function Update-WpfStatus {
+  $dark = Test-SystemDarkTheme
+  Apply-WpfTheme $dark
+  $good = New-Brush $(if ($dark) { '#30D158' } else { '#22C55E' })
+  $goodTxt = New-Brush $(if ($dark) { '#4ADE80' } else { '#16A34A' })
+  $warn = New-Brush $(if ($dark) { '#FBBF24' } else { '#F59E0B' })
+  $off  = New-Brush $(if ($dark) { '#71717A' } else { '#A1A1AA' })
+  $muted = New-Brush $(if ($dark) { '#9A9AA4' } else { '#71717A' })
+
   $srvUp = Test-PortFast $DashboardPort
   $brUp  = Test-PortFast $BridgePort
   $srv = if ($srvUp) { '运行中' } else { '已停止' }
-  $br = if ($brUp) { '运行中' } else { '已停止' }
+  $br  = if ($brUp)  { '运行中' } else { '已停止' }
   $sum = if ($srvUp -and $brUp) { '运行中' } elseif (-not $srvUp -and -not $brUp) { '已停止' } else { '部分停止' }
-  $script:itemHeader.Tag.Icon = if ($srvUp -and $brUp) { 'ok' } elseif ($srvUp -or $brUp) { 'warn' } else { '' }
-  $script:itemHeader.Tag.Hint = "控制台 $srv · API 桥 $br"
-  $script:itemStatus.Tag.Hint = $sum
-  $script:itemConsole.Tag.Hint = if ($srvUp) { "$srv · $DashboardPort" } else { $srv }
-  $script:itemBridge.Tag.Hint = if ($brUp) { "$br · $BridgePort" } else { $br }
+
+  $script:uiHeaderDot.Fill = if ($srvUp -and $brUp) { $good } elseif ($srvUp -or $brUp) { $warn } else { $off }
+  $script:uiHeaderSub.Text = "控制台 $srv · API 桥 $br"
+  $script:uiStatusHint.Text = $sum
+  $script:uiStatusHint.Foreground = if ($srvUp -and $brUp) { $muted } elseif (-not $srvUp -and -not $brUp) { $off } else { $warn }
+
+  $script:uiConsoleDot.Fill = if ($srvUp) { $good } else { $off }
+  $script:uiBridgeDot.Fill  = if ($brUp)  { $good } else { $off }
+  $script:uiConsoleH.Text   = if ($srvUp) { "$srv · :$DashboardPort" } else { $srv }
+  $script:uiBridgeH.Text    = if ($brUp)  { "$br · :$BridgePort" } else { $br }
+  $script:uiConsoleH.Foreground = if ($srvUp) { $goodTxt } else { $muted }
+  $script:uiBridgeH.Foreground  = if ($brUp)  { $goodTxt } else { $muted }
+
+  Update-AutoStartItem
 }
 
-[void](Add-MenuSeparator $menu)
+function Sync-WpfWindowSize {
+  $script:uiDrawer.UpdateLayout()
+  $script:uiRoot.InvalidateMeasure()
+  $script:uiRoot.Measure([System.Windows.Size]::new(346, 2000))
+  $script:wpfWin.ClearValue([System.Windows.Window]::HeightProperty)
+  $script:wpfWin.SizeToContent = [System.Windows.SizeToContent]::Height
+  $script:wpfWin.UpdateLayout()
+  $dh = $script:uiRoot.DesiredSize.Height
+  if ($dh -lt 200) { $dh = 442.0 }
+  return $dh
+}
 
-# 直接显示状态的开关（右侧 hint 已开启 / 未开启）：自绘菜单不画系统勾选标记，
-# 状态放右侧对用户最直观，切换后立即更新并给轻提示。
-function Update-AutoStartItem {
-  if (Test-AutoStartEnabled) {
-    $script:itemAutoStart.Tag.Hint = '已开启'
-  } else {
-    $script:itemAutoStart.Tag.Hint = '未开启'
+function Set-DrawerExpanded([bool]$expand, [bool]$instant = $false) {
+  $script:drawerExpanded = $expand
+  $script:drawerAnimGen += 1
+  $gen = $script:drawerAnimGen
+  $scale = $script:uiDrawer.LayoutTransform
+  $rot   = $script:uiStatusChev.RenderTransform
+
+  if ($instant) {
+    $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+    $script:uiDrawer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    $rot.BeginAnimation([System.Windows.Media.RotateTransform]::AngleProperty, $null)
+    $script:uiDrawer.Visibility = if ($expand) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+    $scale.ScaleY = if ($expand) { 1.0 } else { 0.0 }
+    $script:uiDrawer.Opacity = if ($expand) { 1.0 } else { 0.0 }
+    $rot.Angle = if ($expand) { 90.0 } else { 0.0 }
+    [void](Sync-WpfWindowSize)
+    return
   }
+
+  $dur  = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(165))
+  $ease = New-Ease 3 $true
+
+  if ($expand) {
+    Update-WpfStatus
+    $script:uiDrawer.Visibility = [System.Windows.Visibility]::Visible
+  }
+  $sy = New-Object System.Windows.Media.Animation.DoubleAnimation($(if ($expand) { 1.0 } else { 0.0 }), $dur)
+  $op = New-Object System.Windows.Media.Animation.DoubleAnimation($(if ($expand) { 1.0 } else { 0.0 }), $dur)
+  $ag = New-Object System.Windows.Media.Animation.DoubleAnimation($(if ($expand) { 90.0 } else { 0.0 }), $dur)
+  $sy.EasingFunction = $ease; $op.EasingFunction = $ease; $ag.EasingFunction = $ease
+  if (-not $expand) {
+    $op.Add_Completed({
+      if ($script:drawerAnimGen -eq $gen -and -not $script:drawerExpanded) {
+        $script:uiDrawer.LayoutTransform.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+        $script:uiDrawer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $script:uiDrawer.LayoutTransform.ScaleY = 0.0
+        $script:uiDrawer.Opacity = 0.0
+        $script:uiDrawer.Visibility = [System.Windows.Visibility]::Collapsed
+        $h = Sync-WpfWindowSize
+        if ($script:wpfVisible -and $script:openAbove -and $script:anchorBottom -gt 0) {
+          $curH = if ($script:wpfWin.ActualHeight -gt 0) { $script:wpfWin.ActualHeight } else { $h }
+          $script:wpfWin.Top = [Math]::Max($script:workTopDip, $script:anchorBottom - $curH)
+        }
+      }
+    }.GetNewClosure())
+  }
+  $scale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $sy)
+  $script:uiDrawer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $op)
+  $rot.BeginAnimation([System.Windows.Media.RotateTransform]::AngleProperty, $ag)
 }
-$script:itemAutoStart = New-MenuItem $menu '开机自动启动' 'power' '未开启'
-$script:itemAutoStart.add_Click({
+
+function Move-HoverPill($row) {
+  try {
+    $pt = $row.TransformToAncestor($script:uiItemsArea).Transform([System.Windows.Point]::new(0, 0))
+    $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(125))
+    $ease = New-Ease 3 $true
+    if ($script:uiHoverPill.Opacity -lt 0.08) {
+      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+      $script:uiPillTrans.Y = $pt.Y
+      $script:uiHoverPill.Height = $row.ActualHeight
+      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(95)))
+      $oa.EasingFunction = $ease
+      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+    } else {
+      $ya = New-Object System.Windows.Media.Animation.DoubleAnimation($pt.Y, $dur); $ya.EasingFunction = $ease
+      $ha = New-Object System.Windows.Media.Animation.DoubleAnimation($row.ActualHeight, $dur); $ha.EasingFunction = $ease
+      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $oa.EasingFunction = $ease
+      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $ya)
+      $script:uiHoverPill.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $ha)
+      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+    }
+  } catch { }
+}
+function Hide-HoverPill {
+  $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(110)))
+  $oa.EasingFunction = New-Ease 3 $true
+  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+}
+
+foreach ($r in $script:actionRows) {
+  $rowRef = $r
+  $r.add_MouseEnter({ Move-HoverPill $rowRef }.GetNewClosure())
+}
+$script:uiItemsStack.add_MouseLeave({ Hide-HoverPill })
+$script:uiDrawer.add_MouseEnter({ Hide-HoverPill })
+foreach ($b in $script:drawerBtns) {
+  $btnRef = $b
+  $b.add_MouseEnter({ if ($script:btnBgHover) { $btnRef.Background = $script:btnBgHover } }.GetNewClosure())
+  $b.add_MouseLeave({ if ($script:btnBgNorm)  { $btnRef.Background = $script:btnBgNorm } }.GetNewClosure())
+}
+$script:openAbove = $true
+$script:anchorBottom = 0.0
+$script:wpfWin.add_SizeChanged({
+  param($s, $e)
+  if ($script:wpfVisible -and $script:openAbove -and $script:anchorBottom -gt 0 -and $e.HeightChanged) {
+    $newH = if ($e.NewSize.Height -gt 0) { $e.NewSize.Height } else { $script:wpfWin.ActualHeight }
+    $script:wpfWin.Top = [Math]::Max($script:workTopDip, $script:anchorBottom - $newH)
+  }
+})
+
+function Close-WpfTrayMenu {
+  if (-not $script:wpfVisible) { return }
+  $script:wpfVisible = $false
+  $script:wpfAnimGen += 1
+  $gen = $script:wpfAnimGen
+  $script:wpfWin.IsHitTestVisible = $false
+  $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(95))
+  $ease = New-Ease 2 $false
+  $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, $dur); $oa.EasingFunction = $ease
+  $ya = New-Object System.Windows.Media.Animation.DoubleAnimation(5.0, $dur); $ya.EasingFunction = $ease
+  $oa.Add_Completed({
+    if ($script:wpfAnimGen -eq $gen -and -not $script:wpfVisible) {
+      $script:wpfWin.Hide()
+    }
+  }.GetNewClosure())
+  $script:uiCard.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+  $script:uiCardTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $ya)
+}
+
+function Show-WpfTrayMenu {
+  Set-DrawerExpanded $false $true
+  Update-WpfStatus
+  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+  $script:uiHoverPill.Opacity = 0
+
+  $w = 346.0
+  $h = Sync-WpfWindowSize
+
+  $pos = [System.Windows.Forms.Control]::MousePosition
+  $wa = [System.Windows.Forms.Screen]::FromPoint($pos).WorkingArea
+  $scale = [Math]::Max(1.0, $script:uiScale)
+  $cx = $pos.X / $scale; $cy = $pos.Y / $scale
+  $wLeft = $wa.Left / $scale; $wTop = $wa.Top / $scale
+  $wRight = $wa.Right / $scale; $wBot = $wa.Bottom / $scale
+
+  $openAbove = ($cy + $h - 14) -gt $wBot
+  $left = $cx - ($w * 0.5)
+  $top  = if ($openAbove) { $cy - $h + 10 } else { $cy - 8 }
+  $left = [Math]::Max($wLeft - 6, [Math]::Min($left, $wRight - $w + 6))
+  $top  = [Math]::Max($wTop - 6,  [Math]::Min($top,  $wBot - $h + 6))
+
+  $script:openAbove = $openAbove
+  $script:workTopDip = $wTop - 6
+  $script:anchorBottom = $top + $h
+  $script:wpfAnimGen += 1
+  $script:wpfVisible = $true
+  $script:wpfWin.IsHitTestVisible = $true
+  $script:wpfWin.Left = $left
+  $script:wpfWin.Top  = $top
+  $script:uiCard.RenderTransformOrigin = [System.Windows.Point]::new(0.5, $(if ($openAbove) { 0.92 } else { 0.08 }))
+
+  $script:uiCard.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+  $script:uiCardTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+  $script:uiCardScale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $null)
+  $script:uiCardScale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $null)
+  $script:uiCard.Opacity = 0.0
+  $script:uiCardTrans.Y = $(if ($openAbove) { 10.0 } else { -8.0 })
+  $script:uiCardScale.ScaleX = 0.96
+  $script:uiCardScale.ScaleY = 0.96
+
+  [void][WbTrayWin32]::SetForegroundWindow($script:wpfHelper.Handle)
+  $script:wpfWin.Show()
+  [void]$script:wpfWin.Activate()
+
+  $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(155))
+  $ease = New-Ease 3 $true
+  $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $oa.EasingFunction = $ease
+  $ya = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, $dur); $ya.EasingFunction = $ease
+  $xa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $xa.EasingFunction = $ease
+  $sa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $sa.EasingFunction = $ease
+  $script:uiCard.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+  $script:uiCardTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $ya)
+  $script:uiCardScale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $xa)
+  $script:uiCardScale.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $sa)
+}
+
+$script:wpfWin.add_Deactivated({ Close-WpfTrayMenu })
+$script:wpfWin.add_KeyDown({ if ($_.Key -eq [System.Windows.Input.Key]::Escape) { Close-WpfTrayMenu } })
+$script:wpfWin.add_Closing({
+  if (-not $script:wpfExiting) { $_.Cancel = $true; Close-WpfTrayMenu }
+})
+
+(Get-UiElem 'RowOpen').add_MouseLeftButtonUp({ Close-WpfTrayMenu; Show-Console })
+(Get-UiElem 'RowLog').add_MouseLeftButtonUp({ Close-WpfTrayMenu; Show-Log })
+(Get-UiElem 'RowUpdate').add_MouseLeftButtonUp({ Close-WpfTrayMenu; Check-Updates })
+(Get-UiElem 'RowStatus').add_MouseLeftButtonUp({ Set-DrawerExpanded (-not $script:drawerExpanded) })
+(Get-UiElem 'BtnStartSrv').add_MouseLeftButtonUp({
+  Close-WpfTrayMenu
+  Show-Toast '正在启动服务' '正在启动控制台与 API 桥…'
+  Start-NodeAsync @($Actions, 'start-services') { param($o, $e) Handle-ServiceResult 'start' $o $e } 45000
+})
+(Get-UiElem 'BtnRestartSrv').add_MouseLeftButtonUp({
+  Close-WpfTrayMenu
+  Show-Toast '正在重启服务' '正在重启控制台与 API 桥…'
+  Start-NodeAsync @($Actions, 'restart-services') { param($o, $e) Handle-ServiceResult 'restart' $o $e } 45000
+})
+(Get-UiElem 'BtnStopSrv').add_MouseLeftButtonUp({
+  Close-WpfTrayMenu
+  Show-Toast '正在停止服务' '正在停止控制台与 API 桥…'
+  Start-NodeAsync @($Actions, 'stop-services') { param($o, $e) Handle-ServiceResult 'stop' $o $e } 30000
+})
+(Get-UiElem 'RowAutoStart').add_MouseLeftButtonUp({
+  Close-WpfTrayMenu
   try {
     $currently = Test-AutoStartEnabled
     if (-not $currently) {
       $cmd = Get-AutoStartCommand
-      if (-not $cmd) {
-        Show-Toast '无法开启开机自启动' '未找到 Node.js 或启动脚本' 'warn'
-        Update-AutoStartItem
-        return
-      }
+      if (-not $cmd) { Show-Toast '无法开启开机自启动' '未找到 Node.js 或启动脚本' 'warn'; return }
       if (-not (Test-Path -LiteralPath $script:RunKeyPath)) { New-Item -Path $script:RunKeyPath -Force | Out-Null }
       Set-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunValueName -Value $cmd -Type String
       Write-TrayTrace ('autostart enabled: ' + $cmd)
@@ -1305,28 +1840,23 @@ $script:itemAutoStart.add_Click({
       Write-TrayTrace 'autostart disabled'
       Show-Toast '已关闭开机自动启动' '下次登录 Windows 不再自动启动，需要时可双击 启动.cmd' 'info'
     }
-    Update-AutoStartItem
   } catch {
     Write-TrayTrace ('autostart toggle failed: ' + $_.Exception.Message)
     Show-Toast '开机自动启动设置失败' ('原因：' + $_.Exception.Message) 'warn'
-    Update-AutoStartItem
   }
 })
-
-$itemRefresh = New-MenuItem $menu '刷新状态' 'refresh'
-$itemRefresh.add_Click({
-  Update-StatusItems
+(Get-UiElem 'RowRefresh').add_MouseLeftButtonUp({
+  Close-WpfTrayMenu
   $srvUp = Test-PortFast $DashboardPort
-  $brUp = Test-PortFast $BridgePort
+  $brUp  = Test-PortFast $BridgePort
   $s = if ($srvUp) { '运行中' } else { '已停止' }
-  $b = if ($brUp) { '运行中' } else { '已停止' }
-  Show-Toast '状态已刷新' "控制台 $s · API 桥 $b" 'good'
+  $b = if ($brUp)  { '运行中' } else { '已停止' }
+  $tone = if ($srvUp -and $brUp) { 'good' } elseif ($srvUp -or $brUp) { 'warn' } else { 'info' }
+  Show-Toast '状态已刷新' "控制台 $s · API 桥 $b" $tone
 })
-
-[void](Add-MenuSeparator $menu)
-
-$itemExit = New-MenuItem $menu '退出托盘' 'exit' '服务继续运行'
-$itemExit.add_Click({
+(Get-UiElem 'RowExit').add_MouseLeftButtonUp({
+  $script:wpfExiting = $true
+  try { $script:wpfWin.Close() } catch { }
   $script:tray.Visible = $false
   $script:tray.Dispose()
   $script:timer.Stop()
@@ -1350,48 +1880,13 @@ if (Test-Path -LiteralPath $TrayIco) {
   Write-TrayTrace 'icon fallback: ico missing'
 }
 $tray.Text = 'WorkBuddy 本地 API 桥 · 控制台（双击打开）'
-# Refresh status + theme every time menu opens (fast port probes, no WMI).
-$script:menuDia = Get-MenuPx 20
-$sub.add_Opening({
-  if (-not $script:subRgnApplied) {
-    try {
-      $h = $sub.Handle
-      if ($h -ne [IntPtr]::Zero -and $sub.Width -gt 0 -and $sub.Height -gt 0) {
-        $rgn = [WbTrayWin32]::CreateRoundRectRgn(0, 0, $sub.Width, $sub.Height, $script:menuDia, $script:menuDia)
-        [void][WbTrayWin32]::SetWindowRgn($h, $rgn, $true)
-        $script:subRgnApplied = $true
-      }
-    } catch { }
-  }
-})
-$menu.add_Opening({
-  $dark = Test-SystemDarkTheme
-  $script:menuRenderer.Dark = $dark
-  $pane = if ($dark) { [System.Drawing.Color]::FromArgb(34, 34, 37) } else { [System.Drawing.Color]::FromArgb(255, 255, 255) }
-  $menu.BackColor = $pane
-  $sub.BackColor = $pane
-  Update-StatusItems
-  Update-AutoStartItem
-  if (-not $script:rgnApplied) {
-    try {
-      $h = $menu.Handle
-      if ($h -ne [IntPtr]::Zero -and $menu.Width -gt 0 -and $menu.Height -gt 0) {
-        $rgn = [WbTrayWin32]::CreateRoundRectRgn(0, 0, $menu.Width, $menu.Height, $script:menuDia, $script:menuDia)
-        [void][WbTrayWin32]::SetWindowRgn($h, $rgn, $true)
-        $script:rgnApplied = $true
-        Write-TrayTrace ('menu rounded region applied ' + $menu.Width + 'x' + $menu.Height + ' scale=' + $script:uiScale)
-      }
-    } catch {
-      Write-TrayTrace ('menu region failed: ' + $_.Exception.Message)
-    }
-  }
-})
-$tray.ContextMenuStrip = $menu
 $tray.Visible = $true
 $tray.add_DoubleClick({ Show-Console })
+$tray.add_MouseUp({
+  if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Right) { Show-WpfTrayMenu }
+})
 $script:tray = $tray
-Write-TrayTrace 'tray icon created'
-# 首次可见时给一条轻提示（自绘、跟随控制台审美）：托盘图标常被 Windows 收进「^」隐藏区
+Write-TrayTrace 'tray icon created (WPF animated menu)'
 Show-Toast 'WorkBuddy 桥已在后台运行' '双击托盘图标打开控制台 · 右键查看更多'
 
 

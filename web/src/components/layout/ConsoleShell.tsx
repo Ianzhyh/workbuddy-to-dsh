@@ -275,7 +275,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
             if (mobile) setMobileNavOpen(false);
             onOpenPalette();
           }}
-          className="group flex w-full items-center justify-between rounded-[10px] px-2.5 h-[33px] text-[12px] transition-all cursor-pointer"
+          className="group flex w-full items-center justify-between rounded-[10px] px-2.5 h-[33px] text-[12px] transition-colors duration-150 cursor-pointer"
           style={{
             background: 'var(--surface-tint)',
             border: '1px solid var(--border)',
@@ -294,7 +294,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               color: 'var(--faint)',
             }}
           >
-            ⌘K
+            {typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl+K'}
           </kbd>
         </button>
       </div>
@@ -521,7 +521,7 @@ export const ConsoleShell: React.FC<ConsoleShellProps> = ({
               }}
             >
               <span
-                className={`h-1.5 w-1.5 rounded-full ${badgeState === 'ok' ? 'wb-dot-pulse' : ''}`}
+                className="h-1.5 w-1.5 rounded-full"
                 style={{ background: badgeStyle.dot }}
               />
               <span id="badgeText" className="hidden sm:inline">{badgeLabel}</span>

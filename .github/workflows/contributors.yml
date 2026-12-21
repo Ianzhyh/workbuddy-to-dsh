@@ -1,0 +1,47 @@
+name: Sync Contributors
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '.github/workflows/contributors.yml'
+  schedule:
+    # Weekly refresh so newly linked GitHub emails or merged PR counts stay current.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: "!contains(github.event.head_commit.message, 'skip ci') && github.actor != 'github-actions[bot]'"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync GitHub contributors into README.md & README.en.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node tools/sync-contributors.mjs
+
+      - name: Commit updated contributor list
+        run: |
+          if git diff --quiet README.md README.en.md; then
+            echo "Contributors already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md README.en.md
+          git commit -m "chore(docs): sync contributors list"
+          git push

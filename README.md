@@ -10,7 +10,8 @@
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/forks"><img height="20" src="https://img.shields.io/github/forks/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub forks"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/LICENSE"><img height="20" src="https://img.shields.io/github/license/Ianzhyh/workbuddy-to-dsh?style=flat" alt="MIT license"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/package.json"><img height="20" src="https://img.shields.io/badge/node-%3E%3D18-339933?style=flat&amp;logo=node.js&amp;logoColor=white" alt="Node.js 18+"></a>
-  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.md#%E5%89%8D%E7%BD%AE%E6%9D%A1%E4%BB%B6"><img height="20" src="https://img.shields.io/badge/platform-Windows%20verified-0078D6?style=flat&amp;logo=windows&amp;logoColor=white" alt="Windows verified"></a>
+  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.md#%E5%89%8D%E7%BD%AE%E6%9D%A1%E4%BB%B6"><img height="20" src="https://img.shields.io/badge/Windows-verified-0078D6?style=flat&amp;logo=windows&amp;logoColor=white" alt="Windows verified"></a>
+  <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.md#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><img height="20" src="https://img.shields.io/badge/macOS%20%2F%20Linux-CI%20parity%20(PRs%20welcome)-555555?style=flat&amp;logo=apple&amp;logoColor=white" alt="macOS and Linux parity"></a>
   <br>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.md#%E6%8E%A5%E5%85%A5%E4%BD%A0%E7%9A%84%E5%AE%A2%E6%88%B7%E7%AB%AF"><img height="20" src="https://img.shields.io/badge/OpenAI-compatible-412991?style=flat&amp;logo=openai&amp;logoColor=white" alt="OpenAI compatible"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/README.md#%E6%8E%A5%E5%85%A5%E4%BD%A0%E7%9A%84%E5%AE%A2%E6%88%B7%E7%AB%AF"><img height="20" src="https://img.shields.io/badge/Anthropic-compatible-D97757?style=flat" alt="Anthropic compatible"></a>
@@ -18,6 +19,7 @@
 </p>
 
 > 🌏 English summary: [README.en.md](README.en.md)
+> 🧭 **快速导航**：[快速开始（Win / macOS / Linux）](#快速开始) · [多号协同共用额度](#多号协同共用额度) · [接入客户端](#接入你的客户端) · [DSH 插件](#作为-deepseek-harness-插件使用) · [控制台](#控制台) · [配置与目录](#配置) · [致谢](#致谢)
 
 把本机 **WorkBuddy** 的模型能力（DeepSeek / GLM / Kimi / MiniMax 等），
 经一个本地桥变成本机的 **OpenAI 兼容**、**Anthropic 兼容**与 **OpenAI Responses**
@@ -25,8 +27,8 @@
 **Cherry Studio**、**NextChat**、**LobeChat**、**Open WebUI** 等任何支持自定义
 Base URL 的客户端都能直连。
 
-凭据有两种来源：已登录的 **WorkBuddy 桌面端**，或者 **dsh 插件里的「插件登录」**——
-**没装过桌面端也能用**，只需在浏览器完成一次授权（凭据由插件加密保管：Windows 用 DPAPI，其他平台用文件密钥）。
+凭据有两种来源：已登录的 **WorkBuddy 桌面端**，或者 **控制台 / dsh 插件里的「插件登录」**——
+**没装过桌面端也能用**，只需在浏览器完成一次授权（凭据由本机加密保管：Windows DPAPI / macOS 钥匙串 Keychain / Linux Secret Service / `0600` 文件密钥）。支持同区自有账号**多号协同共用额度与异常换号**。
 
 另附一个网页控制台（状态 / 启停 / 账号与插件登录 / 用量分析 / 模型体检与测速 / 诊断 / 对话测试 / 客户端一键接入，内置 `⌘K` 命令面板、**舒适阅读模式**、长页**页面目录**与 `Alt+1–7` 切页快捷键），
 **中 / 英双语**（右上角切换，选择记在本机），支持深浅色自动跟随系统与 5 套强调色，
@@ -139,10 +141,7 @@ dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 >   （已经发生过——见[故障排查](docs/TROUBLESHOOTING.md)里的真实案例），**可用性
 >   无任何保证**，且**不承诺任何兼容性**。把它当作「随时可能需要更新甚至失效的
 >   互操作性实现」，而不是稳定服务。
-> - **只驱动你自己的账号。** 它只读取**你自己机器上已登录**的桌面账号，或你在插件里
->   明确授权的那一个插件账号，消耗该账号自身的配额。**请勿**用它做多账号池化、
->   代他人调用、或任何形式的转售 / 托管服务 —— 那既违背本项目的设计初衷，也最容易
->   触发上游风控（殃及所有用户）。
+> - **只驱动你自己的本机账号（支持本机自有账号协同）。** 它只使用**你自己机器上已登录或明确授权**的自有账号；开启「多号协同 / 自动换号」时仅在你本机同区自有账号间按并发与临期优先分流或容错切换，**严禁**用于汇聚第三方账号、公网池化中转、代他人调用或任何形式的转售 / 托管服务（多号协同与换号的风险与合规由使用者自行承担）。
 > - **请确认你符合 WorkBuddy 的服务条款。** 使用前请自行阅读并确认；若条款不允许，
 >   请不要使用本项目。
 > - **无担保。** 按 MIT 许可"按现状"提供。作者不对账号风控、额度异常或任何损失负责。
@@ -159,12 +158,11 @@ dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 - **方向与 [claude-code-router](https://github.com/musistudio/claude-code-router) 相反**：
   CCR 把别家的 API **注入** Claude Code；本项目把 Claude Code 等**发给 WorkBuddy 的
   模型额度导出**成标准 API——两者互补而非竞争。
-- **与 WorkBuddy2API 集群（社区 20+ 同目标项目）的差异**：本项目刻意保持
-  **单账号 · 不落明文凭据 · 零运行时依赖 · 自包含**（桌面凭据现取现解；
-  插件登录凭据以 DPAPI / 文件密钥 + AES-GCM 加密保存）；默认不提供多账号池化与
-  任务自动化——如果你的需求是后者，社区里已有更对口的工具。限流自动切号是显式
-  opt-in 的本机自有账号切换（默认关闭，见插件配置），不导出凭据、不做公网中转，
-  也不代表支持池化或转售。
+- **与公共 WorkBuddy2API 中转服务的差异**：本项目刻意保持
+  **本机自用 · 不落明文凭据 · 零运行时依赖 · 自包含**（桌面凭据现取现解；
+  插件登录凭据由 Windows DPAPI / macOS Keychain / Linux Secret Service + AES-GCM
+  加密保存）；支持用户在本机将自己的多个同区自有账号协同共享额度或异常切号，但坚决不做
+  公网中转、第三方托管或批量转售。
 - 上游协议是**未公开接口**：所有同类项目都在同一片雷区里，失效与修复是常态。
   本项目的对策是[把排查写清楚](docs/TROUBLESHOOTING.md)（症状、证据、处置），
   而不是承诺稳定。
@@ -248,7 +246,7 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 | Node.js | **18 或更高**（开发验证于 22.22.2）。无 npm 依赖，无需 `npm install`。对话导入的会话日志读写依赖 `node:zlib` 的 zstd，需 **Node.js 22.15+**；低版本仅该功能给出明确错误，其它功能可用 |
 | WorkBuddy 桌面端 | **已安装且已登录**，进程可用（模型由它铸造的令牌驱动）；**或者**不装桌面端，用 dsh 插件里的「插件登录」完成一次浏览器授权（凭据由插件加密保管，见 [dsh-plugin/README](dsh-plugin/README.md)） |
 | DeepSeek Harness | 可选。只有要接入 dsh 时才需要；桥本身对任意 OpenAI 客户端都可用 |
-| 操作系统 | **Windows**（已验证）。macOS / Linux 的路径与调用逻辑已实现、也在 CI 矩阵里跑过单测；macOS 已有社区用户实机跑到模型列表，但**凭据解密未官方实测** |
+| 操作系统 | **Windows**（主力环境完整验证）；**macOS / Linux** 已实现路径探测、钥匙串/密钥环、开机自启与启动脚本并通过 GitHub CI 矩阵测试（作者主力为 Windows，未在这两套系统做实机长测，**欢迎提交 PR 协助打磨体验**） |
 
 > **复用桌面端登录态目前只支持 Windows**：解密的密钥**不在本包里**，每次由 WorkBuddy 客户端
 > 自己的 Electron 原生绑定现取，这条路只在 Windows 上验过。插件包虽然声明了 `os: ["win32"]`，
@@ -267,10 +265,15 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 
 ## 快速开始
 
-**Windows：双击根目录的 `启动.cmd`。macOS / Linux：`bash scripts/start.sh`。就这一步。**
+**三平台一步启动（零 `npm install`）：**
 
-Windows 上双击 `启动.cmd` 会**静默启动控制台 + 托盘**并在浏览器里打开控制台（桥也会被自动拉起）；
-启动窗口显示几行提示后自动关闭，控制台和托盘继续在后台运行。打开后即可看到桥已就绪和完整的模型列表。
+| 平台 | 启动入口 | 开机自启 & 凭据保护 |
+|---|---|---|
+| **Windows** | 双击根目录 `启动.cmd` | 静默后台启动控制台 + 系统托盘 · HKCU Run 注册表 · DPAPI 加密 |
+| **macOS** | 双击根目录 `启动.command`（或 `bash scripts/start.sh`） | `LaunchAgent`（`~/Library/LaunchAgents/io.workbuddy.bridge.plist`） · 钥匙串 Keychain · 可选 SwiftBar 菜单栏（`tools/swiftbar/workbuddy-bridge.5s.sh`） |
+| **Linux** | 运行根目录 `./启动.sh`（或 `bash scripts/start.sh`） | `systemd --user` + XDG `.desktop` · `secret-tool` Secret Service / `0600` 密钥文件 |
+
+> **实机说明（诚挚欢迎 PR）：** 维护者主力环境为 Windows，macOS 与 Linux 的启动器、LaunchAgent / systemd、Keychain / Secret Service 及客户端探测已对齐并在 CI 矩阵通过测试，但**尚未在作者真机上长测**。如果你在 macOS / Linux 使用时发现更顺手的细节，**非常欢迎直接提 Pull Request**！
 
 > **首次使用**：桥起来之后，去「客户端接入」页签拿到 Base URL 与令牌（或直接使用「一键接入」）填进你的客户端即可
 > —— 见下方[接入你的客户端](#接入你的客户端)。
@@ -296,7 +299,20 @@ node tools/doctor.mjs
 node tools/backup.mjs          # --restore <目录> --yes 恢复
 ```
 
-### Windows：托盘常驻与更新提醒
+### 多号协同共用额度
+
+当你在本机登录了多个**同区域**自有账号（桌面快照或插件浏览器 OAuth 均可），可以不再受限于单一账号配额：
+
+- **开启方式**：在控制台 **「账号」→「多号协同与自动换号」** 开启阈值或切到 **「多号协同」**（也可以配置 `WORKBUDDY_POOL_MODE=dispatch`）；
+- **核心调度策略**：
+  1. **同会话粘性亲和（保留 KV 前缀缓存）**：同一对话连续请求优先走同一健康账号；
+  2. **并发分流与临期优先**：多会话/高并发自动分散给空闲健康账号；有 **3 天内到期积分** 的账号自动优先消耗；
+  3. **透明异常接管**：单账号 429 / 6004 / 余额耗尽时同请求无缝切到下一个健康账号（严格同区隔离：`cn` 与 `global` 互不混用）；
+  4. **单号精细可控**：任意账号卡片都可实时点 **「暂停入池 / 恢复入池」**，无需重启桥，Hero 2 卡片会同步显示 `协同池 X 号 · 合计 Y 积分`。
+
+---
+
+### Windows 托盘与跨平台更新入口
 
 `启动.cmd` 已经把「启动」和「托盘」合并成一个入口，不需要记任何命令：
 
@@ -712,8 +728,9 @@ copy .env.example .env
 | `WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION` | 自动探测 | 手动覆盖桌面端 / 内置 CLI 版本（探测不到或做 A/B 时用） |
 | `WORKBUDDY_DEVICE_TOKEN` / `WORKBUDDY_TURING_SDK_DIR` | 自动 / 自动发现 | CN 5.13.2+ 设备校验：自动从本机 WorkBuddy 的 `native/turing-sdk` 以子进程取 `X-Device-Token`（约 5 分钟后台刷新，token 只留内存）；设为 `off` 可关闭，`*_SDK_DIR` 可显式指定 SDK 目录（仅真实环境变量） |
 | `WORKBUDDY_DEVICE_TOKEN_FILE` | 不设置 | 改从外部文件读设备令牌（裸 token 或 `{"token":"..."}`）；找不到本机 SDK 时的替代来源 |
-
-| `WORKBUDDY_AUTH_FILE` | 自动定位 | 登录文件；多账号时务必显式指定 |
+| `WORKBUDDY_POOL_MODE` | 开启换号时默认 `dispatch` | 账号调度策略：`dispatch`（多号协同分流） / `failover`（仅异常换号） / `off`（关闭）；可在控制台实时切换 |
+| `WORKBUDDY_POOL_EXCLUDE_UIDS` | 空 | 逗号分隔的 UID 列表：不参与自动调度，可在控制台一键暂停/恢复入池 |
+| `WORKBUDDY_AUTH_FILE` | 自动定位 | 登录文件；未开启多号协同且只钉某一个桌面文件时使用 |
 | `WORKBUDDY_CONTEXT_WINDOW` | 官方默认（多为 `300000`） | dsh 的上下文容量按模型解析。**推荐在插件「模型 → 详情 → 上下文窗口（Token）」里按模型单独调**（输入/输出改完自动保存；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算）；本变量作为面板「自动」时的桥端默认值，也供不使用面板的其它 OpenAI 客户端使用，可钉到 `600000` / `1000000`（不超过模型上限） |
 | `WORKBUDDY_ANTHROPIC_MODEL` | `glm-5.3` | Claude Code 的模型名映射到哪个真实模型（也可直接填上游真实 id） |
 | `WORKBUDDY_ANTHROPIC_FAST_MODEL` | `glm-5.3-flash` | Claude Code 后台任务（标题生成、文件摘要）用的小快模型 |
@@ -747,8 +764,12 @@ docker run -d -p 8790:8790 -p 8792:8792 \
 ## 目录结构
 
 ```
-启动.cmd                   一键启动（Windows，双击即可；静默后台 + 托盘 + 自动打开控制台）
+启动.cmd                   Windows 一键启动（静默后台 + 托盘 + 自动打开控制台）
+启动.command               macOS 一键启动（后台控制台与桥 + 自动打开浏览器）
+启动.sh                    Linux / macOS 终端一键启动入口
 check-updates.cmd          Windows 手动检测上游更新
+check-updates.command      macOS 手动检测上游更新
+check-updates.sh           Linux / macOS 检测上游更新
 config.mjs                 统一配置（唯一真源）
 .env.example               配置样例
 bridge/
@@ -770,7 +791,8 @@ dashboard/
 web/                       控制台前端源码（React 19 + TypeScript + Vite 6，运行项目无需安装）
 lib/
   atrest.mjs               AtRest 密钥获取与信封解密
-  autostart.mjs            开机自启动（HKCU Run 读写，设置页与托盘共用）
+  autostart.mjs            跨平台开机自启动（Win HKCU / macOS LaunchAgent / Linux systemd & XDG）
+  failover.mjs             多号协同调度与异常切号策略（会话亲和 / 并发 / 临期积分优先）
   self-update.mjs          一键更新（git fetch + fast-forward，拒绝覆盖本地改动/分叉）
   config-schema.mjs        数值 / 枚举配置的取值校验（诊断页「配置取值」）
   diagnostics.mjs          环境诊断（页面与 CLI 共用；含客户端安装布局体检）
@@ -786,7 +808,9 @@ tools/
   launch-detached.mjs      静默后台启动控制台（无黑窗）
   launch-tray.mjs          启动托盘宿主
   autostart.mjs            开机自启入口（登录时静默起控制台 + 托盘）
-  check-upstream.mjs       上游更新检查 CLI（check-updates.cmd 调用）
+  check-upstream.mjs       上游更新检查 CLI（check-updates.* 调用）
+  sync-contributors.mjs    自动同步 GitHub 贡献者墙与表格到中/英文 README
+  swiftbar/                macOS SwiftBar 菜单栏状态脚本（workbuddy-bridge.5s.sh）
   dev/                     开发期探查脚本，日常无需使用
 scripts/
   start.sh                 一键启动（macOS / Linux；仅源码自建，凭据解密未实测）
@@ -829,23 +853,85 @@ docs/                      架构、配置、排错、安全、接入链路审�
 **代码贡献者**（有已合并 PR）与**问题定位者**（issue 里给出可复现步骤与根因）分开列，
 因为两者对项目的价值不同、但同样关键。
 
-<a href="https://github.com/Ianzhyh/workbuddy-to-dsh/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=Ianzhyh/workbuddy-to-dsh&max=100" alt="Contributors" />
-</a>
-
-> 上面这张是 GitHub 自动统计的**代码贡献者**（只认已合并 PR 的提交身份）。
-> 报 issue、给思路、帮忙复现的同学不在其中 —— 下面的表把两边都记上。
-
 ### 代码贡献（已合并 PR）
+
+<!-- AUTO-CONTRIBUTORS:START -->
+<table>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/Ianzhyh" title="Ianzhyh: 项目作者与维护者（协议转换、AtRest 桥、控制台、DSH 插件与多号协同池）">
+        <img src="https://github.com/Ianzhyh.png?size=96&amp;s=96" width="54" height="54" alt="@Ianzhyh" style="border-radius: 50%;" /><br />
+        <sub><b>@Ianzhyh</b></sub>
+      </a><br />
+      <sub>490 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/BOIEN227" title="BOIEN227: PR #38 / #40：Windows 系统托盘、静默后台启动、开机自启与上游更新提醒设计">
+        <img src="https://github.com/BOIEN227.png?size=96&amp;s=96" width="54" height="54" alt="@BOIEN227" style="border-radius: 50%;" /><br />
+        <sub><b>@BOIEN227</b></sub>
+      </a><br />
+      <sub>14 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/CherishLJ" title="CherishLJ: PR #22 / #23：企业/教育账号配额接口对齐与链路加固（+406/−17）">
+        <img src="https://github.com/CherishLJ.png?size=96&amp;s=96" width="54" height="54" alt="@CherishLJ" style="border-radius: 50%;" /><br />
+        <sub><b>@CherishLJ</b></sub>
+      </a><br />
+      <sub>2 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56）">
+        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
+        <sub><b>@fanyinghao</b></sub>
+      </a><br />
+      <sub>1 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/lenychang520" title="lenychang520: PR #2：补齐 `imageRequestPricing` / `imageRequestTarget`，修复 compact 崩溃（+175/−2）">
+        <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
+        <sub><b>@lenychang520</b></sub>
+      </a><br />
+      <sub>1 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/liugangnhm" title="liugangnhm: PR #19（经 PR #20 并入）：Claude Code 的 `[1m]` 后缀与 1M beta 头">
+        <img src="https://github.com/liugangnhm.png?size=96&amp;s=96" width="54" height="54" alt="@liugangnhm" style="border-radius: 50%;" /><br />
+        <sub><b>@liugangnhm</b></sub>
+      </a><br />
+      <sub>1 commits</sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/secretZZy" title="secretZZy: PR #29：README 标点与排版清理">
+        <img src="https://github.com/secretZZy.png?size=96&amp;s=96" width="54" height="54" alt="@secretZZy" style="border-radius: 50%;" /><br />
+        <sub><b>@secretZZy</b></sub>
+      </a><br />
+      <sub>1 commits</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/sti-233" title="sti-233: PR #41：识别 WorkBuddy 5.12.3+ `WorkBuddy-app.exe` 与 `versions/` 布局修复 AtRest 密钥获取">
+        <img src="https://github.com/sti-233.png?size=96&amp;s=96" width="54" height="54" alt="@sti-233" style="border-radius: 50%;" /><br />
+        <sub><b>@sti-233</b></sub>
+      </a><br />
+      <sub>1 commits</sub>
+    </td>
+  </tr>
+</table>
+
+> 由 [`.github/workflows/contributors.yml`](.github/workflows/contributors.yml) 与 [`tools/sync-contributors.mjs`](tools/sync-contributors.mjs) 根据 GitHub 仓库真实提交记录自动更新。
 
 | 贡献者 | 并入内容 |
 |---|---|
-| [@BOIEN227](https://github.com/BOIEN227) | PR #38：Windows 可选系统托盘、静默后台启动、开机自启与上游更新提醒（`tools/tray-*`、`dashboard/upstream-watch.mjs` 等）—— 主分支合并时补齐了打包白名单、测试与跨平台兼容性；托盘图标设计同时用于网页 favicon、控制台侧栏与插件面板图标；PR #40：托盘中文 JSON 的编码转义与 `NODE_OPTIONS` 清理等修复（一键更新主线采用 git 快进方案 + React 弹窗/设置页） |
-| [@CherishLJ](https://github.com/CherishLJ) | PR #22：企业/教育账号积分不再显示 0（改读企业配额接口，+406/−17）；并参与 PR #23 的企业配额链路加固 |
-| [@fanyinghao](https://github.com/fanyinghao) | PR #31：超过 64 字符的 MCP 工具名（三条协议入口的可逆别名，+416/−56）—— 让 Claude Code 经 LiteLLM 调 LoopForge 时不再因工具名超长被拒 |
-| [@lenychang520](https://github.com/lenychang520) | PR #2：`imageRequestPricing` / `imageRequestTarget` 补齐，修掉 compact 崩溃（+175/−2） |
-| [@secretZZy](https://github.com/secretZZy) | PR #29：README 标点清理 |
+| [@Ianzhyh](https://github.com/Ianzhyh) | 项目作者与维护者（协议转换、AtRest 桥、控制台、DSH 插件与多号协同池） |
+| [@BOIEN227](https://github.com/BOIEN227) | PR #38 / #40：Windows 系统托盘、静默后台启动、开机自启与上游更新提醒设计 |
+| [@CherishLJ](https://github.com/CherishLJ) | PR #22 / #23：企业/教育账号配额接口对齐与链路加固（+406/−17） |
+| [@fanyinghao](https://github.com/fanyinghao) | PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56） |
+| [@lenychang520](https://github.com/lenychang520) | PR #2：补齐 `imageRequestPricing` / `imageRequestTarget`，修复 compact 崩溃（+175/−2） |
 | [@liugangnhm](https://github.com/liugangnhm) | PR #19（经 PR #20 并入）：Claude Code 的 `[1m]` 后缀与 1M beta 头 |
+| [@secretZZy](https://github.com/secretZZy) | PR #29：README 标点与排版清理 |
+| [@sti-233](https://github.com/sti-233) | PR #41：识别 WorkBuddy 5.12.3+ `WorkBuddy-app.exe` 与 `versions/` 布局修复 AtRest 密钥获取 |
+<!-- AUTO-CONTRIBUTORS:END -->
 
 ### 问题定位与思路
 
@@ -858,9 +944,7 @@ docs/                      架构、配置、排错、安全、接入链路审�
 | [@wflc](https://github.com/wflc) | Docker / NAS 部署下插件登录凭据每次都要重登（#16） |
 | [@GodGavin](https://github.com/GodGavin) | 限流后自动切换账号（#17） |
 
-> 头像墙由 [contrib.rocks](https://contrib.rocks) 按 GitHub 的提交身份自动生成，只收录**已合并 PR**；
-> 报 issue、给思路、帮忙复现的人不在其中 —— 那些记在下面两张表里。
-> 若你贡献过但没出现在上文，多半是提交邮箱没绑到 GitHub 账号，说一声即可补上。
+> 上方代码贡献区由 GitHub Actions 自动同步仓库真实提交者；问题定位、方案建议与复现同学单独记录在「问题定位与思路」表中。若你贡献过代码但未出现，多半是提交邮箱未绑定 GitHub 账号，随时告诉我或提 issue 补充。
 
 ---
 

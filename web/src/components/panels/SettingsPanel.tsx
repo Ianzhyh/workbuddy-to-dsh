@@ -41,12 +41,15 @@ interface AutostartState {
   enabled: boolean;
   loading: boolean;
   busy: boolean;
+  platform?: string;
+  backend?: string;
+  target?: string;
 }
 
 /**
  * 设置板块：
  *   - 上游更新：是否弹窗提醒（默认开）、立即检查、查看提交、一键后台更新；
- *   - Windows 托盘与开机自启动：开关直接读写 HKCU Run（与托盘右键菜单同一值）。
+ *   - 开机自启动与后台启动：Windows HKCU Run / macOS LaunchAgent / Linux systemd --user & XDG autostart。
  */
 export const SettingsPanel: React.FC = () => {
   const { t, en } = useI18n();
@@ -102,12 +105,15 @@ export const SettingsPanel: React.FC = () => {
   }, [loadPreview]);
 
   const loadAutostart = useCallback(async () => {
-    const r = await api<{ ok?: boolean; supported?: boolean; enabled?: boolean }>('/api/system/autostart', { timeoutMs: 10_000 });
+    const r = await api<{ ok?: boolean; supported?: boolean; enabled?: boolean; platform?: string; backend?: string; target?: string }>('/api/system/autostart', { timeoutMs: 10_000 });
     setAutostart({
       supported: r._httpOk ? r.supported !== false : false,
       enabled: r._httpOk === true && r.enabled === true,
       loading: false,
       busy: false,
+      platform: r.platform,
+      backend: r.backend,
+      target: r.target,
     });
   }, []);
 
@@ -271,17 +277,25 @@ export const SettingsPanel: React.FC = () => {
   const toggleAutostart = async (next: boolean) => {
     setAutostart((prev) => ({ ...prev, busy: true }));
     try {
-      const r = await api<{ ok?: boolean; supported?: boolean; enabled?: boolean; error?: string }>('/api/system/autostart', {
+      const r = await api<{ ok?: boolean; supported?: boolean; enabled?: boolean; platform?: string; backend?: string; target?: string; error?: string }>('/api/system/autostart', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ enabled: next }),
         timeoutMs: 15_000,
       });
       if (r._httpOk && r.ok) {
-        setAutostart({ supported: r.supported !== false, enabled: r.enabled === true, loading: false, busy: false });
+        setAutostart({
+          supported: r.supported !== false,
+          enabled: r.enabled === true,
+          loading: false,
+          busy: false,
+          platform: r.platform,
+          backend: r.backend,
+          target: r.target,
+        });
         setMsg(
           r.enabled
-            ? t('已开启开机自动启动：下次登录 Windows 会自动在后台启动控制台和托盘。', 'Start at login enabled: console + tray will start in the background next sign-in.')
+            ? t('已开启开机自动启动：下次登录桌面时会自动在后台启动桥与控制台。', 'Start at login enabled: bridge and console will start in the background at next sign-in.')
             : t('已关闭开机自动启动。', 'Start at login disabled.'),
           'good',
         );
@@ -580,12 +594,14 @@ export const SettingsPanel: React.FC = () => {
 
       <Panel
         section="settings"
-        title={t('Windows 托盘与开机自启动', 'Windows tray & start at login')}
+        title={t('开机自启动与后台启动', 'Start at login & background launch')}
         subtitle={(
           <>
-            {t('双击 ', 'Double-click ')}
-            <code data-i18n-skip>启动.cmd</code>
-            {t(' 以后台托盘模式运行；这里控制是否随 Windows 登录自动启动', ' runs in tray mode; control whether it starts automatically at sign-in')}
+            {autostart.platform === 'darwin'
+              ? (<>{t('双击 ', 'Double-click ')}<code data-i18n-skip>启动.command</code>{t(' 后台启动并打开控制台；通过 LaunchAgent 开机自启（可配 SwiftBar 菜单栏）', ' to start in background; managed via macOS LaunchAgent (optional SwiftBar menu bar)')}</>)
+              : autostart.platform === 'linux'
+                ? (<>{t('运行 ', 'Run ')}<code data-i18n-skip>./启动.sh</code>{t(' 后台启动并打开控制台；通过 systemd --user / XDG 开机自启', ' to start in background; managed via systemd --user / XDG autostart')}</>)
+                : (<>{t('双击 ', 'Double-click ')}<code data-i18n-skip>启动.cmd</code>{t(' 以后台托盘模式运行；这里统一控制是否随系统登录自动启动', ' runs in tray mode; control whether it starts automatically at sign-in')}</>)}
           </>
         )}
         icon={<Power className="h-4 w-4" />}
@@ -595,7 +611,7 @@ export const SettingsPanel: React.FC = () => {
             <div className="text-[12px]" style={{ color: 'var(--muted)' }}>{t('正在读取开机自启动状态…', 'Loading start-at-login status…')}</div>
           ) : !autostart.supported ? (
             <div className="text-[12px]" style={{ color: 'var(--muted)' }}>
-              {t('仅 Windows 支持开机自启动与系统托盘。', 'Start at login and the system tray are Windows-only.')}
+              {t('当前系统环境暂不支持注册登录自启动（仍可手动启动控制台与桥）。', 'Start at login is not available on this host environment (manual start remains supported).')}
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -605,13 +621,13 @@ export const SettingsPanel: React.FC = () => {
                 disabled={autostart.busy}
                 onChange={(next) => void toggleAutostart(next)}
                 label={t('开机自动启动', 'Start at login')}
-                title={t('登录 Windows 后自动在后台启动控制台和托盘（写入当前用户注册表，无需管理员）', 'Launch console + tray in the background at Windows sign-in (current-user registry, no admin needed)')}
+                title={t('登录系统后自动在后台启动本地服务（仅限当前用户，无需管理员）', 'Launch background services at sign-in (current user only, no admin needed)')}
               />
               <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
                 {autostart.busy
                   ? t('正在保存…', 'Saving…')
                   : autostart.enabled
-                    ? t('已开启：登录后自动后台运行', 'On: starts in the background at sign-in')
+                    ? t(`已开启（${autostart.backend || 'autostart'}）`, `On (${autostart.backend || 'autostart'})`)
                     : t('已关闭', 'Off')}
               </span>
             </div>
@@ -621,21 +637,32 @@ export const SettingsPanel: React.FC = () => {
             <div className="flex items-start gap-2">
               <Settings className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--muted)' }} />
               <span>
-                {t('双击根目录的 ', 'Double-click ')}
+                {t('快速启动：Windows 双击 ', 'Quick launch: Windows double-click ')}
                 <code data-i18n-skip>启动.cmd</code>
-                {t(
-                  ' 会在后台静默启动控制台和托盘，并自动打开控制台；托盘图标可能在任务栏右下角「^」隐藏区里。',
-                  ' in the repo root: it starts the console + tray silently in the background and opens the console. The tray icon may live under the ^ hidden-icons area.',
-                )}
+                {t('、macOS 双击 ', ', macOS double-click ')}
+                <code data-i18n-skip>启动.command</code>
+                {t('、Linux 运行 ', ', Linux run ')}
+                <code data-i18n-skip>./启动.sh</code>
+                {t('（macOS/Linux 自动启动后台控制台 + 桥并在浏览器打开）。', ' (starts bridge & console silently and opens the web UI).')}
               </span>
             </div>
             <div className="flex items-start gap-2">
               <Power className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--muted)' }} />
               <span>
-                {t(
-                  '托盘图标：双击打开控制台；右键可查看实时日志、检测更新、开关开机自启动、重启或停止服务。这里和托盘菜单里的「开机自动启动」是同一个开关。',
-                  'Tray icon: double-click opens the console; right-click offers live log, check for updates, start at login, restart or stop services. This switch and the tray menu share the same registry value.',
-                )}
+                {autostart.platform === 'darwin'
+                  ? t(
+                    'macOS 自启动写入 ~/Library/LaunchAgents/io.workbuddy.bridge.plist；可选安装 SwiftBar 插件 tools/swiftbar/workbuddy-bridge.5s.sh 在菜单栏控制服务。',
+                    'macOS autostart writes ~/Library/LaunchAgents/io.workbuddy.bridge.plist; optionally symlink tools/swiftbar/workbuddy-bridge.5s.sh into SwiftBar.',
+                  )
+                  : autostart.platform === 'linux'
+                    ? t(
+                      'Linux 自启动优先写入 systemd --user（workbuddy-bridge.service）与 XDG autostart（~/.config/autostart/workbuddy-bridge.desktop），无需管理员权限。',
+                      'Linux autostart configures systemd --user (workbuddy-bridge.service) and XDG ~/.config/autostart/workbuddy-bridge.desktop without root privileges.',
+                    )
+                    : t(
+                      'Windows 托盘图标：双击打开控制台；右键可查看实时日志、检测更新、开关开机自启动、重启或停止服务（与 HKCU Run 共享同一值）。',
+                      'Windows tray icon: double-click opens console; right-click offers live log, updates, start at login, restart/stop (shares the HKCU Run entry).',
+                    )}
               </span>
             </div>
           </div>

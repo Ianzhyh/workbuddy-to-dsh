@@ -418,6 +418,10 @@
       "$.quota.history[].packages[].expiresAt": {
         "type": "string"
       },
+      "$.quota.quotaAt": {
+        "type": "number",
+        "optional": true
+      },
       "$.quota.snapshotIntervalMs": {
         "type": "number"
       },
@@ -471,6 +475,126 @@
       },
       "$.dsh.registeredModels": {
         "type": "array"
+      },
+      "$.pool": {
+        "type": "object",
+        "optional": true
+      },
+      "$.pool.mode": {
+        "type": "string",
+        "optional": true
+      },
+      "$.pool.strategy": {
+        "type": "string",
+        "optional": true
+      },
+      "$.pool.totalAccountsInPool": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledAllocatable": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledReserved": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.allocatablePct": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.reservedPct": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.queuePreview": {
+        "type": "array",
+        "optional": true
+      },
+      "$.pool.rules": {
+        "type": "object",
+        "optional": true
+      },
+      "$.pool.autoSwitchAfter": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledCount": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledTotal": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledRemain": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledCapacity": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.pooledPct": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.unlimited": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.pool.expiringTotal": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.expiringPct": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.expiringAccountsCount": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.expiringItems": {
+        "type": "array",
+        "optional": true
+      },
+      "$.pool.nextDispatchUid": {
+        "type": "string",
+        "optional": true
+      },
+      "$.pool.nextDispatchLabel": {
+        "type": "string",
+        "optional": true
+      },
+      "$.pool.nextDispatchReason": {
+        "type": "string",
+        "optional": true
+      },
+      "$.pool.nextDispatchExpiring": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.nextDispatchDaysLeft": {
+        "type": "number",
+        "optional": true
+      },
+      "$.pool.priorityByUid": {
+        "type": "object",
+        "optional": true
+      },
+      "$.pool.activeUids": {
+        "type": "array",
+        "optional": true
+      },
+      "$.pool.excludedUids": {
+        "type": "array",
+        "optional": true
+      },
+      "$.pool.live": {
+        "type": "boolean",
+        "optional": true
       }
     },
     "/api/models": {
@@ -1747,6 +1871,62 @@
       "$.usage.total.cacheHitRate": {
         "type": "number"
       },
+      "$.usage.total.cacheKnownPromptTokens": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.localAuthFailed": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.probeCalls": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.probeCredit": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.upstreamCredit": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.upstreamCreditCalls": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.deltaCredit": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.deltaCreditCalls": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile": {
+        "type": "object",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile.accounts": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile.snapshots": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile.startTotal": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile.endTotal": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.total.balanceReconcile.netSpent": {
+        "type": "number",
+        "optional": true
+      },
       "$.usage.models": {
         "type": "array"
       },
@@ -1785,6 +1965,18 @@
       },
       "$.usage.models[].cacheHitRate": {
         "type": "number"
+      },
+      "$.usage.models[].cacheKnownPromptTokens": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.models[].upstreamCreditCalls": {
+        "type": "number",
+        "optional": true
+      },
+      "$.usage.models[].deltaCreditCalls": {
+        "type": "number",
+        "optional": true
       },
       "$.usage.days": {
         "type": "array"
@@ -2005,6 +2197,22 @@
         "type": "string",
         "optional": true
       },
+      "$.requests[].probe": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.requests[].localAuth": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.requests[].creditSource": {
+        "type": "string",
+        "optional": true
+      },
+      "$.requests[].uid": {
+        "type": "string",
+        "optional": true
+      },
       "$.active": {
         "type": "array"
       },
@@ -2117,6 +2325,138 @@
       },
       "$.pin.restarted": {
         "type": "boolean"
+      },
+      "$.accounts[].balance": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].quota": {
+        "type": "object",
+        "optional": true
+      },
+      "$.accounts[].quota.packages": {
+        "type": "array",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[]": {
+        "type": "object",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[].name": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[].remain": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[].size": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[].monthly": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.accounts[].quota.packages[].expiresAt": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages": {
+        "type": "array",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[]": {
+        "type": "object",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[].name": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[].remain": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[].size": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[].monthly": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.accounts[].quotaPackages[].expiresAt": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].inPool": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.accounts[].poolExcluded": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.accounts[].poolInflight": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolDispatches": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolPriorityRank": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolPriorityReason": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].poolCapacity": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolRemain": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].expiringRemain": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].expiringDays": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolTier": {
+        "type": "string",
+        "optional": true
+      },
+      "$.accounts[].poolWeight": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolReserve": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].poolAllocatable": {
+        "type": "number",
+        "optional": true
+      },
+      "$.accounts[].belowReserve": {
+        "type": "boolean",
+        "optional": true
+      },
+      "$.quotaByUid": {
+        "type": "object",
+        "optional": true
+      },
+      "$.pool": {
+        "type": "object",
+        "optional": true
       },
       "$.pin.error": {
         "type": "null"

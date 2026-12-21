@@ -56,13 +56,14 @@ export const AnimatedDetails: React.FC<AnimatedDetailsProps> = ({
       };
     }
     setExpanded(false);
-    timerRef.current = window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
       internalMutRef.current = true;
       setDomOpen(false);
       requestAnimationFrame(() => {
         internalMutRef.current = false;
       });
-    }, 285);
+    }, 185);
+    timerRef.current = timerId;
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current);
     };
