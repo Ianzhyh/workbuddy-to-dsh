@@ -1675,31 +1675,22 @@ function Set-DrawerExpanded([bool]$expand, [bool]$instant = $false) {
 }
 
 function Move-HoverPill($row) {
+  # 即时定位高亮胶囊，不再逐帧驱动 TranslateTransform.Y / Height / Opacity。
+  # AllowsTransparency=True 的托盘窗口在逐帧动画下会持续触发布局/重绘，
+  # 鼠标扫过多行时尤其卡顿；直接写终值可消除这部分逐帧开销，外观不变。
   try {
     $pt = $row.TransformToAncestor($script:uiItemsArea).Transform([System.Windows.Point]::new(0, 0))
-    $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(125))
-    $ease = New-Ease 3 $true
-    if ($script:uiHoverPill.Opacity -lt 0.08) {
-      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
-      $script:uiPillTrans.Y = $pt.Y
-      $script:uiHoverPill.Height = $row.ActualHeight
-      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(95)))
-      $oa.EasingFunction = $ease
-      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
-    } else {
-      $ya = New-Object System.Windows.Media.Animation.DoubleAnimation($pt.Y, $dur); $ya.EasingFunction = $ease
-      $ha = New-Object System.Windows.Media.Animation.DoubleAnimation($row.ActualHeight, $dur); $ha.EasingFunction = $ease
-      $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, $dur); $oa.EasingFunction = $ease
-      $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $ya)
-      $script:uiHoverPill.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $ha)
-      $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
-    }
+    $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+    $script:uiHoverPill.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $null)
+    $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+    $script:uiPillTrans.Y = $pt.Y
+    $script:uiHoverPill.Height = $row.ActualHeight
+    $script:uiHoverPill.Opacity = 1.0
   } catch { }
 }
 function Hide-HoverPill {
-  $oa = New-Object System.Windows.Media.Animation.DoubleAnimation(0.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(110)))
-  $oa.EasingFunction = New-Ease 3 $true
-  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oa)
+  $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+  $script:uiHoverPill.Opacity = 0.0
 }
 
 foreach ($r in $script:actionRows) {
