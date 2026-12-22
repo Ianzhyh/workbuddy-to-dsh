@@ -1266,47 +1266,18 @@ function Start-UpdateAsync {
   Start-NodeAsync @($Actions, 'update') { param($o, $e) Handle-UpdateResult $o $e } 45000
 }
 function Check-Updates {
-  $wasUp = Test-Server
-  Start-Server
-  if (-not $wasUp -and -not (Wait-ServerReady 10000)) {
-    [System.Windows.Forms.MessageBox]::Show(
-      "控制台服务启动失败，请查看日志：`n$Root\dashboard\server.err.log",
-      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
-    return
-  }
-  $raw = Invoke-NodeClean -NodeArgs @($Actions, 'check-update')
-  Write-TrayTrace ('check-update raw: ' + $raw)
-  $info = $null
-  if ($raw) {
-    try { $info = $raw | ConvertFrom-Json } catch { $info = $null }
-  }
-  if (-not $info) {
-    [System.Windows.Forms.MessageBox]::Show(
-      '检测更新失败：控制台服务未就绪或返回数据无法解析。请先点「重启服务」后重试。',
-      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
-    return
-  }
-  $disc = [string]$info.disclaimer
-  if (-not $info.ok) {
-    $err = if ($info.error) { [string]$info.error } else { '未知错误' }
-    [System.Windows.Forms.MessageBox]::Show(
-      ('检测更新失败：' + $err + "`n`n" + $disc),
-      'WorkBuddy Bridge · 检测更新', 'OK', 'Warning')
-    return
-  }
-  if ($info.hasUpdate -and $info.commit) {
-    # 托盘只检测；有新提交时打开控制台网页版提醒，不再弹原生对话框。
-    [void](Invoke-NodeClean -NodeArgs @($Actions, 'open-updates'))
-    Write-TrayTrace ('open-updates: hasUpdate=true sha=' + [string]$info.commit.sha)
-    Show-Toast '发现上游新提交' '已打开控制台网页版提醒，请在网页中查看并决定是否更新。'
-  } else {
-    $sha = ''
-    if ($info.commit -and $info.commit.sha) {
-      $sha = ([string]$info.commit.sha).Substring(0, [Math]::Min(8, ([string]$info.commit.sha).Length))
+  # 不再同步阻塞 UI：先给轻提示，node helper 在后台查，结果经 pollTimer 回到 UI 线程。
+  # 检测可能经历 curl 重试 + git 兜底（最长 ~35s），轻提示要一直留到结果弹窗出现。
+  Show-Toast '正在检测更新' '正在检查上游仓库的新提交…' 'info' 45000
+  if (-not (Test-Server)) {
+    Start-Server
+    if (-not (Wait-ServerReady 10000)) {
+      Hide-Toast
+      [void](Show-Dialog '检测更新失败' '控制台服务启动失败，暂时无法检查更新。' @('知道了') -Tone 'fail' -Icon 'error' -Rows @("日志文件|$Root\dashboard\server.err.log"))
+      return
     }
-    Write-TrayTrace ('check-update: up-to-date sha=' + $sha)
-    Show-Toast '当前已是最新版本' ('最近提交：' + $sha + '  检查时间：' + [string]$info.checkedAt)
   }
+  Start-NodeAsync @($Actions, 'check-update') { param($o, $e) Handle-UpdateCheckResult $o $e } 70000
 }
 function Handle-ServiceResult {
   param([string]$action, [string]$out, [string]$err)
@@ -1375,15 +1346,10 @@ $trayXaml = @'
         SnapsToDevicePixels="True" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="ClearType">
   <Grid Name="Root" Background="Transparent" Width="346">
-    <!-- 阴影独立成层并缓存为位图：AllowsTransparency=True 走软件渲染，
-         若阴影 Effect 挂在参与动画的 Card 上，悬浮每帧都要重算 22px 模糊。
-         分离后卡片内容变化只重绘卡片本体，阴影直接复用缓存位图。 -->
-    <Border Margin="14" CornerRadius="12" Background="Transparent" IsHitTestVisible="False" CacheMode="BitmapCache">
+    <Border Name="Card" Margin="14" CornerRadius="12" BorderThickness="1" Opacity="0" RenderTransformOrigin="0.5,0.85">
       <Border.Effect>
         <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.24" Color="#000000"/>
       </Border.Effect>
-    </Border>
-    <Border Name="Card" Margin="14" CornerRadius="12" BorderThickness="1" Opacity="0" RenderTransformOrigin="0.5,0.85">
       <Border.RenderTransform>
         <TransformGroup>
           <ScaleTransform x:Name="CardScale" ScaleX="0.96" ScaleY="0.96"/>
@@ -1709,12 +1675,13 @@ function Set-DrawerExpanded([bool]$expand, [bool]$instant = $false) {
 }
 
 function Move-HoverPill($row) {
-  # 悬浮高亮改为即时定位：菜单窗口 AllowsTransparency=True，逐帧动画会触发
-  # 整个分层窗口的软件重绘（含阴影），这是"鼠标悬浮卡顿"的主因。
-  # 直接写 RenderTransform.Y / Height / Opacity，无每帧重绘；卡片外观零变化。
+  # 即时定位高亮胶囊，不再逐帧驱动 TranslateTransform.Y / Height / Opacity。
+  # AllowsTransparency=True 的托盘窗口在逐帧动画下会持续触发布局/重绘，
+  # 鼠标扫过多行时尤其卡顿；直接写终值可消除这部分逐帧开销，外观不变。
   try {
     $pt = $row.TransformToAncestor($script:uiItemsArea).Transform([System.Windows.Point]::new(0, 0))
     $script:uiPillTrans.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+    $script:uiHoverPill.BeginAnimation([System.Windows.FrameworkElement]::HeightProperty, $null)
     $script:uiHoverPill.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
     $script:uiPillTrans.Y = $pt.Y
     $script:uiHoverPill.Height = $row.ActualHeight

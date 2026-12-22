@@ -1,53 +1,48 @@
 @echo off
 rem ===================================================================
-rem  One-click launcher (ASCII only, on purpose).
+rem  WorkBuddy Bridge - one-click launcher (silent background + tray).
 rem
-rem  This file must stay pure ASCII: cmd.exe parses a .cmd with the
-rem  system ANSI code page BEFORE `chcp` takes effect, so any multi-byte
-rem  character here corrupts the command text itself. All user-facing
-rem  Chinese text comes from the Node process instead, which is safe
-rem  once the console code page is UTF-8.
+rem  Starts the console silently (no black window left behind), launches
+rem  the system tray icon and opens the console in the browser once.
+rem  Everything keeps running in the background after this window closes.
+rem
+rem  Pure ASCII on purpose: cmd.exe parses this file with the system ANSI
+rem  code page BEFORE `chcp` takes effect. All Chinese output comes from
+rem  the Node process (tools\tray-start.mjs), safe once UTF-8 is set.
 rem ===================================================================
 chcp 65001 >nul
 title WorkBuddy Bridge
 cd /d "%~dp0"
 
-echo.
-echo   ========================================
-echo      WorkBuddy Bridge
-echo   ========================================
-echo.
-echo   Starting... a browser window will open.
-echo.
-
-rem ---------- locate a usable Node.js ----------
 set "NODE_EXE="
 where node >nul 2>nul
 if not errorlevel 1 set "NODE_EXE=node"
-if not defined NODE_EXE if exist "E:\harness\resources\runtime\bin\node.exe" set "NODE_EXE=E:\harness\resources\runtime\bin\node.exe"
-if not defined NODE_EXE if exist "E:\nodejs\node.exe" set "NODE_EXE=E:\nodejs\node.exe"
+if not defined NODE_EXE if exist "E://harness//resources//runtime//bin//node.exe" set "NODE_EXE=E://harness//resources//runtime//bin//node.exe"
+if not defined NODE_EXE if exist "E://nodejs//node.exe" set "NODE_EXE=E://nodejs//node.exe"
 if not defined NODE_EXE if exist "%ProgramFiles%\nodejs\node.exe" set "NODE_EXE=%ProgramFiles%\nodejs\node.exe"
 if not defined NODE_EXE if exist "%ProgramFiles(x86)%\nodejs\node.exe" set "NODE_EXE=%ProgramFiles(x86)%\nodejs\node.exe"
 if not defined NODE_EXE if exist "%LOCALAPPDATA%\Programs\nodejs\node.exe" set "NODE_EXE=%LOCALAPPDATA%\Programs\nodejs\node.exe"
 if not defined NODE_EXE goto no_node
 
-rem ---------- let the server open the browser once it is listening ----------
-rem The server knows the effective port (DASHBOARD_PORT in .env), so the URL can
-rem never drift from the one actually bound. Do NOT hardcode a port here.
-set "DASHBOARD_OPEN_BROWSER=1"
+"%NODE_EXE%" tools\tray-start.mjs
+if errorlevel 1 goto failed
 
-rem ---------- run the console in the foreground ----------
-"%NODE_EXE%" dashboard\server.mjs
-
-echo.
-pause
+rem keep the friendly message visible for a few seconds, then close
+timeout /t 4 /nobreak >nul
 goto :eof
 
+:failed
+echo.
+echo   Startup failed. See the messages above and dashboard\server.err.log.
+echo.
+pause
+exit /b 1
+
 :no_node
+echo.
 echo   [!] Node.js not found.
 echo.
-echo   Please install Node.js first (free, keep clicking Next):
-echo.
+echo   Please install Node.js 18+ first:
 echo       https://nodejs.org/
 echo.
 echo   Then double-click this file again.

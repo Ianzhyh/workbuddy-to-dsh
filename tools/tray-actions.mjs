@@ -193,7 +193,7 @@ if (action === 'open') {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
         body: '{}',
-        signal: AbortSignal.timeout(45000),
+        signal: AbortSignal.timeout(30000),
       });
       const body = await res.json().catch(() => ({}));
       process.stdout.write(asciiJson({
@@ -327,27 +327,6 @@ if (action === 'open') {
       process.stdout.write(asciiJson({ ok: false, console: false, bridge: false, error: String((err && err.message) || err) }) + '\n');
     }
   })();
-} else if (action === 'open-updates') {
-  // 托盘检测更新发现新提交时打开网页版提醒（不弹原生对话框）。
-  const target = `${URL}?wb-upstream-notice=1`;
-  if (process.platform === 'win32') {
-    for (const exe of chromeCandidates()) {
-      if (existsSync(exe)) {
-        process.stdout.write(`open-updates pid=${detached(exe, [target])}\n`);
-        process.exit(0);
-      }
-    }
-  }
-  detached('cmd', ['/c', 'start', '', target]);
-  process.stdout.write('open-updates pid=default-browser\n');
-} else if (action === 'apply-update') {
-  // Detached: updating overwrites running code and restarts services.
-  const child = spawn(process.execPath, [join(ROOT, 'tools', 'apply-update.mjs')], {
-    cwd: ROOT, detached: true, windowsHide: true, stdio: 'ignore',
-  });
-  child.on('error', () => {});
-  child.unref();
-  process.stdout.write(`apply-update pid=${child.pid}\n`);
 } else if (action === 'open-url') {
   const target = process.argv[3];
   if (!target) {

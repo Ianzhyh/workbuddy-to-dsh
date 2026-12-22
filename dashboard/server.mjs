@@ -2230,27 +2230,6 @@ const server = createServer(async (req, res) => {
       }
       return sendJson(res, 200, { ok: true, notify });
     }
-    /* 本地增强：网页「立即更新」——打开更新窗口 + 延迟 detached 启动自更新引擎。 */
-    if (route === '/api/upstream-commits/apply' && req.method === 'POST') {
-      try {
-        const applyRoot = resolve(fileURLToPath(import.meta.url), '..', '..');
-        const cleanEnv = { ...process.env };
-        for (const k of Object.keys(cleanEnv)) { if (/proxy/i.test(k) || k === 'NODE_OPTIONS') delete cleanEnv[k]; }
-        // Respond first so the browser is not stuck after we kill 8792/8790.
-        setTimeout(() => {
-          try {
-            const child = spawn(process.execPath, [join(applyRoot, 'tools', 'apply-update.mjs')], {
-              cwd: applyRoot, detached: true, windowsHide: true, stdio: 'ignore', env: cleanEnv,
-            });
-            child.on('error', () => {});
-            child.unref();
-          } catch (e) { /* detached launch best-effort */ }
-        }, 400);
-        return sendJson(res, 200, { ok: true, started: true });
-      } catch (err) {
-        return sendJson(res, 500, { ok: false, error: String(err.message || err) });
-      }
-    }
     /* 托盘「检测更新」：立即联网检查一次并返回状态（会真正干活，需面板头）。 */
     if (route === '/api/upstream-commits/check' && req.method === 'POST') {
       try {
