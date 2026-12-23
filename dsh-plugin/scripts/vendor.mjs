@@ -31,6 +31,9 @@ const checkOnly = process.argv.includes('--check');
 const ENTRIES = [
   ['bridge', 'bridge'],
   ['dashboard', 'dashboard'],
+  // 多桥实例注册表：dashboard/server.mjs 以 ../tools/bridge-multi.mjs 导入，
+  // 不随 vendor 带上时独立分发包一启动就 MODULE_NOT_FOUND。
+  ['tools/bridge-multi.mjs', 'tools/bridge-multi.mjs'],
   ['config.mjs', 'config.mjs'],
   ['lib', 'lib'],
   /*
@@ -68,6 +71,10 @@ const SKIP = [
   /\.(test|spec)\.(mjs|js|cjs|ts)$/i,
   /^\.state\.json$/i,
   /^\.upstream-state\.json$/i,  // 控制台运行时状态（上游检查时间戳），不进分发包
+  // 多桥/更新运行期数据（注册表、更新历史与进度）属于使用者本机，绝不进分发包
+  /^\.bridge-instances\.json$/i,
+  /^\.update-history\.json$/i,
+  /^\.update-progress\.json$/i,
   /^\.env$/i,           // 使用者自己的配置（发 .env.example 就够）
   /^node_modules$/,
   /^\.backup$/,
