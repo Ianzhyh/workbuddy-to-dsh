@@ -2669,6 +2669,9 @@ async function handleConsoleRequest(req, res) {
         }
       }
       /* 独立桥的凭据视图同样只认本桥生效身份，绝不把共享桌面登录文件塞进「当前账号」卡片 */
+      /* /health 无凭据时按上游契约回 503；按其错误文本区分「待登录」与「凭据异常」 */
+      const loginRequired = Boolean(health.body?.loginRequired)
+        || /no local login credential/i.test(String(health.body?.error || ''));
       const overviewCredentials = scopedBridge ? {
         files: [],
         active: health.body?.auth?.userId ? {
@@ -2679,7 +2682,7 @@ async function handleConsoleRequest(req, res) {
           expiresAt: health.body?.auth?.expiresAt ? Date.parse(health.body.auth.expiresAt) : 0,
           encrypted: true,
           keyIdMatches: true,
-        } : (health.body?.loginRequired ? {
+        } : (loginRequired ? {
           userId: '',
           account: '未登录',
           nickname: '',

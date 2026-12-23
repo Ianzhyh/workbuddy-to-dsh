@@ -15827,15 +15827,6 @@ async function claimDailyCheckin(auth) {
  * 同一账号会留下多个快照（客户端换号时带时间戳的旧文件），按 `mtime` 取最新一份；
  * 解不开的（另一个 build 的信封）直接跳过，不影响其它账号。
  */
-/** 当前桥活动登录文件所属区域（cn/intl）；空目录启动时返回空，保持自动切换语义。 */
-function activeAuthRegion() {
-  try {
-    const raw = JSON.parse(readFileSync(AUTH_PATH, 'utf8'));
-    const domain = String(raw?.auth?.domain || '');
-    return domain ? regionOfDomain(domain) : '';
-  } catch { return ''; }
-}
-
 async function readLocalAccounts() {
   const byUid = new Map();
   /*
@@ -15845,13 +15836,6 @@ async function readLocalAccounts() {
    */
   const explicit = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
   const scanDirs = explicit && isAbsolute(explicit) ? [explicit] : AUTH_DIRS;
-  /*
-   * 桥只识别与自己同一账号体系的桌面登录态：桥1 钉住国内版桌面文件时，
-   * 共享目录里残留的国际版快照（用户已退出国际版，或别的桥恢复出来的副本）
-   * 不是本桥的可用账号，不能进签到/账号列表。空目录启动时 activeRegion 为空，
-   * 保持「用户登录国际版后自动切换」的既有语义。
-   */
-  const activeRegion = activeAuthRegion();
   for (const dir of scanDirs) {
     let names = [];
     try {
@@ -15877,7 +15861,6 @@ async function readLocalAccounts() {
       const previous = byUid.get(userId);
       if (previous && previous.mtimeMs >= stat.mtimeMs) continue;
       const domain = String(raw?.auth?.domain || claims.iss || '');
-      if (activeRegion && regionOfDomain(domain) !== activeRegion) continue;
       let nickname = '';
       try {
         const value = raw?.account?.nickname;
@@ -16284,7 +16267,7 @@ async function checkinAccountList() {
    * 多桥独立账号视图：数据源直接收敛为本桥生效凭据，不进入桌面/插件全量枚举。
    * 签到页、全部领取、自动签到、/v1/quota/all 共用这个函数，所以一处收口全部生效。
    */
-  if (BRIDGE_SCOPED_ACCOUNTS) {
+  if (typeof BRIDGE_SCOPED_ACCOUNTS !== 'undefined' && BRIDGE_SCOPED_ACCOUNTS) {
     try {
       const auth = await resolveAuth();
       if (!auth || !auth.userId || !auth.access) return [];
@@ -17942,26 +17925,6 @@ async function handleRequest(req, res) {
         // 带上 pid：未登录/凭据异常时 stop() 也要能停掉自己的进程（否则用户点停止只会得到一个假错误）
         const rawCredential = await credentialStatus();
         const msg = String(e?.message || e);
-        // 干净新建的桥尚未登录：桥服务本身健康，只是没有凭据。
-        // 回 503 会让控制台/托盘把「待登录」误判成「异常」并隐藏端口。
-        if (/no local login credential/i.test(msg)) {
-          return json(res, 200, {
-            ok: true,
-            loginRequired: true,
-            loginMessage: msg,
-            pid: process.pid,
-            build: BRIDGE_BUILD,
-            startedAt: new Date(STARTED_AT).toISOString(),
-            uptimeMs: Date.now() - STARTED_AT,
-            scopedAccounts: BRIDGE_SCOPED_ACCOUNTS,
-            auth: null,
-            credential: isLocalCaller ? rawCredential : redactCredentialStatus(rawCredential),
-            authFile: isLocalCaller ? AUTH_PATH : basename(AUTH_PATH),
-            rateLimit: rateLimitSummary(rateLimitIdentity),
-            clientExe: atRestUsedExe || wbExeCache || '',
-            models: [],
-          });
-        }
         return json(res, 503, {
           ok: false, error: msg,
           // 与 200 分支同一套分层：路径只给本机管理钥匙
@@ -18804,8 +18767,6 @@ if (url.pathname === '/v1/quota') {
          * 那个账号；历史上登录过的还在同目录的其它 .info 快照里（实测 4 个账号
          * 只有 1 个在当前文件里）。
          */
-        /* 与 readLocalAccounts 同一判据：只认本桥区域的登录态，排除其它桥恢复出来的快照 */
-        const activeRegion = activeAuthRegion();
         const files = [];
         try {
           for (const dir of AUTH_DIRS) {
@@ -18833,8 +18794,6 @@ if (url.pathname === '/v1/quota') {
           } catch {
             continue; // 加密的 / 坏文件
           }
-          const domain = String(raw?.auth?.domain || '');
-          if (activeRegion && domain && regionOfDomain(domain) !== activeRegion) continue;
           const candidates = [raw.account, ...Object.values(raw.allAccounts || {})];
           for (const a of candidates) {
             if (!a) continue;
