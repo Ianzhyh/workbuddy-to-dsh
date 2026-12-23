@@ -159,6 +159,29 @@ if (action === 'open') {
 } else if (action === 'notify') {
   const ok = sendDesktopNotification(process.argv[3] || 'WorkBuddy Bridge', process.argv[4] || '');
   process.stdout.write(asciiJson({ ok }) + '\n');
+} else if (action === 'bridges-status') {
+  (async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+        headers: { 'x-workbuddy-panel': '1' },
+        signal: AbortSignal.timeout(12000),
+      });
+      const body = await res.json().catch(() => ({}));
+      const bridges = Array.isArray(body.instances) ? body.instances.map((x) => ({
+        id: x.id, port: x.port, running: !!x.running, ok: !!x.ok,
+      })) : [];
+      process.stdout.write(asciiJson({
+        ok: res.ok && body.ok !== false,
+        console: res.ok && body.ok !== false,
+        bridges,
+        failed: bridges.filter((x) => !x.ok).map((x) => x.id),
+      }) + '\n');
+    } catch (err) {
+      process.stdout.write(asciiJson({
+        ok: false, console: false, bridges: [], failed: [], error: String(err.message || err),
+      }) + '\n');
+    }
+  })();
 } else if (action === 'check-update') {
   (async () => {
     try {
@@ -272,12 +295,25 @@ if (action === 'open') {
       }
       return [...pids];
     };
+    const registeredPorts = async () => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+          headers: panelHeaders, signal: AbortSignal.timeout(1500),
+        });
+        const body = await res.json().catch(() => ({}));
+        return Array.isArray(body.instances) ? body.instances.map((x) => Number(x.port)).filter((n) => n > 0) : [];
+      } catch { return []; }
+    };
     const stopAll = async () => {
-      const pids = portOwners([DASHBOARD_PORT, BRIDGE_PORT]).filter((pid) => pid !== process.pid);
+      const ports = [...new Set([DASHBOARD_PORT, BRIDGE_PORT, ...(await registeredPorts())])];
+      const pids = portOwners(ports).filter((pid) => pid !== process.pid);
       for (const pid of pids) {
         try { process.kill(pid); } catch { /* 已退出 */ }
       }
-      const down = await waitUntil(async () => !(await portUp(DASHBOARD_PORT)) && !(await portUp(BRIDGE_PORT)), 6000);
+      const down = await waitUntil(async () => {
+        for (const port of ports) { if (await portUp(port)) return false; }
+        return true;
+      }, 6000);
       return { down, stopped: pids };
     };
     const startAll = async () => {
@@ -304,6 +340,24 @@ if (action === 'open') {
           return { ok: false, console: true, bridge: false, error: String((err && err.message) || err) };
         }
       }
+      /* 多桥：补拉注册表中未运行的桥实例 */
+      try {
+        const res = await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+          headers: panelHeaders, signal: AbortSignal.timeout(2500),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (Array.isArray(body.instances)) {
+          for (const inst of body.instances) {
+            if (inst.ok) continue;
+            await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
+              method: 'POST',
+              headers: { ...panelHeaders, 'content-type': 'application/json' },
+              body: JSON.stringify({ action: 'start', id: inst.id }),
+              signal: AbortSignal.timeout(15000),
+            }).catch(() => {});
+          }
+        }
+      } catch { /* 单桥环境忽略 */ }
       return { ok: true, console: true, bridge: true };
     };
     try {
