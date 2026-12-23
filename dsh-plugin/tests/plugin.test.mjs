@@ -718,6 +718,7 @@ test('web-search 就绪度必须核对真实令牌（回归：localToken 被同�
     };
     const result = apply(ctx, {
       projectRoot: dir,
+      bridgePort: pickBridgePort(),
       autoStart: false,
       consoleAutoStart: false,
       migrateLegacy: false,
@@ -743,7 +744,7 @@ test('apply() 装配：注册 llm 路由、10 个工具、命令、HTTP 路由',
   try {
     const { ctx, calls } = fakeCtx();
     // 用一个空目录当 projectRoot（桥/控制台脚本都不存在）：不自动启任何进程，只验证装配
-    const result = apply(ctx, { projectRoot: dir, autoStart: false, consoleAutoStart: false, migrateLegacy: false });
+    const result = apply(ctx, { projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false });
     assert.equal(calls.adapters.length, 1);
     assert.deepEqual(calls.adapters[0].providers, ['workbuddy']);
     assert.equal(calls.adapters[0].adapter.providerInfo('workbuddy').name, 'WorkBuddy');
@@ -802,7 +803,7 @@ test('apply() 遇到 DUPLICATE_ADAPTER 时退回兜底 provider', async () => {
       get() { return undefined; },
       effect(fn) { return fn(); },
     };
-    const result = apply(ctx, { projectRoot: dir, autoStart: false, migrateLegacy: false, tools: false, commands: false, routes: false });
+    const result = apply(ctx, { projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, migrateLegacy: false, tools: false, commands: false, routes: false });
     await new Promise((r) => setTimeout(r, 3200));
     assert.ok(calls.providers.includes('workbuddy-native'), '应该用兜底 provider 再注册一次');
     assert.equal(result.state.route.registered, true);
@@ -1315,7 +1316,7 @@ test('readProjectEnv/apply：危险键仍被拒绝并给迁移命令；WORKBUDDY
     const { ctx } = fakeCtx();
     ctx.logger.warn = (...args) => warnings.push(args.join(' '));
     ctx.logger.info = (...args) => infos.push(args.join(' '));
-    // 不显式给端口 → 跟随 .env
+    // 不显式给端口 → 跟随 .env（此处 .env 给的是 8899，不会探到本机真实 8790）
     const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(fromEnv.state.config.bridgePort, 8899, '.env 里的普通端口必须被采纳');
     assert.equal(fromEnv.state.config.bridgeHost, '127.0.0.1', '插件自身仍连回环地址（LAN 只改桥监听）');
@@ -1372,14 +1373,14 @@ test('插件自动签到：未显式配置时跟随 .state.json，显式配置�
 
     const { ctx } = fakeCtx();
     const off = apply(ctx, {
-      projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false,
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false,
     });
     assert.equal(off.supervisor.autoCheckin, false,
       '面板关了签到，插件拉起的桥也必须关，不能按默认值继续签');
 
     const { ctx: ctx2 } = fakeCtx();
     const on = apply(ctx2, {
-      projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false,
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false,
       autoCheckin: true,
     });
     assert.equal(on.supervisor.autoCheckin, true, '插件显式配置必须高于 .state.json');
@@ -1435,18 +1436,18 @@ test('自动换号阈值：显式配置 > .env > 默认 0（.env 里写了必须
     mkdirSync(join(dir, 'bridge'), { recursive: true });
     writeFileSync(join(dir, 'bridge', 'workbuddy-bridge.mjs'), '// stub\n', 'utf8');
     const { ctx } = fakeCtx();
-    const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    const fromEnv = apply(ctx, { projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(fromEnv.state.config.accountFailoverAfter, 3,
       '.env 里写了阈值必须被采纳（旧实现被 DEFAULTS 的 0 挡住，永远是 0）');
     assert.equal(fromEnv.supervisor.env.WORKBUDDY_ACCOUNT_FAILOVER_AFTER, '3', '阈值要注入给桥');
 
     const { ctx: ctx2 } = fakeCtx();
-    const explicit = apply(ctx2, { projectRoot: dir, accountFailoverAfter: 5, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    const explicit = apply(ctx2, { projectRoot: dir, bridgePort: pickBridgePort(), accountFailoverAfter: 5, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(explicit.state.config.accountFailoverAfter, 5, '显式配置优先于 .env');
     assert.equal(explicit.supervisor.env.WORKBUDDY_ACCOUNT_FAILOVER_AFTER, '5');
 
     const { ctx: ctx3 } = fakeCtx();
-    const zero = apply(ctx3, { projectRoot: dir, accountFailoverAfter: 0, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    const zero = apply(ctx3, { projectRoot: dir, bridgePort: pickBridgePort(), accountFailoverAfter: 0, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(zero.state.config.accountFailoverAfter, 0, '显式 0 必须压过 .env');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1883,7 +1884,7 @@ test('apply() 的 migrateLegacy 默认会清理指向的文件（用临时目录
     writeFileSync(patch, PATCH, 'utf8');
 
     const { ctx } = fakeCtx();
-    const result = apply(ctx, { projectRoot: join(dir, 'nowhere'), autoStart: false, tools: false, commands: false, routes: false });
+    const result = apply(ctx, { projectRoot: join(dir, 'nowhere'), bridgePort: pickBridgePort(), autoStart: false, tools: false, commands: false, routes: false });
     // 语义：`cleaned` 记录这次删了什么，`found` 是**清理之后**是否还有残留
     assert.equal(result.state.legacy.cleaned.changed, true);
     assert.equal(result.state.legacy.found, false, '清理干净之后不应再报“检测到旧路由”');
@@ -1973,7 +1974,7 @@ test('图片：插件必须把完整 ref 交给 dsh，否则图会被静默降�
     };
 
     const result = apply(ctx, {
-      projectRoot: 'E:/workbuddy-to-dsh',
+      projectRoot: 'E:/workbuddy-to-dsh', bridgePort: pickBridgePort(),
       autoStart: false, consoleAutoStart: false, migrateLegacy: false,
       tools: false, commands: false, routes: false, panel: false,
     });
@@ -2082,7 +2083,8 @@ test('真实环境变量的 WORKBUDDY_DATA_DIR / WORKBUDDY_STATE_FILE：state、
       process.env.WORKBUDDY_CREDENTIAL_KEY = 'from-real-env';
       const { ctx } = fakeCtx();
       const result = apply(ctx, {
-        projectRoot: dir, autoStart: false, consoleAutoStart: false,
+        // 隔离端口：本用例临时摘掉 WORKBUDDY_LOCAL_TOKEN，不能让探针打到本机真实 8790 桥
+        projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false,
         tools: false, commands: false, routes: false, migrateLegacy: false,
       });
       const dataDir = resolve(dir, 'data');
@@ -2167,6 +2169,7 @@ test('桥源码里读取的每个 WORKBUDDY_*/CODEBUDDY_* 都在透传 / 密钥 
     'WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AUTH_FILE_FOLLOW', 'WORKBUDDY_AUTH_FOLLOW_UID',
     'WORKBUDDY_CREDENTIAL_SOURCE', 'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_CREDENTIAL_DIR',
     'WORKBUDDY_LOGIN_REGION', 'WORKBUDDY_AUTO_CHECKIN', 'WORKBUDDY_LOG',
+    'WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS', // 多桥注册表按实例注入，不走 .env 透传
   ]);
   const missing = [...used].filter((k) => !passthrough.has(k) && !secret.has(k) && !managed.has(k)).sort();
   assert.deepEqual(missing, [],

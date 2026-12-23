@@ -137,7 +137,7 @@ import * as multiBridge from '../tools/bridge-multi.mjs';
  * 读取多桥注册表，并保证桥1 始终在册：
  * 桥1 是控制台原生单桥（端口与数据目录沿用配置），不交给 multiBridge 的隔离 spawn。
  */
-function readBridgeRegistry() {
+function readBridgeRegistry({ persist = false } = {}) {
   const reg = multiBridge.readRegistry();
   let first = reg.instances.find((x) => x.id === 1);
   let changed = false;
@@ -156,8 +156,8 @@ function readBridgeRegistry() {
     reg.activeId = 1;
     changed = true;
   }
-  if (changed) {
-    try { multiBridge.writeRegistry(reg); } catch { /* 只读请求里写失败不阻断 */ }
+  if (persist && changed) {
+    try { multiBridge.writeRegistry(reg); } catch { /* 写失败不阻断 */ }
   }
   return reg;
 }
@@ -268,7 +268,8 @@ const STARTED_AT = Date.now();
  * 上一次看到的桥 PID。桥重启（换号/升级/手动重启）后积分可能已经换了钱包，
  * 即便账号相同也重取一次，避免「刚重启，页面还是重启前的余额」。
  */
-let lastBridgePid = 0;
+/** 上一次见到的桥 PID（按桥端口分桶）：同端口 PID 变了 = 该桥刚重启，只作废当前桥配额缓存。 */
+const lastBridgePidByPort = new Map();
 /**
  * 上次尝试校正账号钉住的键（桌面账号|生效文件账号）。只在校正失败/用户
  * 主动钉住不同快照时避免每 20 秒重复启动客户端取密钥。
@@ -1559,19 +1560,32 @@ function restartAccountFailoverWatchdog() {
   startAccountFailoverWatchdog();
 }
 
-let lastQuotaAllAccounts = [];
-let lastQuotaAllWarmAt = 0;
+/** 按桥端口分桶的全账号配额缓存（多桥切换绝不互相串台）。 */
+const quotaAllByPort = new Map();
+function getQuotaAllSlot(port = config.bridge.port) {
+  const key = Number(port) || Number(realBridgeConfig.port) || 8790;
+  let slot = quotaAllByPort.get(key);
+  if (!slot) {
+    slot = { accounts: [], warmAt: 0 };
+    quotaAllByPort.set(key, slot);
+  }
+  return slot;
+}
 
 function triggerBackgroundQuotaAllWarm() {
+  const port = Number(config.bridge.port) || Number(realBridgeConfig.port) || 8790;
+  const slot = getQuotaAllSlot(port);
   const now = Date.now();
-  if (now - lastQuotaAllWarmAt < 15_000) return;
-  lastQuotaAllWarmAt = now;
-  fetch(`${config.bridge.url}/v1/quota/all`, {
-    headers: { Authorization: `Bearer ${config.bridge.token}` },
+  if (now - slot.warmAt < 15_000) return;
+  slot.warmAt = now;
+  const url = `${config.bridge.url}/v1/quota/all`;
+  const token = config.bridge.token;
+  fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(15000),
   })
     .then((r) => (r.ok ? r.json() : null))
-    .then((q) => { if (Array.isArray(q?.accounts)) lastQuotaAllAccounts = q.accounts; })
+    .then((q) => { if (Array.isArray(q?.accounts)) slot.accounts = q.accounts; })
     .catch(() => {});
 }
 
@@ -1610,7 +1624,7 @@ async function pushPoolConfigToBridge(cfg) {
 
 function computePoolQuotaSummary({ activeRegion = '', primaryUid = '', accountHealth = null, bridgePool = null } = {}) {
   const cfg = effectivePoolConfig();
-  const rows = Array.isArray(lastQuotaAllAccounts) ? lastQuotaAllAccounts : [];
+  const rows = getQuotaAllSlot(config.bridge.port).accounts;
   const strategy = bridgePool?.strategy || cfg.strategy || 'smart';
   const rules = bridgePool?.rules || cfg.rules || {};
   const plan = describePoolPlan(rows, {
@@ -1699,6 +1713,8 @@ async function warmOverviewCaches() {
     const health = await bridgeHealth();
     if (!health?.running) return;
     const uid = health.body?.auth?.userId || '';
+    const warmPort = Number(config.bridge.port) || Number(realBridgeConfig.port) || 8790;
+    const warmSlot = getQuotaAllSlot(warmPort);
     await Promise.allSettled([
       bridgeQuota({ expectedAccount: uid }),
       // 账号表（/api/accounts）依赖全账号余额：预热后，进程启动后的第一次进页面
@@ -1708,7 +1724,7 @@ async function warmOverviewCaches() {
         signal: AbortSignal.timeout(15000),
       })
         .then((r) => (r.ok ? r.json() : null))
-        .then((q) => { if (Array.isArray(q?.accounts)) lastQuotaAllAccounts = q.accounts; })
+        .then((q) => { if (Array.isArray(q?.accounts)) warmSlot.accounts = q.accounts; })
         .catch(() => {}),
     ]);
   } catch { /* 同上 */ }
@@ -2236,8 +2252,12 @@ async function handleConsoleRequest(req, res) {
         return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
       }
       const action = String(body.action || '');
-      const reg = readBridgeRegistry();
+      const reg = readBridgeRegistry({ persist: false });
       const findInst = (id) => reg.instances.find((x) => x.id === Number(id));
+      const isRegularInfoFile = (p) => {
+        if (!p || !/\.info$/i.test(p)) return false;
+        try { return statSync(p).isFile(); } catch { return false; }
+      };
       /* 临时把请求级 scope 切到目标实例：桥1 走原生 startBridgeAndWait/stopBridgeAndWait 时端口才对得上 */
       const withInstanceScope = async (inst, fn) => {
         const scope = bridgeScope.getStore();
@@ -2255,16 +2275,18 @@ async function handleConsoleRequest(req, res) {
            * 未登录时呈现干净的「待登录」界面；用户可单独给它登录/切号，
            * 全程不触碰已成功的桥。
            */
-          const authFile = body.authFile && existsSync(String(body.authFile))
-            ? String(body.authFile)
-            : '';
-          const inst = multiBridge.makeInstance(id, port, authFile, { clean: !authFile, scoped: true });
-          const spawned = multiBridge.spawnInstance(inst);
+          const requestedAuth = String(body.authFile || '').trim();
+          if (requestedAuth && !isRegularInfoFile(requestedAuth)) {
+            throw new Error(`登录文件无效或不存在（需为 .info 文件）：${requestedAuth}`);
+          }
+          const authFile = requestedAuth || '';
+          const inst = multiBridge.makeInstance(id, port, authFile, { clean: false, scoped: true });
+          const spawned = multiBridge.spawnInstance({ ...inst, clean: !authFile });
           if (!spawned.started) throw new Error(spawned.error || '桥启动失败');
           reg.instances.push(inst);
-          /* 新桥就绪前不切 activeId，避免默认桥端口抖动影响启动 */
+          /* 新桥就绪前不切 activeId，避免默认桥端口抖动影响启动；clean 仅在首次创建生效，落盘为 false 防后续重启误归档 */
           multiBridge.writeRegistry(reg);
-          return sendJson(res, 200, { ok: true, action, id, port, clean: inst.clean === true, activeId: reg.activeId });
+          return sendJson(res, 200, { ok: true, action, id, port, clean: !authFile, activeId: reg.activeId });
         }
         if (action === 'select') {
           const inst = findInst(body.id);
@@ -2319,7 +2341,7 @@ async function handleConsoleRequest(req, res) {
           if (!inst) throw new Error(`找不到桥${body.id}`);
           if (inst.id === 1) throw new Error('桥1 请在账号页切换账号；绑定账号用于额外桥实例');
           const authFile = String(body.authFile || '').trim();
-          if (!authFile || !existsSync(authFile)) throw new Error(`登录文件不存在：${authFile}`);
+          if (!isRegularInfoFile(authFile)) throw new Error(`登录文件无效或不存在（需为 .info 文件）：${authFile}`);
           const stopped = await multiBridge.stopInstance(inst);
           if (!stopped.stopped && stopped.refused) throw new Error(stopped.reason || '绑定前停止桥失败');
           inst.authFile = authFile;
@@ -2355,11 +2377,14 @@ async function handleConsoleRequest(req, res) {
             return sendJson(res, 200, { ok: false, action, error: polled?.error || '查询登录状态失败' });
           }
           if (polled.status === 'ready' && inst) {
-            /* 设备码登录成功后解除旧的桌面文件钉住，并重启该桥让新凭据立即生效 */
-            if (inst.authFile) {
+            /* 设备码登录成功后清理 clean 标记，若原先钉住了桌面文件则解除钉住并重启该桥立即生效 */
+            const hadAuthFile = Boolean(inst.authFile);
+            if (inst.clean || hadAuthFile) {
               inst.authFile = '';
               inst.clean = false;
               multiBridge.writeRegistry(reg);
+            }
+            if (hadAuthFile) {
               if (inst.id === 1) {
                 await runBridgeLifecycle(async () => {
                   await stopBridgeAndWait(inst.port);
@@ -2636,9 +2661,11 @@ async function handleConsoleRequest(req, res) {
       ]);
       let bridgeAccount = health.body?.auth?.userId || '';
       const bridgePid = Number(health.body?.pid) || 0;
-      if (bridgePid && bridgePid !== lastBridgePid) {
-        if (lastBridgePid) invalidateQuotaCache();
-        lastBridgePid = bridgePid;
+      const curBridgePort = Number(config.bridge.port) || Number(realBridgeConfig.port) || 8790;
+      const prevBridgePid = lastBridgePidByPort.get(curBridgePort) || 0;
+      if (bridgePid && bridgePid !== prevBridgePid) {
+        if (prevBridgePid) invalidateQuotaCache();
+        lastBridgePidByPort.set(curBridgePort, bridgePid);
       }
       let creds = initialCreds;
       /*
@@ -2711,6 +2738,8 @@ async function handleConsoleRequest(req, res) {
         }
       }
       /* 独立桥的凭据视图同样只认本桥生效身份，绝不把共享桌面登录文件塞进「当前账号」卡片 */
+      const loginRequired = Boolean(health.body?.loginRequired)
+        || /no local login credential/i.test(String(health.body?.error || ''));
       const overviewCredentials = scopedBridge ? {
         files: [],
         active: health.body?.auth?.userId ? {
@@ -2721,7 +2750,7 @@ async function handleConsoleRequest(req, res) {
           expiresAt: health.body?.auth?.expiresAt ? Date.parse(health.body.auth.expiresAt) : 0,
           encrypted: true,
           keyIdMatches: true,
-        } : (health.body?.loginRequired ? {
+        } : (loginRequired ? {
           userId: '',
           account: '未登录',
           nickname: '',
@@ -2793,7 +2822,7 @@ async function handleConsoleRequest(req, res) {
         credentials: overviewCredentials,
         quota: quotaForOverview(quota),
         pool: (() => {
-          if (health.running && lastQuotaAllAccounts.length === 0) triggerBackgroundQuotaAllWarm();
+          if (health.running && getQuotaAllSlot(config.bridge.port).accounts.length === 0) triggerBackgroundQuotaAllWarm();
           const ep = String(health.body?.auth?.endpoint || '');
           const reg = ep ? (/workbuddy\.ai|codebuddy\.ai/i.test(ep) ? 'global' : 'cn') : accountRegionOf(creds.active);
           return computePoolQuotaSummary({
@@ -3688,7 +3717,7 @@ async function handleConsoleRequest(req, res) {
      */
     if (quotaAll && Array.isArray(quotaAll.accounts) && Array.isArray(listed?.accounts)) {
       quotaAccounts = quotaAll.accounts;
-      lastQuotaAllAccounts = quotaAll.accounts;
+      getQuotaAllSlot(config.bridge.port).accounts = quotaAll.accounts;
       applyQuotaAllToAccounts(listed.accounts, quotaAll.accounts, { setNullOnMissing: true });
       /*
        * 上游实测裁决：本地「解得开 + 剩余约 27 天」只是 JWT 的 exp，不代表上游还认。

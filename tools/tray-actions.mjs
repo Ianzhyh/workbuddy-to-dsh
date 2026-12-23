@@ -301,7 +301,13 @@ if (action === 'open') {
           headers: panelHeaders, signal: AbortSignal.timeout(1500),
         });
         const body = await res.json().catch(() => ({}));
-        return Array.isArray(body.instances) ? body.instances.map((x) => Number(x.port)).filter((n) => n > 0) : [];
+        if (Array.isArray(body.instances)) {
+          return body.instances.map((x) => Number(x.port)).filter((n) => n > 0);
+        }
+      } catch { /* 控制台未运行：回退直接读注册表文件 */ }
+      try {
+        const raw = JSON.parse(readFileSync(join(ROOT, 'dashboard', '.bridge-instances.json'), 'utf8'));
+        return Array.isArray(raw?.instances) ? raw.instances.map((x) => Number(x.port)).filter((n) => n > 0) : [];
       } catch { return []; }
     };
     const stopAll = async () => {
@@ -348,7 +354,8 @@ if (action === 'open') {
         const body = await res.json().catch(() => ({}));
         if (Array.isArray(body.instances)) {
           for (const inst of body.instances) {
-            if (inst.ok) continue;
+            if (inst.ok || inst.health?.loginRequired || /no local login credential/i.test(String(inst.health?.error || ''))) continue;
+            if (inst.id === 1 && bUp) continue;
             await fetch(`http://127.0.0.1:${DASHBOARD_PORT}/api/bridges`, {
               method: 'POST',
               headers: { ...panelHeaders, 'content-type': 'application/json' },

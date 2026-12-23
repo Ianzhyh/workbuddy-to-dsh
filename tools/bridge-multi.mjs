@@ -12,19 +12,44 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { existsSync, mkdirSync, openSync, closeSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import config from '../config.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const REGISTRY_FILE = process.env.WORKBUDDY_BRIDGE_REGISTRY
-  || join(ROOT, 'dashboard', '.bridge-instances.json');
 const BRIDGE_SCRIPT = join(ROOT, 'bridge', 'workbuddy-bridge.mjs');
-const DEFAULT_DATA_ROOT = process.env.WORKBUDDY_BRIDGE_DATA_ROOT
-  || join(process.env.USERPROFILE || process.env.HOME || homedir(), '.workbuddy-bridge', 'bridges');
 
-/** 与控制台/桥共用同一把本地令牌（config 已处理 .env / 数据目录 / 自动生成）。 */
+/**
+ * 注册表路径动态跟随环境变量：
+ * `WORKBUDDY_BRIDGE_REGISTRY` > `WORKBUDDY_DATA_DIR/bridge-instances.json` > 默认 `dashboard/.bridge-instances.json`。
+ */
+function registryFile() {
+  const explicit = String(process.env.WORKBUDDY_BRIDGE_REGISTRY || '').trim();
+  if (explicit) return explicit;
+  const dataDir = String(process.env.WORKBUDDY_DATA_DIR || '').trim();
+  if (dataDir) return join(resolve(dataDir), 'bridge-instances.json');
+  return join(ROOT, 'dashboard', '.bridge-instances.json');
+}
+
+function dataRoot() {
+  const explicit = String(process.env.WORKBUDDY_BRIDGE_DATA_ROOT || '').trim();
+  if (explicit) return explicit;
+  const dataDir = String(process.env.WORKBUDDY_DATA_DIR || '').trim();
+  if (dataDir) return join(resolve(dataDir), 'bridges');
+  return join(process.env.USERPROFILE || process.env.HOME || homedir(), '.workbuddy-bridge', 'bridges');
+}
+
+function bridgeLogPath(inst) {
+  const isolated = String(process.env.WORKBUDDY_DATA_DIR || '').trim()
+    || String(process.env.WORKBUDDY_BRIDGE_DATA_ROOT || '').trim();
+  if (isolated && inst?.dataDir) return join(inst.dataDir, 'bridge.log');
+  return join(ROOT, 'dashboard', `bridge-${inst.id}.log`);
+}
+
+/** 与控制台/桥共用同一把本地令牌（进程环境变量优先，其余由 config 统一解析）。 */
 export function bridgeLocalToken() {
+  const fromEnv = String(process.env.WORKBUDDY_LOCAL_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
   return String(config.bridge.token || '');
 }
 
@@ -34,7 +59,7 @@ export function dashboardPort() {
 
 export function readRegistry() {
   try {
-    const data = JSON.parse(readFileSync(REGISTRY_FILE, 'utf8'));
+    const data = JSON.parse(readFileSync(registryFile(), 'utf8'));
     if (Array.isArray(data?.instances)) {
       const instances = data.instances
         .filter((x) => x && Number.isInteger(Number(x.id)) && Number(x.id) > 0
@@ -49,10 +74,11 @@ export function readRegistry() {
 }
 
 export function writeRegistry(data) {
-  mkdirSync(dirname(REGISTRY_FILE), { recursive: true });
-  const tmp = `${REGISTRY_FILE}.tmp-${process.pid}-${Date.now()}`;
+  const file = registryFile();
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmp, REGISTRY_FILE);
+  renameSync(tmp, file);
 }
 
 /** 端口空闲探测（能 bind 即视为可用），跳过控制台端口。 */
@@ -200,47 +226,67 @@ export function spawnInstance(inst, attempt = 0) {
   if (inst.clean && attempt === 0) retireDataDir(inst.dataDir);
   mkdirSync(inst.dataDir, { recursive: true });
   if (isScopedInstance(inst)) mkdirSync(join(inst.dataDir, 'auth'), { recursive: true });
-  const logPath = join(ROOT, 'dashboard', `bridge-${inst.id}.log`);
+  const logPath = bridgeLogPath(inst);
   const fd = openSync(logPath, 'a');
+  let fdClosed = false;
+  const closeFdOnce = () => {
+    if (fdClosed) return;
+    fdClosed = true;
+    try { closeSync(fd); } catch { /* ignore */ }
+  };
   const startedAt = Date.now();
-  const child = spawn(process.execPath, [BRIDGE_SCRIPT], {
-    cwd: ROOT,
-    env: bridgeEnv(inst),
-    detached: true,
-    windowsHide: true,
-    stdio: ['ignore', fd, fd],
-  });
+  let child;
+  try {
+    child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+      cwd: ROOT,
+      env: bridgeEnv(inst),
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', fd, fd],
+    });
+  } catch (err) {
+    closeFdOnce();
+    return { started: false, error: `启动桥进程失败：${err.message}` };
+  }
   child.on('error', (err) => {
+    closeFdOnce();
     try { appendFileSync(logPath, `[spawn] 进程启动失败：${err.message}\n`); } catch { /* ignore */ }
   });
   // 必须 once：on 会让每次重试都叠加一个监听器，code=5 时指数级拉起一堆进程
   child.once('exit', (code, signal) => {
+    closeFdOnce();
     try { appendFileSync(logPath, `[spawn] 进程退出 code=${code} signal=${signal}\n`); } catch { /* ignore */ }
     // Windows 偶发 code=5（ERROR_ACCESS_DENIED）需多次重试才能拉起；
-  // 用 once 监听器保证任意时刻只有一个重试子进程，不会叠加成进程风暴
+    // 重试前确认实例仍在注册表里（避免删桥后被后台拉起幽灵进程）
     if (attempt < 10 && code === 5 && Date.now() - startedAt < 6000) {
       setTimeout(() => {
-        try { spawnInstance(inst, attempt + 1); } catch { /* ignore */ }
+        try {
+          const cur = readRegistry().instances.find((x) => x.id === Number(inst.id) && x.port === Number(inst.port));
+          if (!cur) return;
+          spawnInstance({ ...inst, clean: false }, attempt + 1);
+        } catch { /* ignore */ }
       }, 700 * (attempt + 1));
     }
   });
-  child.once('spawn', () => { try { closeSync(fd); } catch { /* ignore */ } });
+  child.once('spawn', closeFdOnce);
   child.unref();
   return { started: true, pid: child.pid, logPath };
 }
 
 /** 查端口占用 PID（Windows 走 Get-NetTCPConnection，POSIX 走 lsof）。 */
 export function portPid(port) {
+  const numPort = Number(port);
+  if (!Number.isInteger(numPort) || numPort <= 0 || numPort > 65535) return null;
   try {
     if (process.platform === 'win32') {
       const r = spawnSync('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference='SilentlyContinue'; Get-NetTCPConnection -State Listen -LocalPort ${port} | Select-Object -ExpandProperty OwningProcess -Unique`,
+        `$ErrorActionPreference='SilentlyContinue'; Get-NetTCPConnection -State Listen -LocalPort ${numPort} | Select-Object -ExpandProperty OwningProcess -Unique`,
       ], { encoding: 'utf8', timeout: 2500, windowsHide: true });
       const pid = Number(String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).find((s) => /^\d+$/.test(s)));
       return Number.isInteger(pid) && pid > 0 ? pid : null;
     }
-    const r = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 4000 });
+    const r = spawnSync('lsof', ['-nP', `-iTCP:${numPort}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 4000 });
     const pid = Number(String(r.stdout || '').trim().split(/\r?\n/)[0]);
     return Number.isInteger(pid) && pid > 0 ? pid : null;
   } catch { return null; }
@@ -350,7 +396,7 @@ export async function ensureInstance(inst) {
 }
 
 function dataDirFor(id) {
-  return join(DEFAULT_DATA_ROOT, `bridge-${id}`);
+  return join(dataRoot(), `bridge-${id}`);
 }
 
 /** 取注册表未占用的最小 ID（删除桥后重建复用该编号；旧数据由 clean 启动归档隔离）。 */
