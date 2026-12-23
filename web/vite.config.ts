@@ -80,7 +80,7 @@ function inlineBundleToTwoFiles(): Plugin {
           html = beforeBody(`<script src="/bridge-tabs.js"></script>\n<script>\n${safeCode}\n</script>`)(html);
 
 
-          htmlAsset.source = html;
+          htmlAsset.source = html.replace(/\r\n/g, '\n');
           delete bundle[jsKey];
         }
       }
