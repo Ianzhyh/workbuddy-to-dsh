@@ -84,6 +84,17 @@
       "name": "积分独立刷新端点",
       "plugin": { "file": "dsh-plugin/lib/routes.mjs", "markers": ["/workbuddy/quota"] },
       "console": { "file": "dashboard/server.mjs", "markers": ["/api/quota/refresh"] }
+    },
+    {
+      "name": "多号协同池前端可视化",
+      "plugin": { "file": "dsh-plugin/lib/client.js", "markers": ["wb-pool-bar-track", "PoolControls"] },
+      "console": { "file": "dashboard/public/index.html", "markers": ["hero-pool-capacity", "wb-pool-seg"] },
+      "shared": { "file": "lib/failover.mjs", "markers": ["export function describePoolPlan"] }
+    },
+    {
+      "name": "多号协同池配置后端",
+      "plugin": { "file": "dsh-plugin/lib/routes.mjs", "markers": ["/workbuddy/pool/config"] },
+      "console": { "file": "dashboard/server.mjs", "markers": ["/api/pool/config"] }
     }
   ]
 }

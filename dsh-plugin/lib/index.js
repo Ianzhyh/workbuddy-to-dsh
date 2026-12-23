@@ -36,7 +36,7 @@ import { fileURLToPath } from 'node:url';
 
 import { BridgeClient, BridgeSupervisor, BRIDGE_SCRIPT_REL } from './bridge.mjs';
 import { ConsoleSupervisor } from './console.mjs';
-import { failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
+import { describePoolPlan, failoverSignal, pickAccountFailoverTarget, pickFailoverTarget } from '../vendor/lib/failover.mjs';
 import { annotateAccountUpstreamHealth } from '../vendor/lib/account-visibility.mjs';
 import { annotateAccountsHealth } from '../vendor/lib/account-health.mjs';
 import {
@@ -3171,21 +3171,320 @@ getAutoSwitch: () => ({
     : '',
 }),
 setAutoSwitch: async (after) => {
-  const value = Number(after) > 0 ? String(Math.floor(after)) : '';
+  const cleanAfter = Number(after) > 0 ? Math.floor(after) : 0;
+  const value = cleanAfter > 0 ? String(cleanAfter) : '';
   const written = updateProjectEnv(projectRoot, 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', value);
   /* 立刻改内存里的配置：`.env` 只在启动时读一次，不重读的话要等重启 */
-  config.accountFailoverAfter = Number(after) > 0 ? Math.floor(after) : 0;
+  config.accountFailoverAfter = cleanAfter;
   /*
    * 开/关的转变要立刻安排看门狗：它在启动时按阈值决定要不要起定时器，
    * 现在值变了必须同步 —— 否则"开了但不起作用"要等到下次重启。
    * 关到 0 时必须把已有定时器停掉（旧实现只调 start，<=0 直接 return，定时器空转）。
    */
-  if (Number(after) > 0) {
+  if (cleanAfter > 0) {
     try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
   } else {
     try { stopAccountFailoverWatchdog(); } catch { /* 没有定时器就忽略 */ }
   }
+  try {
+    const probed = await consoleSupervisor.probe().catch(() => null);
+    if (probed?.state === 'running') {
+      await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
+        body: JSON.stringify({ after: cleanAfter }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => null);
+    } else {
+      await client.setPoolConfig({ failoverAfter: cleanAfter }, AbortSignal.timeout(3000)).catch(() => null);
+    }
+  } catch { /* 桥或控制台暂不可用时仍保留 .env 写入结果 */ }
   return {
+    saved: written.ok,
+    envFile: written.file,
+    ...(written.ok ? {} : { error: written.error }),
+  };
+},
+getPoolConfig: async () => {
+  const validModes = new Set(['off', 'failover', 'dispatch']);
+  const validStrategies = new Set(['smart', 'manual']);
+  const readDiskState = () => {
+    try {
+      const p = process.env.WORKBUDDY_STATE_FILE
+        || join((process.env.WORKBUDDY_DATA_DIR || '').trim() || join(homedir(), '.workbuddy-bridge'), 'state.json');
+      if (!existsSync(p)) return {};
+      const parsed = JSON.parse(readFileSync(p, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch { return {}; }
+  };
+  const envNow = readProjectEnv(projectRoot) || {};
+  const disk = readDiskState();
+  let source = 'local';
+  let cfg = {
+    after: Number(config.accountFailoverAfter) || 0,
+    mode: '',
+    strategy: validStrategies.has(String(disk.poolStrategy || '').toLowerCase()) ? String(disk.poolStrategy).toLowerCase() : 'smart',
+    rules: (disk.poolRules && typeof disk.poolRules === 'object' && !Array.isArray(disk.poolRules)) ? { ...disk.poolRules } : {},
+    excludedUids: Array.isArray(disk.poolExcludedUids) ? disk.poolExcludedUids.map(String).filter(Boolean) : [],
+  };
+  const rawDiskMode = String(disk.poolMode || '').trim().toLowerCase();
+  const rawEnvMode = String(envNow.WORKBUDDY_POOL_MODE || '').trim().toLowerCase();
+  cfg.mode = validModes.has(rawDiskMode) ? rawDiskMode : (validModes.has(rawEnvMode) ? rawEnvMode : (cfg.after > 0 ? 'dispatch' : 'off'));
+  if (cfg.after <= 0 && cfg.mode !== 'dispatch') cfg.mode = 'off';
+  for (const uid of cfg.excludedUids) {
+    if (!cfg.rules[uid]) cfg.rules[uid] = { tier: 'exclude', weight: 1, reserve: 0 };
+    else cfg.rules[uid] = { ...cfg.rules[uid], tier: 'exclude' };
+  }
+  const probed = await consoleSupervisor.probe().catch(() => null);
+  if (probed?.state === 'running') {
+    try {
+      const cr = await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+        headers: { 'x-workbuddy-panel': '1' },
+        signal: AbortSignal.timeout(3000),
+      }).then((r) => (r.ok ? r.json() : null));
+      if (cr?.ok) {
+        source = 'console';
+        cfg = {
+          after: Number(cr.after) || 0,
+          mode: validModes.has(String(cr.mode || '')) ? String(cr.mode) : cfg.mode,
+          strategy: validStrategies.has(String(cr.strategy || '')) ? String(cr.strategy) : cfg.strategy,
+          rules: (cr.rules && typeof cr.rules === 'object' && !Array.isArray(cr.rules)) ? cr.rules : cfg.rules,
+          excludedUids: Array.isArray(cr.excludedUids) ? cr.excludedUids.map(String).filter(Boolean) : cfg.excludedUids,
+        };
+      }
+    } catch { /* fallback to disk + bridge */ }
+  }
+  const [health, bridgePool, quotaAll] = await Promise.all([
+    client.health(AbortSignal.timeout(3500)).catch(() => null),
+    client.poolConfig(AbortSignal.timeout(3500)).catch(() => null),
+    client.quotaAll({ signal: AbortSignal.timeout(15_000) }).catch(() => null),
+  ]);
+  if (source === 'local' && bridgePool?.ok) source = 'bridge';
+  const rows = Array.isArray(quotaAll?.accounts) ? quotaAll.accounts : [];
+  const primaryUid = String(health?.auth?.userId || '').trim();
+  const activeRow = primaryUid ? rows.find((r) => r && String(r.uid || r.userId || '') === primaryUid) : null;
+  const activeRegionRaw = String(activeRow?.region || health?.auth?.region || '').trim().toLowerCase();
+  const activeRegion = activeRegionRaw === 'intl' ? 'global' : (activeRegionRaw === 'global' || activeRegionRaw === 'cn' ? activeRegionRaw : '');
+  const aliases = (disk.accountAliases && typeof disk.accountAliases === 'object' && !Array.isArray(disk.accountAliases))
+    ? disk.accountAliases
+    : {};
+  const effectiveMode = (bridgePool?.ok && validModes.has(String(bridgePool.mode || ''))) ? String(bridgePool.mode) : cfg.mode;
+  const effectiveStrategy = (bridgePool?.ok && validStrategies.has(String(bridgePool.strategy || ''))) ? String(bridgePool.strategy) : cfg.strategy;
+  const effectiveRules = (bridgePool?.ok && bridgePool.rules && typeof bridgePool.rules === 'object') ? bridgePool.rules : cfg.rules;
+  const effectiveExcluded = (bridgePool?.ok && Array.isArray(bridgePool.excludedUids)) ? bridgePool.excludedUids.map(String).filter(Boolean) : cfg.excludedUids;
+  const plan = describePoolPlan(rows, {
+    activeRegion,
+    primaryUid,
+    excludedUids: effectiveExcluded,
+    poolRules: effectiveRules,
+    strategy: effectiveStrategy,
+    accountHealth: health?.accountHealth || null,
+    inflightByUid: bridgePool?.activeInflight || health?.pool?.activeInflight || null,
+    dispatchCountByUid: bridgePool?.dispatchCounts || health?.pool?.dispatchCounts || null,
+    aliases,
+  });
+  return {
+    source,
+    after: cfg.after,
+    mode: effectiveMode,
+    strategy: effectiveStrategy,
+    rules: effectiveRules,
+    excludedUids: effectiveExcluded,
+    envKey: 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
+    pool: {
+      enabled: effectiveMode !== 'off' && (cfg.after > 0 || effectiveMode === 'dispatch'),
+      mode: effectiveMode,
+      failoverAfter: cfg.after,
+      excludedUids: effectiveExcluded,
+      rules: effectiveRules,
+      activeInflight: bridgePool?.activeInflight || health?.pool?.activeInflight || {},
+      dispatchCounts: bridgePool?.dispatchCounts || health?.pool?.dispatchCounts || {},
+      activeRegion,
+      ...plan,
+    },
+  };
+},
+setPoolConfig: async (body) => {
+  const validModes = new Set(['off', 'failover', 'dispatch']);
+  const validStrategies = new Set(['smart', 'manual']);
+  const validTiers = new Set(['prefer', 'auto', 'backup', 'exclude']);
+  const normalizeRule = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const t = String(raw.tier || 'auto').trim().toLowerCase();
+    const tier = validTiers.has(t) ? t : 'auto';
+    const wNum = Number(raw.weight);
+    const weight = Number.isFinite(wNum) && wNum >= 1 ? Math.min(10, Math.round(wNum)) : 1;
+    const rNum = Number(raw.reserve);
+    const reserve = Number.isFinite(rNum) && rNum > 0 ? Math.min(10_000_000, Math.round(rNum * 100) / 100) : 0;
+    if (tier === 'auto' && weight === 1 && reserve === 0) return null;
+    return { tier, weight, reserve };
+  };
+  const stateFilePath = () => process.env.WORKBUDDY_STATE_FILE
+    || join((process.env.WORKBUDDY_DATA_DIR || '').trim() || join(homedir(), '.workbuddy-bridge'), 'state.json');
+  const writeStatePatchAtomic = (patch) => {
+    const target = stateFilePath();
+    let base = {};
+    try {
+      if (existsSync(target)) {
+        const parsed = JSON.parse(readFileSync(target, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+      }
+    } catch { base = {}; }
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null || v === undefined) delete base[k];
+      else base[k] = v;
+    }
+    mkdirSync(dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}.tmp`;
+    writeFileSync(tmp, JSON.stringify(base, null, 2), 'utf8');
+    renameSync(tmp, target);
+  };
+  const syncWatchdog = (afterVal) => {
+    const n = Number(afterVal) > 0 ? Math.floor(afterVal) : 0;
+    config.accountFailoverAfter = n;
+    if (n > 0) {
+      try { startAccountFailoverWatchdog(); } catch { /* 已在跑就忽略 */ }
+    } else {
+      try { stopAccountFailoverWatchdog(); } catch { /* 没有定时器就忽略 */ }
+    }
+  };
+  const probed = await consoleSupervisor.probe().catch(() => null);
+  if (probed?.state === 'running') {
+    const res = await fetch(`${consoleSupervisor.url}/api/pool/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-workbuddy-panel': '1' },
+      body: JSON.stringify(body || {}),
+      signal: AbortSignal.timeout(5000),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!d?.ok) throw new Error(d?.error || `HTTP ${res.status}`);
+    syncWatchdog(d.after);
+    return {
+      source: 'console',
+      after: Number(d.after) || 0,
+      mode: d.mode,
+      strategy: d.strategy,
+      rules: d.rules || {},
+      excludedUids: Array.isArray(d.excludedUids) ? d.excludedUids : [],
+      saved: d.saved !== false,
+    };
+  }
+  const p = stateFilePath();
+  let disk = {};
+  try {
+    if (existsSync(p)) {
+      const parsed = JSON.parse(readFileSync(p, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) disk = parsed;
+    }
+  } catch { disk = {}; }
+  const envNow = readProjectEnv(projectRoot) || {};
+  let after = Number(config.accountFailoverAfter) || 0;
+  const rawDiskMode = String(disk.poolMode || '').trim().toLowerCase();
+  const rawEnvMode = String(envNow.WORKBUDDY_POOL_MODE || '').trim().toLowerCase();
+  let mode = validModes.has(rawDiskMode) ? rawDiskMode : (validModes.has(rawEnvMode) ? rawEnvMode : (after > 0 ? 'dispatch' : 'off'));
+  if (after <= 0 && mode !== 'dispatch') mode = 'off';
+  let strategy = validStrategies.has(String(disk.poolStrategy || '').toLowerCase()) ? String(disk.poolStrategy).toLowerCase() : 'smart';
+  let rules = (disk.poolRules && typeof disk.poolRules === 'object' && !Array.isArray(disk.poolRules)) ? { ...disk.poolRules } : {};
+  let excludedUids = Array.isArray(disk.poolExcludedUids) ? disk.poolExcludedUids.map(String).filter(Boolean) : [];
+  for (const uid of excludedUids) {
+    if (!rules[uid]) rules[uid] = { tier: 'exclude', weight: 1, reserve: 0 };
+    else rules[uid] = { ...rules[uid], tier: 'exclude' };
+  }
+  if (body && body.after !== undefined) {
+    const raw = Number(body.after);
+    after = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : 0;
+  }
+  if (body && body.mode !== undefined) {
+    const m = String(body.mode || '').trim().toLowerCase();
+    if (validModes.has(m)) {
+      mode = m;
+      if (m === 'off') after = 0;
+      else if (after <= 0) after = 10;
+    }
+  } else if (body && body.after !== undefined) {
+    mode = after > 0 ? (mode === 'failover' ? 'failover' : 'dispatch') : 'off';
+  }
+  if (body && body.strategy !== undefined) {
+    const s = String(body.strategy || '').trim().toLowerCase();
+    if (validStrategies.has(s)) strategy = s;
+  }
+  if (body && body.resetRules) {
+    rules = {};
+    excludedUids = [];
+    strategy = 'smart';
+  } else if (body && body.ruleUid) {
+    const id = String(body.ruleUid).trim();
+    if (id) {
+      const cur = rules[id] || { tier: excludedUids.includes(id) ? 'exclude' : 'auto', weight: 1, reserve: 0 };
+      const merged = normalizeRule({
+        tier: body.tier !== undefined ? body.tier : cur.tier,
+        weight: body.weight !== undefined ? body.weight : cur.weight,
+        reserve: body.reserve !== undefined ? body.reserve : cur.reserve,
+      });
+      if (merged) rules[id] = merged;
+      else delete rules[id];
+      excludedUids = Object.entries(rules).filter(([, r]) => r?.tier === 'exclude').map(([k]) => k);
+      if (body.strategy === undefined) {
+        const tVal = String(body.tier || '').toLowerCase();
+        const wVal = Number(body.weight);
+        const rVal = Number(body.reserve);
+        if (tVal === 'prefer' || tVal === 'backup' || (Number.isFinite(wVal) && wVal > 1) || (Number.isFinite(rVal) && rVal > 0)) {
+          strategy = 'manual';
+        }
+      }
+    }
+  } else if (body && body.rules && typeof body.rules === 'object') {
+    const nextRules = {};
+    for (const [k, v] of Object.entries(body.rules)) {
+      const id = String(k || '').trim();
+      const norm = normalizeRule(v);
+      if (id && norm) nextRules[id] = norm;
+    }
+    rules = nextRules;
+    excludedUids = Object.entries(rules).filter(([, r]) => r?.tier === 'exclude').map(([k]) => k);
+  } else if (body && body.toggleExcludeUid) {
+    const id = String(body.toggleExcludeUid).trim();
+    if (id) {
+      const set = new Set(excludedUids);
+      if (body.exclude !== false) {
+        set.add(id);
+        rules[id] = normalizeRule({ ...(rules[id] || {}), tier: 'exclude' }) || { tier: 'exclude', weight: 1, reserve: 0 };
+      } else {
+        set.delete(id);
+        if (rules[id]?.tier === 'exclude') {
+          const norm = normalizeRule({ ...rules[id], tier: 'auto' });
+          if (norm) rules[id] = norm;
+          else delete rules[id];
+        }
+      }
+      excludedUids = [...set];
+    }
+  } else if (body && Array.isArray(body.excludedUids)) {
+    excludedUids = [...new Set(body.excludedUids.map((u) => String(u || '').trim()).filter(Boolean))];
+  }
+  const written = updateProjectEnv(projectRoot, 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER', after > 0 ? String(after) : '');
+  updateProjectEnv(projectRoot, 'WORKBUDDY_POOL_MODE', mode === 'off' ? '' : mode);
+  writeStatePatchAtomic({
+    poolMode: mode,
+    poolStrategy: strategy === 'smart' ? null : strategy,
+    poolRules: Object.keys(rules).length ? rules : null,
+    poolExcludedUids: excludedUids.length ? excludedUids : null,
+  });
+  syncWatchdog(after);
+  await client.setPoolConfig({
+    mode,
+    strategy,
+    failoverAfter: after,
+    excludedUids,
+    rules,
+  }, AbortSignal.timeout(3000)).catch(() => null);
+  return {
+    source: 'local',
+    after,
+    mode,
+    strategy,
+    rules,
+    excludedUids,
     saved: written.ok,
     envFile: written.file,
     ...(written.ok ? {} : { error: written.error }),

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { fmtNum } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import { buildUidColorMap, computePoolVisualSegments, type PoolVisualSegment } from '../../lib/poolPalette';
@@ -22,13 +23,26 @@ export const PoolVisualizerBar: React.FC<PoolVisualizerBarProps> = ({
   const { t } = useI18n();
   const [viewMode, setViewMode] = useState<'capacity' | 'share'>('capacity');
   const [localHoverUid, setLocalHoverUid] = useState<string | null>(null);
-  const [hoverX, setHoverX] = useState<number>(50);
+  const [hoverAnchor, setHoverAnchor] = useState<{ rect: DOMRect; clientX: number } | null>(null);
+  const [tipPos, setTipPos] = useState<{ top: number; left: number; visible: boolean }>({
+    top: -9999,
+    left: -9999,
+    visible: false,
+  });
+  const tipRef = useRef<HTMLDivElement | null>(null);
+  const activeHoverRef = useRef<string | null>(null);
 
   const activeHover = controlledHover !== undefined ? controlledHover : localHoverUid;
-  const setHover = (uid: string | null) => {
+  activeHoverRef.current = activeHover;
+
+  const setHover = useCallback((uid: string | null) => {
     setLocalHoverUid(uid);
+    if (!uid) {
+      setHoverAnchor(null);
+      setTipPos((p) => (p.visible ? { ...p, visible: false } : p));
+    }
     onHoverUid?.(uid);
-  };
+  }, [onHoverUid]);
 
   const colorMap = useMemo(() => buildUidColorMap(pool), [pool]);
   const segments = useMemo(
@@ -46,16 +60,55 @@ export const PoolVisualizerBar: React.FC<PoolVisualizerBarProps> = ({
   const barHeight = variant === 'hero' ? 'h-[8px]' : 'h-[11px]';
 
   const handleMouseMoveSeg = (e: React.MouseEvent<HTMLButtonElement>, seg: PoolVisualSegment) => {
-    const parent = e.currentTarget.parentElement;
-    if (parent) {
-      const rect = parent.getBoundingClientRect();
-      if (rect.width > 0) {
-        const pct = Math.max(8, Math.min(92, ((e.clientX - rect.left) / rect.width) * 100));
-        setHoverX(pct);
-      }
-    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    setHoverAnchor({ rect, clientX: e.clientX });
     if (activeHover !== seg.uid) setHover(seg.uid);
   };
+
+  const handleFocusSeg = (e: React.FocusEvent<HTMLButtonElement>, seg: PoolVisualSegment) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setHoverAnchor({ rect, clientX: rect.left + rect.width / 2 });
+    if (activeHover !== seg.uid) setHover(seg.uid);
+  };
+
+  useLayoutEffect(() => {
+    if (!hoveredSeg || !hoverAnchor) {
+      setTipPos((p) => (p.visible ? { ...p, visible: false } : p));
+      return;
+    }
+    const el = tipRef.current;
+    const tipW = el?.offsetWidth || 180;
+    const tipH = el?.offsetHeight || 48;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 10;
+    const rawX = hoverAnchor.clientX;
+    const left = Math.max(12, Math.min(rawX - tipW / 2, vw - tipW - 12));
+    // Prefer above; flip below if top would collide with sticky header (~60px) or viewport top.
+    let top = hoverAnchor.rect.top - tipH - gap;
+    if (top < 64 && hoverAnchor.rect.bottom + gap + tipH <= vh - 12) {
+      top = hoverAnchor.rect.bottom + gap;
+    } else if (top < 12) {
+      top = Math.max(12, Math.min(vh - tipH - 12, hoverAnchor.rect.bottom + gap));
+    }
+    setTipPos({ top, left, visible: true });
+  }, [hoveredSeg, hoverAnchor]);
+
+  useEffect(() => {
+    const dismiss = () => {
+      if (activeHoverRef.current || hoverAnchor) {
+        setHover(null);
+      }
+    };
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    window.addEventListener('blur', dismiss);
+    return () => {
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+      window.removeEventListener('blur', dismiss);
+    };
+  }, [hoverAnchor, setHover]);
 
   return (
     <div className={variant === 'hero' ? 'relative flex-1 min-w-[160px]' : 'space-y-2.5'}>
@@ -130,16 +183,20 @@ export const PoolVisualizerBar: React.FC<PoolVisualizerBarProps> = ({
         </div>
       )}
 
-      {/* Multi-Account Segmented Track + Floating Tooltip */}
+      {/* Multi-Account Segmented Track + Portal Floating Tooltip (never clipped by .wb-kpi overflow or stacking contexts) */}
       <div className="relative">
-        {hoveredSeg && (
+        {hoveredSeg && tipPos.top > -500 && createPortal(
           <div
-            className="pointer-events-none absolute bottom-full mb-2 z-30 -translate-x-1/2 whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-[11px] leading-snug"
+            ref={tipRef}
+            role="tooltip"
+            className="pointer-events-none fixed z-[95] whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-[11px] leading-snug"
             style={{
-              left: `${hoverX}%`,
+              top: `${tipPos.top}px`,
+              left: `${tipPos.left}px`,
+              opacity: tipPos.visible ? 1 : 0,
               background: 'var(--surface-elevated)',
               border: `1px solid ${hoveredSeg.color.border}`,
-              boxShadow: 'var(--shadow-lift)',
+              boxShadow: 'var(--shadow-popover)',
               color: 'var(--text)',
             }}
           >
@@ -169,7 +226,8 @@ export const PoolVisualizerBar: React.FC<PoolVisualizerBarProps> = ({
                 <span>{t(`留底 ${fmtNum(hoveredSeg.reserve)}`, `res ${fmtNum(hoveredSeg.reserve)}`)}</span>
               )}
             </div>
-          </div>
+          </div>,
+          document.body,
         )}
 
         <div
@@ -186,6 +244,8 @@ export const PoolVisualizerBar: React.FC<PoolVisualizerBarProps> = ({
                 type="button"
                 onMouseEnter={(e) => handleMouseMoveSeg(e, seg)}
                 onMouseMove={(e) => handleMouseMoveSeg(e, seg)}
+                onFocus={(e) => handleFocusSeg(e, seg)}
+                onBlur={() => setHover(null)}
                 onClick={(e) => onSelectUid?.(seg.uid, e.currentTarget)}
                 className={`wb-pool-seg h-full cursor-pointer ${seg.expiringRemain > 0 ? 'is-expiring' : ''} ${isHovered ? 'is-hovered' : ''}`}
                 style={{

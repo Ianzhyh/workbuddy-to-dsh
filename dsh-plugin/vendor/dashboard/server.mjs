@@ -2267,7 +2267,10 @@ async function handleConsoleRequest(req, res) {
       };
       try {
         if (action === 'add') {
-          const port = await multiBridge.allocatePort();
+          const port = await multiBridge.allocatePort(reg.instances.map((x) => x.port));
+          if (port === Number(realBridgeConfig.port) || reg.instances.some((x) => Number(x.port) === port)) {
+            throw new Error(`分配的端口 ${port} 与已有桥冲突，已中止创建`);
+          }
           const id = multiBridge.nextId(reg.instances);
           /*
            * 新建桥从空白环境起步：绝不继承 .env 里钉住的桥1 国内桌面登录文件，
@@ -2319,6 +2322,9 @@ async function handleConsoleRequest(req, res) {
         if (action === 'stop') {
           const inst = findInst(body.id);
           if (!inst) throw new Error(`找不到桥${body.id}`);
+          if (inst.id !== 1 && Number(inst.port) === Number(realBridgeConfig.port)) {
+            throw new Error(`桥${inst.id} 与桥1 共用端口 ${inst.port}，已拒绝停止以免误停桥1`);
+          }
           const r = inst.id === 1
             ? await runBridgeLifecycle(() => stopBridgeAndWait(inst.port))
             : await multiBridge.stopInstance(inst);
@@ -2329,17 +2335,24 @@ async function handleConsoleRequest(req, res) {
           if (!inst) throw new Error(`找不到桥${body.id}`);
           if (inst.id === 1) throw new Error('桥1 是控制台默认实例，不能删除');
           if (reg.instances.length <= 1) throw new Error('至少保留一个桥实例');
-          const stopped = await multiBridge.stopInstance(inst);
-          if (!stopped.stopped && stopped.refused) throw new Error(stopped.reason || '删除前停止桥失败');
+          const sharesPrimaryPort = Number(inst.port) === Number(realBridgeConfig.port)
+            || reg.instances.some((x) => x.id !== inst.id && Number(x.port) === Number(inst.port));
+          if (!sharesPrimaryPort) {
+            const stopped = await multiBridge.stopInstance(inst);
+            if (!stopped.stopped && stopped.refused) throw new Error(stopped.reason || '删除前停止桥失败');
+          }
           reg.instances = reg.instances.filter((x) => x.id !== inst.id);
           if (reg.activeId === inst.id) reg.activeId = reg.instances[0].id;
           multiBridge.writeRegistry(reg);
-          return sendJson(res, 200, { ok: true, action, id: inst.id, activeId: reg.activeId });
+          return sendJson(res, 200, { ok: true, action, id: inst.id, activeId: reg.activeId, skippedStop: sharesPrimaryPort });
         }
         if (action === 'account') {
           const inst = findInst(body.id);
           if (!inst) throw new Error(`找不到桥${body.id}`);
           if (inst.id === 1) throw new Error('桥1 请在账号页切换账号；绑定账号用于额外桥实例');
+          if (Number(inst.port) === Number(realBridgeConfig.port)) {
+            throw new Error(`桥${inst.id} 与桥1 共用端口 ${inst.port}，请先删除该异常实例后重新添加`);
+          }
           const authFile = String(body.authFile || '').trim();
           if (!isRegularInfoFile(authFile)) throw new Error(`登录文件无效或不存在（需为 .info 文件）：${authFile}`);
           const stopped = await multiBridge.stopInstance(inst);

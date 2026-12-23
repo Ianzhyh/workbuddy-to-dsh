@@ -391,6 +391,7 @@ body.dark .wb-root,
 .wb-req-table td.wb-req-result{white-space:nowrap;min-width:122px}
 .wb-req-table .wb-req-kind{display:block;margin-top:2px;font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8))}
 .wb-req-table .wb-req-result.click{cursor:pointer}
+.wb-req-uid{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;line-height:16px;vertical-align:middle;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14))}
 /* 操作列（按钮）：永不换行 */
 .wb-table td.wb-actions-col,.wb-table th.wb-actions-col{white-space:nowrap;width:1%;text-align:right}
 .wb-table td.wb-actions-col>.wb-btn+.wb-btn{margin-left:6px}
@@ -451,8 +452,8 @@ body.dark .wb-root,
 .wb-model-detail-id{margin-left:0;max-width:55%;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 /* 详情按用途拆成独立模块：参数区有边界、有标题、有保存方式，不再是一屏连续文本。 */
 .wb-detail-modules{display:flex;flex-direction:column;gap:12px}
-.wb-detail-module{border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001a,#ffffff1f));border-radius:12px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));overflow:hidden}
-.wb-detail-module-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border-bottom:.5px solid var(--dsw-alias-border-l1,light-dark(#0000000a,#ffffff0f));background:var(--dsw-alias-interactive-bg-hover,light-dark(#26314808,#ffffff0a))}
+.wb-detail-module{border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001a,#ffffff1f));border-radius:12px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226))}
+.wb-detail-module-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:11.5px 11.5px 0 0;border-bottom:.5px solid var(--dsw-alias-border-l1,light-dark(#0000000a,#ffffff0f));background:var(--dsw-alias-interactive-bg-hover,light-dark(#26314808,#ffffff0a))}
 .wb-detail-module-head strong{display:block;font-size:12.5px;line-height:18px}
 .wb-detail-module-head p{margin:2px 0 0;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));font-size:11.5px;line-height:17px}
 .wb-detail-module-tag{flex:none;padding:1px 8px;border-radius:999px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001a,#ffffff1f));color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));font-size:10.5px;line-height:17px;white-space:nowrap}
@@ -676,7 +677,7 @@ body.dark .wb-root,
 .wb-usage-range-label{font-size:10.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));font-variant-numeric:tabular-nums;white-space:nowrap}
 .wb-usage-range-label.is-loading{color:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb))}
 .wb-chart-wrap{min-width:0;position:relative}
-.wb-chart-tooltip{position:absolute;top:2px;transform:translateX(-50%);z-index:var(--wb-z-tooltip,10);min-width:150px;max-width:250px;padding:8px 10px;border-radius:10px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));box-shadow:0 8px 22px light-dark(rgba(16,24,40,.14),rgba(0,0,0,.42));pointer-events:none;font-size:10.5px;line-height:16px}
+.wb-chart-tooltip{position:absolute;top:2px;transform:translateX(-50%);z-index:var(--wb-z-tooltip,10);min-width:140px;max-width:min(250px,calc(100% - 8px));padding:8px 10px;border-radius:10px;background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#202226));border:.5px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));box-shadow:0 8px 22px light-dark(rgba(16,24,40,.14),rgba(0,0,0,.42));pointer-events:none;font-size:10.5px;line-height:16px}
 .wb-chart-tooltip>strong{display:block;margin-bottom:4px;font-size:11px}
 .wb-chart-tooltip>div{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:1px 0;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
 .wb-chart-tooltip>div>span{flex:1;min-width:0;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
@@ -1638,6 +1639,30 @@ body.dark .wb-root,
   margin:9px 0 0;font-size:11.5px;line-height:1.55;
   color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));
 }
+/* ── 多号协同池可视化与规则配置 ── */
+.wb-pool-box{margin-top:10px;padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l1,light-dark(#00000010,#ffffff1a));display:flex;flex-direction:column;gap:8px;min-width:0}
+.wb-pool-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:600}
+.wb-pool-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));font-variant-numeric:tabular-nums}
+.wb-pool-bar-track{height:10px;width:100%;border-radius:999px;overflow:hidden;display:flex;gap:1.5px;padding:1px;box-sizing:border-box;background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24))}
+.wb-pool-bar-track.is-compact{height:8px}
+.wb-pool-seg{border:0;padding:0;margin:0;height:100%;cursor:pointer;transition:width .28s cubic-bezier(.22,1,.36,1),filter .14s ease,opacity .14s ease,transform .14s ease;min-width:3px}
+.wb-pool-seg:hover,.wb-pool-seg.is-hovered{filter:brightness(1.08);transform:scaleY(1.18)}
+.wb-pool-seg.is-expiring{background-image:linear-gradient(90deg,rgba(251,191,36,.38) 0%,rgba(251,191,36,0) 68%)}
+.wb-pool-hatched{height:100%;flex:none;border-radius:0 999px 999px 0;background-image:repeating-linear-gradient(-45deg,rgba(127,127,140,.38),rgba(127,127,140,.38) 3px,rgba(127,127,140,.14) 3px,rgba(127,127,140,.14) 6px)}
+.wb-pool-legend{display:flex;flex-wrap:wrap;gap:5px}
+.wb-pool-chip{appearance:none;display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;cursor:pointer;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480a,#ffffff0e));border:.5px solid var(--dsw-alias-border-l1,light-dark(#00000012,#ffffff1a));transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.wb-pool-chip:hover,.wb-pool-chip.is-active{color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb));border-color:var(--dsw-alias-border-l3,light-dark(#00000033,#ffffff40))}
+.wb-pool-dot{width:7px;height:7px;border-radius:50%;flex:none}
+.wb-pool-bar-wrap{position:relative;min-width:0}
+.wb-pool-tip{position:absolute;z-index:9999;pointer-events:none;white-space:nowrap;padding:6px 10px;border-radius:10px;font-size:11px;line-height:1.4;color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb));background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#222428));border:1px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));box-shadow:0 10px 28px light-dark(rgba(16,24,40,.16),rgba(0,0,0,.55))}
+.wb-pool-editor{margin-top:2px;padding:10px 12px;border-radius:12px;background:var(--dsw-alias-interactive-bg-hover,light-dark(#26314806,#ffffff08));border:.5px solid var(--dsw-alias-border-l2,light-dark(#00000018,#ffffff22));display:flex;flex-direction:column;gap:9px;min-width:0}
+.wb-pool-editor-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.wb-pool-editor-title{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;font-weight:600}
+.wb-pool-editor-title>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wb-pool-tier-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.wb-pool-presets{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.wb-pool-sec-label{font-size:11px;font-weight:600;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
+@media (prefers-reduced-motion: reduce){.wb-pool-seg{transition:none}}
 
 /* ═══════════════════ 对话导入（三级折叠）═══════════════════════════ */
 /*
@@ -1935,6 +1960,9 @@ body.dark .wb-root,
       '读取失败': 'Failed to read',
       '正在检测控制台…': 'Detecting console…',
       '启动控制台': 'Start console',
+      '带托盘进入控制台': 'Console + tray',
+      '已启动控制台并拉起托盘图标。': 'Console started with tray icon.',
+      '控制台已就绪（当前系统暂不支持托盘图标）。': 'Console ready (tray icon is Windows-only).',
       '重新诊断': 'Re-diagnose',
       '复制诊断包': 'Copy diagnostic bundle',
       '确定停止桥？正在进行的请求会被中断。': 'Stop the bridge? In-flight requests will be interrupted.',
@@ -3418,6 +3446,7 @@ body.dark .wb-root,
       [/^缺失：([^。]+)$/, 'Missing: $1'],
       /* `建议（<项名>）：<hint>` 是拼接串（源码里三段相加），整串查不到词条 */
       [/^建议（(.+)）：(.+)$/, (m, who, hint) => 'Suggestions (' + translateText(who) + '): ' + translateText(hint)],
+      [/^控制台已就绪，但托盘启动失败：(.+)$/, 'Console ready, but tray failed to start: $1'],
       [/^建议：(.+)$/, (m, h) => 'Suggestion: ' + translateText(h)],
       /* 概览：权益包计数 + 归属账号 */
       [/^归属账号 (.+)（与桥一致）$/, 'Owner account $1 (matches the bridge)'],
@@ -4537,7 +4566,11 @@ body.dark .wb-root,
       if (availability.state === 'console-down') {
         return h(Card, { title: feature },
           h(Alert, null, '这项功能由控制台提供（它保证 .state.json 只有一个写者，两边才不会不同步）。'),
-          h(Btn, { primary: true, disabled: busy, onClick: onStartConsole }, '启动控制台'));
+          h('div', { className: 'wb-actions' },
+            h(Btn, { primary: true, disabled: busy, onClick: onStartConsole }, '启动控制台'),
+            props.onStartConsoleWithTray
+              ? h(Btn, { disabled: busy, onClick: props.onStartConsoleWithTray }, '带托盘进入控制台')
+              : null));
       }
       if (availability.state === 'error') {
         return h(Card, { title: feature }, h(Alert, { bad: true }, availability.error));
@@ -6173,6 +6206,7 @@ body.dark .wb-root,
             h(Btn, { disabled: busy, onClick: () => onAct('restart') }, '重启桥'),
             h(Btn, { disabled: busy, onClick: () => onAct('stop') }, '停止桥'),
             h(Btn, { disabled: busy, onClick: () => onAct('console-start') }, '启动控制台'),
+            h(Btn, { disabled: busy, onClick: () => onAct('console-start-tray') }, '带托盘进入控制台'),
             h(Btn, { disabled: busy, onClick: () => reload() }, '刷新状态'),
             h(Btn, { onClick: () => onOpenTab('diagnose') }, '去诊断 →'),
             h(Btn, { disabled: busy, onClick: report }, '复制诊断报告'),
@@ -6980,8 +7014,375 @@ body.dark .wb-root,
       return h('div', { ref: listRef, style: { marginTop: '10px' } }, children);
     }
 
+    // ─────────────────────────── 多号协同池控件 ───────────────────────────
+    const WB_POOL_PALETTE = [
+      { hex: '#3b82f6', soft: 'rgba(59,130,246,.14)', border: 'rgba(59,130,246,.42)' },
+      { hex: '#10b981', soft: 'rgba(16,185,129,.14)', border: 'rgba(16,185,129,.42)' },
+      { hex: '#8b5cf6', soft: 'rgba(139,92,246,.14)', border: 'rgba(139,92,246,.42)' },
+      { hex: '#06b6d4', soft: 'rgba(6,182,212,.14)', border: 'rgba(6,182,212,.42)' },
+      { hex: '#f43f5e', soft: 'rgba(244,63,94,.14)', border: 'rgba(244,63,94,.42)' },
+      { hex: '#f59e0b', soft: 'rgba(245,158,11,.15)', border: 'rgba(245,158,11,.44)' },
+    ];
+    function poolFmtNum(v) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return '0';
+      return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    }
+    function PoolControls({ poolData, poolBusy, onSavePool, en, compact, accountsHint }) {
+      const [viewMode, setViewMode] = useState('capacity');
+      const [hoverUid, setHoverUid] = useState('');
+      const [hoverX, setHoverX] = useState(0);
+      const [tipFlipDown, setTipFlipDown] = useState(false);
+      const [tipLeftPx, setTipLeftPx] = useState(null);
+      const [selectedUid, setSelectedUid] = useState('');
+      const [localWeight, setLocalWeight] = useState(1);
+      const [reserveInput, setReserveInput] = useState('0');
+      const wrapRef = useRef(null);
+      const tipRef = useRef(null);
+
+      const mode = String(poolData?.mode || (Number(poolData?.after) > 0 ? 'dispatch' : 'off'));
+      const strategy = String(poolData?.strategy || 'smart');
+      const rules = (poolData?.rules && typeof poolData.rules === 'object') ? poolData.rules : {};
+      const excludedSet = new Set(Array.isArray(poolData?.excludedUids) ? poolData.excludedUids.map(String) : []);
+      const pool = poolData?.pool || null;
+      const queue = Array.isArray(pool?.queuePreview) ? pool.queuePreview : [];
+      const hasCustom = strategy === 'manual' || Object.keys(rules).length > 0 || excludedSet.size > 0;
+
+      const colorMap = useMemo(() => {
+        const map = new Map();
+        queue.forEach((e, i) => {
+          const uid = String(e?.uid || '');
+          if (uid && !map.has(uid)) map.set(uid, WB_POOL_PALETTE[i % WB_POOL_PALETTE.length]);
+        });
+        Object.keys(pool?.priorityByUid || {}).forEach((uid) => {
+          if (uid && !map.has(uid)) map.set(uid, WB_POOL_PALETTE[map.size % WB_POOL_PALETTE.length]);
+        });
+        return map;
+      }, [queue, pool]);
+
+      const segments = useMemo(() => {
+        if (!queue.length) return [];
+        const modeView = compact ? 'capacity' : viewMode;
+        if (modeView === 'share') {
+          const weighted = queue.filter((e) => (Number(e.sharePct) || 0) > 0);
+          const list = weighted.length ? weighted : queue;
+          const totalW = list.reduce((s, e) => s + Math.max(1, Number(e.sharePct) || Number(e.weight) || 1), 0);
+          return list.map((e, i) => {
+            const uid = String(e.uid || 'idx-' + i);
+            const raw = totalW > 0 ? (Math.max(1, Number(e.sharePct) || Number(e.weight) || 1) / totalW) * 100 : 100 / list.length;
+            return {
+              ...e, uid,
+              label: e.label || uid.slice(0, 8),
+              rank: e.rank ?? (i + 1),
+              color: colorMap.get(uid) || WB_POOL_PALETTE[i % WB_POOL_PALETTE.length],
+              widthPct: Math.max(2, Math.round(raw * 10) / 10),
+              sharePct: Number(e.sharePct) || Math.round(raw),
+            };
+          });
+        }
+        const unlimited = Boolean(pool?.unlimited);
+        const allocPctTotal = unlimited ? 100 : Math.max(0, Math.min(100, Number(pool?.allocatablePct ?? pool?.pooledPct ?? 0)));
+        const allocSum = queue.reduce((s, e) => s + Math.max(0, Number(e.allocatable) || 0), 0);
+        return queue.map((e, i) => {
+          const uid = String(e.uid || 'idx-' + i);
+          const alloc = Math.max(0, Number(e.allocatable) || 0);
+          const frac = unlimited ? (1 / queue.length) : (allocSum > 0 ? alloc / allocSum : (1 / queue.length));
+          return {
+            ...e, uid,
+            label: e.label || uid.slice(0, 8),
+            rank: e.rank ?? (i + 1),
+            color: colorMap.get(uid) || WB_POOL_PALETTE[i % WB_POOL_PALETTE.length],
+            widthPct: Math.max(2, Math.round(frac * allocPctTotal * 10) / 10),
+            capPct: Number(e.capPct) || 0,
+            sharePct: Number(e.sharePct) || 0,
+          };
+        });
+      }, [queue, viewMode, compact, pool, colorMap]);
+
+      const hoveredSeg = segments.find((s) => s.uid === hoverUid) || null;
+      const resPct = (!compact && viewMode === 'share') ? 0 : Math.max(0, Math.min(100, Number(pool?.reservedPct) || 0));
+
+      const updateHover = (el, clientX, uid) => {
+        const wrap = wrapRef.current;
+        if (wrap) {
+          const wr = wrap.getBoundingClientRect();
+          const x = Math.max(0, Math.min(wr.width, (Number.isFinite(clientX) ? clientX : (el.getBoundingClientRect().left + el.getBoundingClientRect().width / 2)) - wr.left));
+          setHoverX(x);
+          setTipFlipDown(wr.top < 110);
+        }
+        setHoverUid(uid);
+      };
+
+      useEffect(() => {
+        if (!hoveredSeg) {
+          setTipLeftPx(null);
+          return undefined;
+        }
+        const clamp = () => {
+          const wrap = wrapRef.current;
+          const tip = tipRef.current;
+          if (!wrap || !tip) return;
+          const w = wrap.getBoundingClientRect().width;
+          const tw = tip.offsetWidth || 160;
+          const left = Math.max(0, Math.min(hoverX - tw / 2, Math.max(0, w - tw)));
+          setTipLeftPx(left);
+        };
+        clamp();
+        const raf = requestAnimationFrame(clamp);
+        return () => cancelAnimationFrame(raf);
+      }, [hoveredSeg, hoverX]);
+
+      useEffect(() => {
+        const dismiss = () => { setHoverUid(''); setTipLeftPx(null); };
+        window.addEventListener('scroll', dismiss, true);
+        window.addEventListener('resize', dismiss);
+        return () => {
+          window.removeEventListener('scroll', dismiss, true);
+          window.removeEventListener('resize', dismiss);
+        };
+      }, []);
+
+      const editEntry = selectedUid ? (queue.find((e) => String(e.uid) === selectedUid) || null) : null;
+      const editHint = !editEntry && selectedUid && Array.isArray(accountsHint)
+        ? accountsHint.find((a) => String(a?.userId || a?.uid || '') === selectedUid)
+        : null;
+      const editRule = selectedUid
+        ? (rules[selectedUid] || { tier: excludedSet.has(selectedUid) ? 'exclude' : 'auto', weight: 1, reserve: 0 })
+        : null;
+
+      useEffect(() => {
+        if (!selectedUid || !editRule) return;
+        setLocalWeight(Number(editRule.weight) || 1);
+        setReserveInput(String(Number(editRule.reserve) || 0));
+      }, [selectedUid, editRule?.weight, editRule?.reserve]);
+
+      const modeOptions = [
+        { v: 'off', zh: '关闭', en: 'Off' },
+        { v: 'failover', zh: '仅异常换号', en: 'Failover' },
+        { v: 'dispatch', zh: '多号协同', en: 'Collaborative' },
+      ];
+      const tierOptions = [
+        { v: 'prefer', zh: '优先用', en: 'First', hintZh: '新对话优先消耗这个号；有多个「优先用」时按下方份数分配。', hintEn: 'Drains this account first; splits among multiple First accounts by share.' },
+        { v: 'auto', zh: '一起用', en: 'Share', hintZh: '和同区其他账号自动轮流分摊；3 天内快到期的积分会先花掉。', hintEn: 'Shares evenly across same-region accounts; drains <=3d expiring packs first.' },
+        { v: 'backup', zh: '仅备用', en: 'Backup', hintZh: '平时不动它；只有主力账号限流、报错或额度用光时才顶上。', hintEn: 'Stands by until primary accounts hit limits or run out.' },
+        { v: 'exclude', zh: '先不用', en: 'Pause', hintZh: '暂时移出多号共用，不分配新对话（登录凭据仍保留）。', hintEn: 'Temporarily paused from pool dispatch; login stays saved.' },
+      ];
+
+      const editColor = (selectedUid && colorMap.get(selectedUid)) || WB_POOL_PALETTE[0];
+      const editTier = editRule?.tier || 'auto';
+      const editReserve = Number(editRule?.reserve) || 0;
+      const editLabel = editEntry?.label || editHint?.alias || editHint?.nickname || editHint?.displayName || (selectedUid ? selectedUid.slice(0, 8) : '');
+      const peerWeight = editEntry
+        ? queue.reduce((s, e) => (String(e.uid) !== selectedUid && Number(e.sharePct) > 0 ? s + (Number(e.weight) || 1) : s), 0)
+        : 0;
+      const livePct = (editTier === 'exclude' || editTier === 'backup')
+        ? 0
+        : (peerWeight + localWeight > 0 ? Math.max(1, Math.round((localWeight / (peerWeight + localWeight)) * 100)) : 100);
+
+      const modeTone = mode === 'dispatch' ? 'ok' : (mode === 'failover' ? 'warn' : '');
+      const modeText = mode === 'dispatch'
+        ? (en ? 'Collaborative' : '协同分流中')
+        : (mode === 'failover' ? (en ? 'Failover only' : '仅异常换号') : (en ? 'Off' : '未启用'));
+
+      return h('div', { className: 'wb-pool-box', 'data-testid': compact ? 'wb-rail-pool' : 'wb-panel-pool' },
+        h('div', { className: 'wb-pool-head' },
+          h('span', null, en ? 'Multi-account pool' : '多号协同池'),
+          h(Pill, { tone: modeTone, text: modeText })),
+        h('div', { className: 'wb-rail-seg' },
+          modeOptions.map((o) => h(Btn, {
+            key: o.v, sm: true, primary: mode === o.v, disabled: poolBusy,
+            onClick: () => { void onSavePool({ mode: o.v }); },
+          }, en ? o.en : o.zh))),
+        mode === 'dispatch'
+          ? h(Fragment, null,
+            h('div', { className: 'wb-pool-summary' },
+              h('div', { className: 'wb-rail-seg', style: { gap: '4px' } },
+                h(Btn, {
+                  sm: true, primary: strategy !== 'manual', disabled: poolBusy,
+                  onClick: () => { void onSavePool({ strategy: 'smart' }); },
+                }, en ? 'Smart' : '智能优先'),
+                h(Btn, {
+                  sm: true, primary: strategy === 'manual', disabled: poolBusy,
+                  onClick: () => { void onSavePool({ strategy: 'manual' }); },
+                }, en ? 'Custom' : '自定义配比'),
+                hasCustom
+                  ? h(Btn, {
+                    sm: true, disabled: poolBusy,
+                    onClick: () => { void onSavePool({ resetRules: true }); setSelectedUid(''); },
+                    title: en ? 'Reset all accounts to smart default' : '全部恢复为默认智能均衡、无留底',
+                  }, en ? 'Reset' : '恢复智能')
+                  : null),
+              !compact && segments.length > 0
+                ? h('div', { className: 'wb-rail-seg', style: { gap: '4px' } },
+                  h(Btn, { sm: true, primary: viewMode === 'capacity', onClick: () => setViewMode('capacity') }, en ? 'Balances' : '各号余量'),
+                  h(Btn, { sm: true, primary: viewMode === 'share', onClick: () => setViewMode('share') }, en ? 'Split %' : '分配比例'))
+                : null),
+            pool
+              ? h('div', { className: 'wb-pool-summary' },
+                h('span', { 'data-wb-raw': '' },
+                  pool.unlimited
+                    ? (en ? `Pool: ${pool.pooledCount} accounts · ∞` : `可用总池 ${pool.pooledCount} 号 · 不限量 ∞`)
+                    : (en
+                      ? `Pool ${poolFmtNum(pool.pooledAllocatable ?? pool.pooledRemain ?? 0)} / ${poolFmtNum(pool.pooledCapacity ?? pool.pooledRemain ?? 0)} (${pool.allocatablePct ?? pool.pooledPct ?? 0}%)`
+                      : `可用总池 ${poolFmtNum(pool.pooledAllocatable ?? pool.pooledRemain ?? 0)} / ${poolFmtNum(pool.pooledCapacity ?? pool.pooledRemain ?? 0)}（${pool.allocatablePct ?? pool.pooledPct ?? 0}%）`)),
+                Number(pool.pooledReserved || 0) > 0
+                  ? h(Pill, { tone: '', text: en ? `Reserved ${poolFmtNum(pool.pooledReserved)}` : `已留底 ${poolFmtNum(pool.pooledReserved)}` })
+                  : null,
+                Number(pool.expiringTotal || 0) > 0
+                  ? h(Pill, { tone: 'warn', text: en ? `${poolFmtNum(pool.expiringTotal)} expiring` : `临期先花 ${poolFmtNum(pool.expiringTotal)}` })
+                  : null)
+              : h('p', { className: 'wb-note', style: { margin: 0 } },
+                en ? 'Waiting for bridge quota snapshot to draw pool capacity bar…' : '等待桥返回各号余额后显示协同容量条…'),
+            segments.length > 0
+              ? h(Fragment, null,
+                h('div', { ref: wrapRef, className: 'wb-pool-bar-wrap' },
+                  hoveredSeg
+                    ? h('div', {
+                      ref: tipRef,
+                      role: 'tooltip',
+                      className: 'wb-pool-tip',
+                      style: {
+                        left: tipLeftPx !== null ? tipLeftPx + 'px' : '0px',
+                        ...(tipFlipDown ? { top: 'calc(100% + 8px)' } : { bottom: 'calc(100% + 8px)' }),
+                        visibility: tipLeftPx !== null ? 'visible' : 'hidden',
+                        borderColor: hoveredSeg.color.border,
+                      },
+                    },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', fontWeight: 600 } },
+                      h('span', { className: 'wb-pool-dot', style: { background: hoveredSeg.color.hex } }),
+                      h('span', null, '#' + hoveredSeg.rank),
+                      h('span', { 'data-wb-raw': '' }, hoveredSeg.label),
+                      hoveredSeg.sharePct > 0 ? h('span', null, '~' + hoveredSeg.sharePct + '%') : null),
+                    h('div', { style: { opacity: 0.78, fontSize: '10.5px', marginTop: '2px' } },
+                      (pool?.unlimited ? '∞' : `${poolFmtNum(hoveredSeg.allocatable)} / ${poolFmtNum(hoveredSeg.capacity || hoveredSeg.remain)}`)
+                        + (hoveredSeg.weight > 1 ? ` · ×${hoveredSeg.weight}` : '')
+                        + (hoveredSeg.expiringRemain > 0 ? (en ? ` · ${poolFmtNum(hoveredSeg.expiringRemain)} exp` : ` · 临期 ${poolFmtNum(hoveredSeg.expiringRemain)}`) : '')
+                        + (hoveredSeg.reserve > 0 ? (en ? ` · res ${poolFmtNum(hoveredSeg.reserve)}` : ` · 留底 ${poolFmtNum(hoveredSeg.reserve)}`) : '')))
+                    : null,
+                  h('div', {
+                    className: 'wb-pool-bar-track' + (compact ? ' is-compact' : ''),
+                    onMouseLeave: () => { setHoverUid(''); setTipLeftPx(null); },
+                  },
+                  segments.map((seg, i) => h('button', {
+                    key: seg.uid,
+                    type: 'button',
+                    className: 'wb-pool-seg' + (seg.expiringRemain > 0 ? ' is-expiring' : '') + (hoverUid === seg.uid ? ' is-hovered' : ''),
+                    style: {
+                      width: seg.widthPct + '%',
+                      backgroundColor: seg.color.hex,
+                      opacity: hoverUid && hoverUid !== seg.uid ? 0.35 : 1,
+                      borderRadius: [
+                        i === 0 ? '999px' : '3px',
+                        i === segments.length - 1 && resPct === 0 ? '999px' : '3px',
+                        i === segments.length - 1 && resPct === 0 ? '999px' : '3px',
+                        i === 0 ? '999px' : '3px',
+                      ].join(' '),
+                    },
+                    'aria-label': `${seg.label} ${seg.capPct || seg.sharePct}%`,
+                    onMouseEnter: (e) => updateHover(e.currentTarget, e.clientX, seg.uid),
+                    onMouseMove: (e) => updateHover(e.currentTarget, e.clientX, seg.uid),
+                    onFocus: (e) => updateHover(e.currentTarget, NaN, seg.uid),
+                    onBlur: () => { setHoverUid(''); setTipLeftPx(null); },
+                    onClick: () => setSelectedUid((prev) => (prev === seg.uid ? '' : seg.uid)),
+                  })),
+                  resPct > 0
+                    ? h('div', {
+                      className: 'wb-pool-hatched',
+                      style: { width: resPct + '%' },
+                      title: en ? `Protected reserve: ${poolFmtNum(pool?.pooledReserved || 0)}` : `手动留底总额：${poolFmtNum(pool?.pooledReserved || 0)} 积分`,
+                    })
+                    : null)),
+                h('div', { className: 'wb-pool-legend' },
+                  segments.map((seg) => {
+                    const active = selectedUid === seg.uid || hoverUid === seg.uid;
+                    return h('button', {
+                      key: seg.uid,
+                      type: 'button',
+                      className: 'wb-pool-chip' + (active ? ' is-active' : ''),
+                      style: active ? { background: seg.color.soft, borderColor: seg.color.border } : undefined,
+                      onMouseEnter: () => setHoverUid(seg.uid),
+                      onMouseLeave: () => setHoverUid(''),
+                      onClick: () => setSelectedUid((prev) => (prev === seg.uid ? '' : seg.uid)),
+                    },
+                    h('span', { className: 'wb-pool-dot', style: { background: seg.color.hex } }),
+                    h('span', { style: { opacity: 0.7 } }, '#' + seg.rank),
+                    h('span', { 'data-wb-raw': '', style: { maxWidth: compact ? '96px' : '128px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, seg.label),
+                    h('b', { style: { fontVariantNumeric: 'tabular-nums' } },
+                      (!compact && viewMode === 'share')
+                        ? (seg.sharePct > 0 ? seg.sharePct + '%' : (en ? 'backup' : '备用'))
+                        : (pool?.unlimited ? '∞' : (seg.capPct + '%'))));
+                  })))
+              : null,
+            selectedUid
+              ? h('div', { className: 'wb-pool-editor' },
+                h('div', { className: 'wb-pool-editor-head' },
+                  h('div', { className: 'wb-pool-editor-title' },
+                    h('span', { className: 'wb-pool-dot', style: { background: editColor.hex } }),
+                    h('span', { 'data-wb-raw': '' }, editLabel)),
+                  h('div', { className: 'wb-rail-seg', style: { gap: '4px' } },
+                    (editTier !== 'auto' || (Number(editRule?.weight) || 1) !== 1 || editReserve > 0)
+                      ? h(Btn, { sm: true, disabled: poolBusy, onClick: () => { void onSavePool({ ruleUid: selectedUid, tier: 'auto', weight: 1, reserve: 0 }); } }, en ? 'Default' : '恢复默认')
+                      : null,
+                    h(Btn, { sm: true, onClick: () => setSelectedUid('') }, en ? 'Done' : '收起'))),
+                h('div', { className: 'wb-pool-sec-label' }, en ? '1. How to use this account' : '1. 这个号怎么用？'),
+                h('div', { className: 'wb-pool-tier-grid' },
+                  tierOptions.map((o) => h(Btn, {
+                    key: o.v, sm: true, primary: editTier === o.v, disabled: poolBusy,
+                    onClick: () => { void onSavePool({ ruleUid: selectedUid, tier: o.v }); },
+                  }, en ? o.en : o.zh))),
+                h('p', { className: 'wb-note', style: { margin: 0 } },
+                  en ? (tierOptions.find((x) => x.v === editTier)?.hintEn || '') : (tierOptions.find((x) => x.v === editTier)?.hintZh || '')),
+                (editTier !== 'exclude' && editTier !== 'backup')
+                  ? h(Fragment, null,
+                    h('div', { className: 'wb-pool-head', style: { fontWeight: 500, fontSize: '11px' } },
+                      h('span', { className: 'wb-pool-sec-label' }, en ? '2. Share of new chats' : '2. 承担多少新对话？'),
+                      h('span', { style: { fontVariantNumeric: 'tabular-nums' } },
+                        queue.length > 1
+                          ? (en ? `${localWeight}x (~${livePct}%)` : `${localWeight} 份（约 ${livePct}%）`)
+                          : (en ? `${localWeight}x` : `${localWeight} 份`))),
+                    h('input', {
+                      type: 'range', min: 1, max: 5, step: 1, value: localWeight, disabled: poolBusy,
+                      style: { width: '100%', accentColor: editColor.hex, cursor: 'pointer' },
+                      onChange: (e) => setLocalWeight(Number(e.target.value) || 1),
+                      onPointerUp: (e) => { const w = Number(e.target.value) || 1; void onSavePool({ ruleUid: selectedUid, weight: w }); },
+                    }),
+                    h('div', { className: 'wb-pool-presets' },
+                      [1, 2, 3, 4, 5].map((w) => h(Btn, {
+                        key: w, sm: true, primary: localWeight === w, disabled: poolBusy,
+                        onClick: () => { setLocalWeight(w); void onSavePool({ ruleUid: selectedUid, weight: w }); },
+                      }, en ? `${w}x` : `${w}份`))))
+                  : null,
+                editTier !== 'exclude'
+                  ? h(Fragment, null,
+                    h('div', { className: 'wb-pool-sec-label' }, en ? '3. Protected credit reserve' : '3. 留多少积分防误花？'),
+                    h('div', { className: 'wb-pool-presets' },
+                      [0, 100, 300, 500].map((p) => h(Btn, {
+                        key: p, sm: true, primary: editReserve === p, disabled: poolBusy,
+                        onClick: () => { setReserveInput(String(p)); void onSavePool({ ruleUid: selectedUid, reserve: p }); },
+                      }, p === 0 ? (en ? 'All (0)' : '全部可用') : (en ? String(p) : '留 ' + p))),
+                      h('input', {
+                        className: 'wb-input', type: 'number', min: 0, step: 'any', value: reserveInput, disabled: poolBusy,
+                        style: { width: '74px', minHeight: '26px', padding: '2px 7px' },
+                        'aria-label': en ? 'Custom reserve floor' : '自定义留底积分',
+                        onChange: (e) => setReserveInput(e.target.value),
+                      }),
+                      h(Btn, {
+                        sm: true, disabled: poolBusy || Number(reserveInput) === editReserve || !Number.isFinite(Number(reserveInput)) || Number(reserveInput) < 0,
+                        onClick: () => { const v = Math.round(Number(reserveInput) * 100) / 100; void onSavePool({ ruleUid: selectedUid, reserve: v }); },
+                      }, en ? 'Set' : '应用')))
+                  : null)
+              : (queue.length > 0
+                ? h('p', { className: 'wb-note', style: { margin: 0 } },
+                  en ? 'Click any bar segment or account pill above to adjust role, share, or reserve floor.' : '点上方任意色块或账号胶囊，即可调整谁先用、分摊几份、留多少积分底线（同区互通，跨区独立）。')
+                : null))
+          : h('p', { className: 'wb-note', style: { margin: 0 } },
+            mode === 'failover'
+              ? (en ? 'Only switches accounts after rate limits, quota exhaustion, or risk control.' : '仅异常换号：平时只用当前账号，遇到限流、耗尽或风控时自动切换到下一号。')
+              : (en ? 'Pool dispatch is off. Turn on above or enable auto-switch threshold.' : '多号协同已关闭。切到「多号协同」可把同区多个账号的积分合起来用。')));
+    }
+
     // ─────────────────────────── 账号 ───────────────────────────
-    function AccountsPanel({ onStartConsole, busy, reloadStatus, pageStatus, onOpenImport }) {
+    function AccountsPanel({ onStartConsole, onStartConsoleWithTray, busy, reloadStatus, pageStatus, onOpenImport }) {
       const api = useConsoleApi(CONSOLE_API + '/accounts', { interval: 30000 });
       const { data, error, status, reload } = api;
       const [working, setWorking] = useState('');
@@ -7004,7 +7405,9 @@ body.dark .wb-root,
        */
       const panelQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000, timeoutMs: 60_000 });
       const panelAutoSwitchApi = useJson('/workbuddy/auto-switch', { interval: 0 });
+      const panelPoolApi = useJson('/workbuddy/pool/config', { interval: 30000, timeoutMs: 25_000 });
       const [panelAutoSwitchBusy, setPanelAutoSwitchBusy] = useState(false);
+      const [panelPoolBusy, setPanelPoolBusy] = useState(false);
       const safeSwitchApi = useConsoleApi(CONSOLE_API + '/account/safe-switch', { interval: 0 });
       const [safeEdition, setSafeEdition] = useState('cn');
       const [safeEditionTouched, setSafeEditionTouched] = useState(false);
@@ -7045,8 +7448,23 @@ body.dark .wb-root,
             ? (after > 0 ? t('已开启自动换号。') : t('已关闭自动换号。'))
             : t('保存失败：') + (d.error || res.status));
           panelAutoSwitchApi.reload();
+          panelPoolApi.reload();
         } finally {
           setPanelAutoSwitchBusy(false);
+        }
+      };
+      const savePanelPool = async (patch) => {
+        if (panelPoolBusy) return;
+        setPanelPoolBusy(true);
+        try {
+          const res = await postJson('/workbuddy/pool/config', patch);
+          const d = res.data || {};
+          if (!d.ok) setMessage(t('保存失败：') + (d.error || res.status));
+          else if (patch.resetRules) setMessage(en ? 'Reset pool rules to smart defaults.' : '已恢复智能优先默认分配规则。');
+          panelPoolApi.reload();
+          panelAutoSwitchApi.reload();
+        } finally {
+          setPanelPoolBusy(false);
         }
       };
       /*
@@ -7065,7 +7483,7 @@ body.dark .wb-root,
         // 用 Fragment 而不是 div：两张卡都是 `.wb-tab-panel` 的直接子元素，才能吃到统一间距。
         return h(Fragment, null,
           h(PluginLoginCard, { onChanged: reloadStatus, desktopAccounts: [], onData: setPluginLoginData }),
-          h(ConsoleGate, { availability: api.availability, onStartConsole, onProbe: api.probeConsole, busy, feature: '账号' }));
+          h(ConsoleGate, { availability: api.availability, onStartConsole, onStartConsoleWithTray, onProbe: api.probeConsole, busy, feature: '账号' }));
       }
       const accounts = data?.accounts || [];
       /*
@@ -7378,7 +7796,15 @@ body.dark .wb-root,
           }, v === 0 ? t('关闭') : String(v) + ' ' + t('次'))),
           ),
           h('p', { className: 'wb-note' },
-          t('同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响（开启后默认启用多号协同分流，可在控制台「账号」页调整协同模式或单号入池）。')),
+          t('同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响。')),
+          h(PoolControls, {
+            poolData: panelPoolApi.data,
+            poolBusy: panelPoolBusy,
+            onSavePool: savePanelPool,
+            en,
+            compact: false,
+            accountsHint: data?.accounts || [],
+          }),
           ),
           error ? h(Alert, { bad: true }, error) : null,
           quotaLimit
@@ -7465,6 +7891,14 @@ body.dark .wb-root,
                     : null,
                   isPluginOnly ? h(Pill, { tone: '', text: '插件' }) : null,
                   hasDual ? h(Pill, { tone: '', text: '双凭据' }) : null,
+                  (() => {
+                    const pRegion = String(panelPoolApi.data?.pool?.activeRegion || '');
+                    const rowReg = String(a.pluginRegion || (/workbuddy\.ai/i.test(String(a.domain || '')) ? 'global' : 'cn'));
+                    if (panelPoolApi.data?.mode === 'dispatch' && pRegion && rowReg && rowReg !== pRegion) {
+                      return h(Pill, { tone: '', text: en ? (rowReg === 'global' ? 'Global · separate' : 'CN · separate') : (rowReg === 'global' ? '国际区 · 独立池' : '国内区 · 独立池') });
+                    }
+                    return null;
+                  })(),
                   /*
                    * 余额胶囊：**始终渲染**，靠内容区分三态。
                    *
@@ -8786,8 +9220,8 @@ body.dark .wb-root,
           h('div', { className: 'wb-actions-group' },
             h(Btn, { onClick: reload }, '刷新'),
             h(Btn, { onClick: () => downloadCsv('workbuddy-requests.csv',
-              ['time', 'model', 'stream', 'ok', 'ms', 'ttfbMs', 'overheadMs', 'promptTokens', 'completionTokens', 'cachedTokens', 'cacheMissTokens', 'credit', 'status', 'code', 'error'],
-              rows.map((r) => [new Date(r.t).toISOString(), r.model, r.stream ? 1 : 0, r.ok ? 1 : 0, r.ms, r.ttfbMs ?? '', r.overheadMs ?? '', r.promptTokens || 0, r.completionTokens || 0, typeof r.cachedTokens === 'number' ? r.cachedTokens : '', typeof r.cacheMissTokens === 'number' ? r.cacheMissTokens : '', r.credit || 0, r.status || '', r.code || '', r.error || ''])) }, '导出当前筛选 CSV'))),
+              ['time', 'model', 'uid', 'stream', 'ok', 'ms', 'ttfbMs', 'overheadMs', 'promptTokens', 'completionTokens', 'cachedTokens', 'cacheMissTokens', 'credit', 'status', 'code', 'error'],
+              rows.map((r) => [new Date(r.t).toISOString(), r.model, r.uid || '', r.stream ? 1 : 0, r.ok ? 1 : 0, r.ms, r.ttfbMs ?? '', r.overheadMs ?? '', r.promptTokens || 0, r.completionTokens || 0, typeof r.cachedTokens === 'number' ? r.cachedTokens : '', typeof r.cacheMissTokens === 'number' ? r.cacheMissTokens : '', r.credit || 0, r.status || '', r.code || '', r.error || ''])) }, '导出当前筛选 CSV'))),
         h('div', { className: 'wb-scroll' },
           h('table', { className: 'wb-table wb-req-table' },
             h('thead', null, h('tr', null,
@@ -8795,7 +9229,9 @@ body.dark .wb-root,
               h('th', { className: 'num' }, '输入'), h('th', { className: 'num' }, '输出'), h('th', { className: 'num' }, '积分'), h('th', null, '结果'))),
             h('tbody', null, rows.map((r, i) => h('tr', { key: i, className: r.ok ? '' : 'bad' },
               h('td', { title: fmtTime(r.t) }, fmtClock(r.t)),
-              h('td', { title: r.model || '', 'data-wb-raw': '' }, r.model ? h(Raw, { text: String(r.model) }) : '—'),
+              h('td', { title: r.model || '', 'data-wb-raw': '' },
+                r.model ? h(Raw, { text: String(r.model) }) : '—',
+                r.uid ? h('span', { className: 'wb-req-uid', 'data-wb-raw': '', title: (en ? 'Handled by UID: ' : '处理账号 UID：') + String(r.uid) }, String(r.uid).slice(0, 8)) : null),
               h('td', null, r.stream ? '是' : '否'),
               // 悬停看时延拆分：总耗时里有多少是等上游首字、多少是桥自身前置处理。
               h('td', {
@@ -9213,13 +9649,14 @@ body.dark .wb-root,
     }
 
     // ─────────────────────────── 环境诊断 ───────────────────────────
-    function DiagnosePanel({ onStartConsole, busy, status: pluginStatus }) {
+    function DiagnosePanel({ onStartConsole, onStartConsoleWithTray, busy, status: pluginStatus }) {
       const api = useConsoleApi(CONSOLE_API + '/diagnose', { interval: 60000 });
       const { data, error, status, reload } = api;
       if (status === 503 || status === 404) {
         return h(ConsoleGate, {
           availability: api.availability,
           onStartConsole,
+          onStartConsoleWithTray,
           onProbe: api.probeConsole,
           busy,
           feature: '环境诊断（诊断由控制台调用项目自带的 lib/diagnostics.mjs，与控制台页面同一套结论）',
@@ -9342,7 +9779,7 @@ body.dark .wb-root,
     }
 
     // ─────────────────────────── 可用模型 / 体检 ───────────────────────────
-    function ModelsPanel({ onStartConsole, busy, sampleModel, onUseModel, pageStatus }) {
+    function ModelsPanel({ onStartConsole, onStartConsoleWithTray, busy, sampleModel, onUseModel, pageStatus }) {
       const { data, error, reload, loading } = useJson('/workbuddy/models', { interval: 120000 });
       // 宽容器用紧凑表格，窄容器用卡片；阈值看面板实际宽度，不看窗口宽度。
       const layoutRef = useRef(null);
@@ -9883,7 +10320,7 @@ body.dark .wb-root,
       if ((pstatus === 503 || pstatus === 404) && models.length === 0) {
         return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
           h(Card, { title: '可用模型' }, error ? h(Alert, { bad: true }, error) : h('p', { className: 'wb-note', style: { margin: 0 } }, '正在读取模型目录…')),
-          h(ConsoleGate, { availability: probesApi.availability, onStartConsole, onProbe: probesApi.probeConsole, busy, feature: '模型体检' }));
+          h(ConsoleGate, { availability: probesApi.availability, onStartConsole, onStartConsoleWithTray, onProbe: probesApi.probeConsole, busy, feature: '模型体检' }));
       }
 
       const runProbe = async (scope) => {
@@ -12372,6 +12809,12 @@ const probeOne = async (id) => {
             const res = await postJson('/workbuddy/console', { action: 'start' });
             if (!res.data?.ok) setError('控制台启动失败：' + (res.data?.result?.error || res.data?.error || res.status));
             else setToast('控制台已就绪：' + (res.data?.url || ''));
+          } else if (action === 'console-start-tray') {
+            const res = await postJson('/workbuddy/console', { action: 'start', tray: true });
+            if (!res.data?.ok) setError('控制台启动失败：' + (res.data?.result?.error || res.data?.error || res.status));
+            else if (res.data?.tray?.skipped) setToast('控制台已就绪（当前系统暂不支持托盘图标）。');
+            else if (res.data?.tray?.ok === false) setToast('控制台已就绪，但托盘启动失败：' + (res.data?.tray?.error || 'unknown'));
+            else setToast('已启动控制台并拉起托盘图标。');
           } else if (action === 'follow-desktop') {
             const res = await postJson('/workbuddy/login/source', { source: 'desktop' });
             if (!res.data?.ok) setError('改用桌面端失败：' + (res.data?.error || res.status));
@@ -12388,6 +12831,7 @@ const probeOne = async (id) => {
         }
       }, [reloadStatus]);
       const startConsole = useCallback(() => act('console-start'), [act]);
+      const startConsoleWithTray = useCallback(() => act('console-start-tray'), [act]);
 
       useEffect(() => { if (!toast) return undefined; const t = setTimeout(() => setToast(''), 4000); return () => clearTimeout(t); }, [toast]);
 
@@ -12406,7 +12850,7 @@ const probeOne = async (id) => {
       }, []);
 
       const con = status?.console || {};
-      const panelProps = { status, onAct: act, busy, reload: reloadStatus, onStartConsole: startConsole, onOpenTab: switchTab, sampleModel: status?.sampleModel };
+      const panelProps = { status, onAct: act, busy, reload: reloadStatus, onStartConsole: startConsole, onStartConsoleWithTray: startConsoleWithTray, onOpenTab: switchTab, sampleModel: status?.sampleModel };
       const tabIndex = TABS.findIndex((t) => t.id === tab);
       const prevIndex = TABS.findIndex((t) => t.id === prevTab);
       const slideDir = tabIndex >= prevIndex ? 'right' : 'left';
@@ -12479,7 +12923,7 @@ const probeOne = async (id) => {
           className: 'wb-tab-panel wb-slide-' + slideDir,
         },
           tab === 'overview' ? h(OverviewPanel, panelProps) : null,
-          tab === 'accounts' ? h(AccountsPanel, { onStartConsole: startConsole, busy, reloadStatus, pageStatus: status, onOpenImport: () => switchTab('import') }) : null,
+          tab === 'accounts' ? h(AccountsPanel, { onStartConsole: startConsole, onStartConsoleWithTray: startConsoleWithTray, busy, reloadStatus, pageStatus: status, onOpenImport: () => switchTab('import') }) : null,
           tab === 'usage' ? h(UsagePanel, { onOpenTab: switchTab }) : null,
           tab === 'requests' ? h(RequestsPanel, null) : null,
           tab === 'checkin' ? h(CheckinPanel, {
@@ -12496,9 +12940,10 @@ const probeOne = async (id) => {
               ? status.bridge.health.autoCheckinEnabled
               : null,
           }) : null,
-          tab === 'diagnose' ? h(DiagnosePanel, { onStartConsole: startConsole, busy, status }) : null,
+          tab === 'diagnose' ? h(DiagnosePanel, { onStartConsole: startConsole, onStartConsoleWithTray: startConsoleWithTray, busy, status }) : null,
           tab === 'models' ? h(ModelsPanel, {
             onStartConsole: startConsole,
+            onStartConsoleWithTray: startConsoleWithTray,
             busy,
             sampleModel: status?.sampleModel,
             pageStatus: status,
@@ -12736,7 +13181,7 @@ const probeOne = async (id) => {
      */
     function WorkBuddyRail() {
       // 订阅语言：切语言时这一个 hook 让整列重渲染（文案在 render 里现算）。
-      useLang();
+      const en = useLang() === 'en';
       const rootRef = useRef(null);
       const { tier, heightTier } = useRailFit(rootRef);
       const narrow = tier === 'narrow';
@@ -12889,7 +13334,9 @@ const probeOne = async (id) => {
        */
       const railQuotaApi = useJson('/workbuddy/quota-all', { interval: 300000, timeoutMs: 60_000 });
       const railSwitchApi = useJson('/workbuddy/auto-switch', { interval: 0, enabled: tab === 'account' });
+      const railPoolApi = useJson('/workbuddy/pool/config', { interval: 30000, enabled: tab === 'account', timeoutMs: 25_000 });
       const [railSwitchBusy, setRailSwitchBusy] = useState(false);
+      const [railPoolBusy, setRailPoolBusy] = useState(false);
       /** uid → 余额（读不到为 null，显示破折号而不是 0）。 */
       const railQuotaByUid = (() => {
         const map = new Map();
@@ -12923,8 +13370,23 @@ const probeOne = async (id) => {
             bad: !d.ok,
           });
           railSwitchApi.reload();
+          railPoolApi.reload();
         } finally {
           setRailSwitchBusy(false);
+        }
+      };
+      const saveRailPool = async (patch) => {
+        if (railPoolBusy) return;
+        setRailPoolBusy(true);
+        try {
+          const res = await postJson('/workbuddy/pool/config', patch);
+          const d = res.data || {};
+          if (!d.ok) setNotice({ text: t('保存失败：') + (d.error || res.status), bad: true });
+          else if (patch.resetRules) setNotice({ text: en ? 'Reset pool rules to smart defaults.' : '已恢复智能优先默认分配规则。', bad: false });
+          railPoolApi.reload();
+          railSwitchApi.reload();
+        } finally {
+          setRailPoolBusy(false);
         }
       };
       /*
@@ -13245,14 +13707,19 @@ const probeOne = async (id) => {
         }
       };
 
-      const startConsole = async () => {
-        setBusy('console');
+      const startConsole = async (withTray = false) => {
+        setBusy(withTray ? 'console-tray' : 'console');
         setNotice({ text: '', bad: false });
         try {
-          const res = await postJson('/workbuddy/console', { action: 'start' });
+          const res = await postJson('/workbuddy/console', withTray ? { action: 'start', tray: true } : { action: 'start' });
           if (res.data?.ok) {
             accountApi.probeConsole();
             accountApi.reload();
+            if (withTray) {
+              if (res.data?.tray?.skipped) setNotice({ text: t('控制台已就绪（当前系统暂不支持托盘图标）。'), bad: false });
+              else if (res.data?.tray?.ok === false) setNotice({ text: t('控制台已就绪，但托盘启动失败：') + (res.data?.tray?.error || ''), bad: true });
+              else setNotice({ text: t('已启动控制台并拉起托盘图标。'), bad: false });
+            }
           } else {
             setNotice({ text: t('控制台启动失败：') + (res.data?.error || res.status), bad: true });
           }
@@ -14117,9 +14584,11 @@ const probeOne = async (id) => {
             consoleDown
               ? h(Fragment, null,
                 h(Alert, null, t('切换桌面账号要写登录文件，由控制台统一负责；插件凭据可以直接切。')),
-                h('div', { className: 'wb-rail-foot' },
-                  h(Btn, { disabled: busy === 'console', onClick: startConsole },
-                    busy === 'console' ? t('启动中…') : t('启动控制台'))))
+                h('div', { className: 'wb-rail-foot', style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                  h(Btn, { disabled: Boolean(busy), onClick: () => startConsole(false) },
+                    busy === 'console' ? t('启动中…') : t('启动控制台')),
+                  h(Btn, { disabled: Boolean(busy), onClick: () => startConsole(true) },
+                    busy === 'console-tray' ? t('启动中…') : t('带托盘进入控制台'))))
               : null,
             confirmSwitch
               ? h('div', { className: 'wb-rail-confirm', role: 'alert' },
@@ -14215,6 +14684,14 @@ const probeOne = async (id) => {
                 ),
                 h('p', { className: 'wb-note' },
                   t('同一模型 10 分钟内被限流达到这个次数后，自动切到下一个可用账号；账号用量上限与风控是一次即切，不受此阈值影响。')),
+                h(PoolControls, {
+                  poolData: railPoolApi.data,
+                  poolBusy: railPoolBusy,
+                  onSavePool: saveRailPool,
+                  en,
+                  compact: true,
+                  accountsHint: accountApi.data?.accounts || [],
+                }),
               )),
           h('div', { className: 'wb-card' },
             h('div', { className: 'wb-rail-cardhead' },

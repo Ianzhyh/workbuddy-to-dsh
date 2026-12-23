@@ -40,6 +40,12 @@ const ENTRIES = [
    * 这个脚本只依赖 node 内置模块和 `../config.mjs`，在 vendor/tools 下路径同样成立。
    */
   ['tools/bridge-multi.mjs', 'tools/bridge-multi.mjs'],
+  ['tools/launch-tray.mjs', 'tools/launch-tray.mjs'],
+  ['tools/tray-host.mjs', 'tools/tray-host.mjs'],
+  ['tools/tray-manager.ps1', 'tools/tray-manager.ps1'],
+  ['tools/tray-actions.mjs', 'tools/tray-actions.mjs'],
+  ['tools/launch-detached.mjs', 'tools/launch-detached.mjs'],
+  ['tools/workbuddy-tray.ico', 'tools/workbuddy-tray.ico'],
   /*
    * 控制台（dashboard/server.mjs）直接复用插件的导入/昵称模块：
    * 它们位于 `dsh-plugin/lib/`，不在根 `lib/` 里。不随 vendor 带上这几个文件的话，

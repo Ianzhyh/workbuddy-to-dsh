@@ -81,21 +81,34 @@ export function writeRegistry(data) {
   renameSync(tmp, file);
 }
 
-/** 端口空闲探测（能 bind 即视为可用），跳过控制台端口。 */
-export function portFree(port) {
+/** 端口空闲探测（同时探测 0.0.0.0 与 127.0.0.1 并设 exclusive，防 Windows 忽略 0.0.0.0 占用导致撞车）。 */
+function canBind(port, host) {
   return new Promise((resolve) => {
-    if (port === dashboardPort()) return resolve(false);
     const srv = createServer();
     srv.once('error', () => resolve(false));
-    srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)));
+    srv.listen({ port, host, exclusive: true }, () => srv.close(() => resolve(true)));
   });
 }
 
-export async function allocatePort() {
-  const used = new Set(readRegistry().instances.map((x) => x.port));
-  const start = 8790;
+export async function portFree(port) {
+  const num = Number(port);
+  if (!Number.isInteger(num) || num <= 0 || num > 65535) return false;
+  if (num === dashboardPort()) return false;
+  if (!(await canBind(num, '0.0.0.0'))) return false;
+  return canBind(num, '127.0.0.1');
+}
+
+export async function allocatePort(reservedPorts = []) {
+  const defaultBridgePort = Number(config.bridge.port) || 8790;
+  const used = new Set([
+    defaultBridgePort,
+    dashboardPort(),
+    ...readRegistry().instances.map((x) => Number(x.port)),
+    ...(Array.isArray(reservedPorts) ? reservedPorts.map(Number) : []),
+  ].filter((n) => Number.isInteger(n) && n > 0));
+  const start = Math.max(8791, defaultBridgePort + 1);
   for (let p = start; p < start + 200; p += 1) {
-    if (used.has(p) || p === dashboardPort()) continue;
+    if (used.has(p) || p === dashboardPort() || p === defaultBridgePort) continue;
     if (await portFree(p)) return p;
   }
   throw new Error('没有可用的桥端口');

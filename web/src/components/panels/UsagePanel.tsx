@@ -1005,7 +1005,7 @@ export const UsagePanel: React.FC = () => {
                     const flipLeft = pctX > 56;
                     return (
                       <div
-                        className="wb-popover wb-pop-in pointer-events-none absolute top-2 rounded-xl px-3.5 py-2.5 text-[11.5px] space-y-1.5 min-w-[172px]"
+                        className="wb-popover wb-pop-in pointer-events-none absolute top-2 rounded-xl px-3.5 py-2.5 text-[11.5px] space-y-1.5 min-w-[172px] max-w-[calc(100%-16px)]"
                         style={{
                           zIndex: 12,
                           left: flipLeft ? undefined : `min(calc(${pctX.toFixed(1)}% + 14px), calc(100% - 190px))`,

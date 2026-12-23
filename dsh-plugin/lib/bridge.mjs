@@ -257,6 +257,16 @@ export class BridgeClient {
     return this.#json(`/v1/quota/all${refresh ? '?refresh=1' : ''}`, { signal, timeoutMs: 60_000 });
   }
 
+  /** 读取桥侧多号协同池实时配置与活跃并发/派发计数。 */
+  poolConfig(signal) {
+    return this.#json('/v1/pool/config', { signal, timeoutMs: 5000 });
+  }
+
+  /** 热更新桥侧多号协同池配置（无需重启桥）。 */
+  setPoolConfig(body, signal) {
+    return this.#json('/v1/pool/config', { method: 'POST', body: body || {}, signal, timeoutMs: 5000 });
+  }
+
   quota(signal) {
     return this.#json('/v1/quota', { signal, timeoutMs: 20000 });
   }

@@ -17,6 +17,33 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.28.0] - 2026-12-23
+
+### Added
+
+- **多号协同池可视化与自定义配比（控制台 + DSH 插件双端对齐）**：
+  - 控制台新增 `PoolVisualizerBar` 与 `PoolAllocPopover`：支持「关闭 / 仅异常换号 / 多号协同」三态、「智能优先 / 自定义配比 / 恢复智能」、多色堆叠容量条（区分各号余额、分配比例、临期先花与留底斜纹），以及大白话三步设置（1. 这个号怎么用？ / 2. 承担多少新对话？ / 3. 留多少积分防误花？）。
+  - DSH 插件端补齐完整协同池能力（新增 `/workbuddy/pool/config`、`consoleApi` 白名单 `'/pool/config'`、`BridgeClient.poolConfig/setPoolConfig`），控制台在跑时透传控制台避免 `lib/state.mjs` 缓存分叉，离线时直接原子写 `state.json` + `.env` 并热推桥；账号行补跨区「独立池」标注；请求表与 CSV 导出补 `uid` 账号归因。
+  - 跨端对照清单 `tools/dev/parity.json` 新增协同池前后端校验（18/18）。
+- **插件端「带托盘进入控制台」**：
+  - `ConsoleSupervisor.launchTray()` 与 `POST /workbuddy/console { action: 'start', tray: true }` 支持从插件概览、右侧栏与控制台门禁一键拉起控制台并启动 Windows 系统托盘（单实例互斥防重复；非 Windows 平台优雅跳过不报错），同步打包托盘启动脚本到 `dsh-plugin/vendor/tools/`。
+- **macOS / Linux 跨平台完善与贡献者自动同步**：
+  - 补齐 `启动.command` / `启动.sh`、`check-updates.command` / `check-updates.sh`、`tools/swiftbar/workbuddy-bridge.5s.sh` 及跨平台 `autostart` / `launch-tray` 兼容；新增 `Sync Contributors` 自动分支 PR 同步流程。
+  - 欢迎 macOS / Linux 用户提交 PR 进一步优化这两个系统的使用体验（维护者日常未使用这两个平台）。
+- **多桥实例支持（合入 PR #47 并修复隔离边界）**：
+  - 顶部多桥标签栏支持单桥极简态与多桥三态（运行中 / 待登录 / 异常 / 已停止），补齐重启凭据保留、按端口隔离配额缓存、`WORKBUDDY_DATA_DIR`/`WORKBUDDY_LOCAL_TOKEN` 隔离、FD 泄漏与中英文对比度修复。
+
+### Fixed
+
+- **Electron 宿主下 `DSH Desktop 0.3+` 诊断误报缺失 3 个随安装包**：`lib/find-dsh.mjs` 的 `readAsarIndex`、`readPackedDshVersion`、`looksLikeDshRuntime` 补齐 `withoutAsarPatch`，修复 DSH（`ELECTRON_RUN_AS_NODE=1`）拉起控制台时无法读取 `app.asar` 而误回退到旧安装目录（如 `0.1.0-rc.6`）的 Bug。
+- **多处浮层与提示框截断 / 跑偏修复**：
+  - 控制台 `PoolVisualizerBar` 悬浮提示改用 `createPortal(..., document.body)` + `position: fixed; z-[95]` 并按目标宽高钳制视口与自动下翻，修复被 `.wb-kpi` 和第一排卡片截断的问题。
+  - 插件 `PoolControls` 悬浮提示改为相对色条容器定位的 `position: absolute`，彻底消除在 DSH `transform` 弹窗内整体向右偏移的问题。
+  - `TooltipLayer` 改为按真实测量尺寸定位；`UsagePanel` 图表提示补最大宽度防窄屏溢出；插件 `.wb-detail-module` 移除 `overflow: hidden` 修复模型详情下拉被裁切；`.wb-chart-tooltip` 补窄栏最大宽度约束。
+- **Windows WPF 托盘菜单重写与高度留白修复**：修复 `WinH` 大于内容导致的底部空白、对比度与动画体验优化。
+- **构建与 CI 稳定性**：`web/vite.config.ts` 统一输出 LF 避免 `vendor:check` 因 CRLF/LF 混用失败；修复 5 个 UI 验收脚本退出挂起。
+- **多桥实例端口防撞与自绘确认框**：修复 `tools/bridge-multi.mjs` 在空注册表且 Windows `0.0.0.0:8790` 被占用时可能将桥1默认端口 `8790` 再次分给桥2、导致删除桥2时误停桥1的严重缺陷（改为 `0.0.0.0` + `127.0.0.1` `exclusive` 双重探活、保留桥1与控制台端口且从 `8791+` 分配，并在 `dashboard/server.mjs` 的 `add`/`stop`/`remove`/`account` 加端口冲突保护）；`web/public/bridge-tabs.js` 删除桥确认弹窗由原生 `window.confirm()` 改为自绘弹窗，并收紧多桥按钮文案防止顶栏右侧溢出。
+
 ## [1.27.2] - 2026-12-21
 
 ### Fixed

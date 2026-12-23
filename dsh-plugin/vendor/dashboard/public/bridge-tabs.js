@@ -138,35 +138,96 @@
     });
   }
 
+  function openConfirmModal(opts) {
+    closeAccountModal();
+    var wrap = document.createElement('div');
+    wrap.id = 'wb-bridge-confirm-modal';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.48);backdrop-filter:blur(6px);padding:20px';
+    wrap.onclick = function (e) { if (e.target === wrap) closeAccountModal(); };
+
+    var panel = document.createElement('div');
+    panel.style.cssText = 'width:min(420px,100%);border-radius:16px;background:var(--surface-elevated, var(--surface));border:1px solid var(--border-strong, var(--border));box-shadow:var(--shadow-popover);color:var(--text);font-family:inherit;font-size:13px;padding:20px 22px';
+
+    var title = document.createElement('div');
+    title.style.cssText = 'font-size:15px;font-weight:700;margin-bottom:8px';
+    title.textContent = opts.title || tr('确认操作', 'Confirm');
+    panel.appendChild(title);
+
+    var desc = document.createElement('div');
+    desc.style.cssText = 'font-size:12.5px;line-height:1.6;color:var(--text-secondary, var(--muted));margin-bottom:18px';
+    desc.textContent = opts.message || '';
+    panel.appendChild(desc);
+
+    var actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px';
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.style.cssText = grayCss() + ';border-radius:9px;height:32px;padding:0 14px';
+    cancelBtn.textContent = tr('取消', 'Cancel');
+    cancelBtn.onclick = closeAccountModal;
+
+    var okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.style.cssText = [
+      'display:inline-flex', 'align-items:center', 'justify-content:center', 'height:32px', 'padding:0 14px',
+      'border-radius:9px', 'font-size:12px', 'font-weight:600', 'line-height:1', 'cursor:pointer', 'font-family:inherit',
+      'background:var(--fail)', 'color:#ffffff', 'border:1px solid transparent',
+    ].join(';');
+    okBtn.textContent = opts.confirmText || tr('确认', 'Confirm');
+    okBtn.onclick = function () {
+      closeAccountModal();
+      if (typeof opts.onConfirm === 'function') opts.onConfirm();
+    };
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    panel.appendChild(actions);
+    wrap.appendChild(panel);
+    document.body.appendChild(wrap);
+    modalEl = wrap;
+    document.addEventListener('keydown', onModalKeyDown);
+    setTimeout(function () { try { cancelBtn.focus(); } catch (e) {} }, 0);
+  }
+
   function doRemove(el) {
     if (syncing) return;
     var inst = instances.find(function (x) { return x.id === activeId; });
     if (!inst || instances.length <= 1 || activeId === 1) return;
     var confirmMsg = tr(
-      '确定删除桥' + inst.id + '（端口 ' + inst.port + '）吗？该桥实例与端口将被移除。',
-      'Remove Bridge ' + inst.id + ' (port ' + inst.port + ')? The instance will be stopped and removed.',
+      '确定删除桥' + inst.id + '（端口 ' + inst.port + '）吗？该桥实例与端口将被停止并移除，不会影响桥1。',
+      'Remove Bridge ' + inst.id + ' (port ' + inst.port + ')? The instance will be stopped and removed without affecting Bridge 1.',
     );
-    if (!window.confirm(confirmMsg)) return;
-    syncing = true;
-    var old = el.textContent;
-    el.textContent = tr('删除中…', 'Removing…');
-    el.disabled = true;
-    api('/api/bridges', 'POST', { action: 'remove', id: inst.id }).then(function (r) {
-      if (r && r.ok) {
-        activeId = r.activeId || instances.find(function (x) { return x.id !== inst.id; }).id;
-        localStorage.setItem(KEY, String(activeId));
-        window.location.reload();
-      } else {
-        showBanner(tr('删除桥失败：', 'Failed to remove bridge: ') + ((r && r.error) || tr('未知错误', 'Unknown error')), 'fail');
-        syncing = false;
-        el.disabled = false;
-        el.textContent = old;
-      }
-    }).catch(function (e) {
-      showBanner(tr('删除桥失败：', 'Failed to remove bridge: ') + String((e && e.message) || e), 'fail');
-      syncing = false;
-      el.disabled = false;
-      el.textContent = old;
+    openConfirmModal({
+      title: tr('删除桥实例', 'Remove bridge instance'),
+      message: confirmMsg,
+      confirmText: tr('确认删除', 'Remove'),
+      onConfirm: function () {
+        if (syncing) return;
+        syncing = true;
+        var old = el.textContent;
+        el.textContent = tr('删除中…', 'Removing…');
+        el.disabled = true;
+        api('/api/bridges', 'POST', { action: 'remove', id: inst.id }).then(function (r) {
+          if (r && r.ok) {
+            activeId = r.activeId || instances.find(function (x) { return x.id !== inst.id; }).id;
+            localStorage.setItem(KEY, String(activeId));
+            window.location.reload();
+          } else {
+            showBanner(tr('删除桥失败：', 'Failed to remove bridge: ') + ((r && r.error) || tr('未知错误', 'Unknown error')), 'fail');
+            syncing = false;
+            el.disabled = false;
+            el.textContent = old;
+          }
+        }).catch(function (e) {
+          showBanner(tr('删除桥失败：', 'Failed to remove bridge: ') + String((e && e.message) || e), 'fail');
+          syncing = false;
+          el.disabled = false;
+          el.textContent = old;
+        });
+      },
     });
   }
 
@@ -186,8 +247,8 @@
     el.type = 'button';
     el.id = 'wb-bridge-remove';
     el.title = tr('删除当前选中的额外桥实例', 'Remove the currently selected extra bridge');
-    el.style.cssText = grayCss();
-    el.textContent = tr('－ 删除桥', '－ Remove');
+    el.style.cssText = grayCss() + ';padding:0 9px';
+    el.textContent = tr('删除桥', 'Remove');
     el.onclick = function () { doRemove(el); };
     return el;
   }
@@ -239,8 +300,8 @@
     el.type = 'button';
     el.id = 'wb-bridge-account';
     el.title = tr('给当前额外桥登录新账号或绑定本机桌面端账号（不影响其它桥）', 'Sign in or bind a desktop account for this isolated bridge');
-    el.style.cssText = grayCss();
-    el.textContent = tr('绑定账号', 'Bind account');
+    el.style.cssText = grayCss() + ';padding:0 9px';
+    el.textContent = tr('绑定', 'Bind');
     el.onclick = function () { openAccountModal(); };
     return el;
   }

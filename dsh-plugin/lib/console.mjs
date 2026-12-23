@@ -343,6 +343,38 @@ export class ConsoleSupervisor {
     }
   }
 
+  /**
+   * 拉起系统托盘常驻图标（Windows 下通过 tools/launch-tray.mjs，单实例互斥防重复）。
+   * 非 Windows 平台静默跳过，避免报错。
+   *
+   * @returns {{ok: boolean, skipped?: boolean, reason?: string, error?: string}}
+   */
+  launchTray() {
+    if (process.platform !== 'win32') {
+      return { ok: false, skipped: true, reason: 'non-windows' };
+    }
+    const launcher = join(this.projectRoot, 'tools', 'launch-tray.mjs');
+    if (!existsSync(launcher)) {
+      return { ok: false, error: 'tray launcher not found' };
+    }
+    try {
+      const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+      delete cleanEnv.NODE_OPTIONS;
+      const child = spawn(process.execPath, [launcher], {
+        cwd: this.projectRoot,
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+        env: cleanEnv,
+      });
+      child.on('error', () => {});
+      child.unref();
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  }
+
   async #ensure({ signal, readyTimeoutMs }) {
     const status = await this.probe({ signal });
     let restartedForBuild = false;

@@ -104,3 +104,15 @@ test('③ Electron 宿主下 bridge / console 子进程在 ...this.env 之后仍
       `${rel} 必须在 ...this.env 之后再次钉死 ELECTRON_RUN_AS_NODE: '1'`);
   }
 });
+
+test('④ 插件端提供「带托盘进入控制台」（Windows 走 launch-tray.mjs，非 Windows 跳过）', () => {
+  const consoleSrc = read('dsh-plugin/lib/console.mjs');
+  assert.match(consoleSrc, /launchTray\(\)\s*\{/, 'ConsoleSupervisor 应提供 launchTray()');
+  assert.match(consoleSrc, /process\.platform !== 'win32'/);
+  assert.match(consoleSrc, /'tools', 'launch-tray\.mjs'/);
+  const routesSrc = read('dsh-plugin/lib/routes.mjs');
+  assert.match(routesSrc, /consoleSupervisor\.launchTray\(\)/);
+  const clientSrc = read('dsh-plugin/lib/client.js');
+  assert.match(clientSrc, /带托盘进入控制台/);
+  assert.match(clientSrc, /tray:\s*true/);
+});

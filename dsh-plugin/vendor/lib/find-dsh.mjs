@@ -27,36 +27,56 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 
+/**
+ * 临时关掉 Electron 的 asar fs 补丁：
+ * dsh 宿主及 `ELECTRON_RUN_AS_NODE=1` 子进程里 `.asar` 会被虚拟成目录，
+ * `statSync` 返回 size 0、`openSync` 抛 ENOENT/EISDIR，导致 0.3+ 打包安装被误判缺失。
+ */
+function withoutAsarPatch(fn) {
+  const proc = /** @type {{ noAsar?: boolean }} */ (process);
+  const had = Object.prototype.hasOwnProperty.call(proc, 'noAsar');
+  const prev = proc.noAsar;
+  proc.noAsar = true;
+  try {
+    return fn();
+  } finally {
+    if (had) proc.noAsar = prev;
+    else delete proc.noAsar;
+  }
+}
+
 /** 只读 asar 索引头（8+headerSize 字节）并缓存；不引入 asar 依赖。 */
 const asarIndexCache = new Map();
 function readAsarIndex(asarPath) {
-  try {
-    const st = statSync(asarPath);
-    const key = `${st.mtimeMs}:${st.size}`;
-    const cached = asarIndexCache.get(asarPath);
-    if (cached && cached.key === key) return cached;
-    let fd;
+  return withoutAsarPatch(() => {
     try {
-      fd = openSync(asarPath, 'r');
-      const head = Buffer.alloc(8);
-      if (readSync(fd, head, 0, 8, 0) !== 8) return null;
-      const headerSize = head.readUInt32LE(4);
-      if (headerSize <= 8 || headerSize > 64 * 1024 * 1024) return null;
-      const buf = Buffer.alloc(headerSize);
-      if (readSync(fd, buf, 0, headerSize, 8) !== headerSize) return null;
-      const jsonLen = buf.readUInt32LE(4);
-      if (jsonLen <= 0 || jsonLen > headerSize - 8) return null;
-      const files = JSON.parse(buf.toString('utf8', 8, 8 + jsonLen))?.files;
-      if (!files || typeof files !== 'object') return null;
-      const rec = { key, files, dataStart: 8 + headerSize };
-      asarIndexCache.set(asarPath, rec);
-      return rec;
-    } finally {
-      if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      const st = statSync(asarPath);
+      const key = `${st.mtimeMs}:${st.size}`;
+      const cached = asarIndexCache.get(asarPath);
+      if (cached && cached.key === key) return cached;
+      let fd;
+      try {
+        fd = openSync(asarPath, 'r');
+        const head = Buffer.alloc(8);
+        if (readSync(fd, head, 0, 8, 0) !== 8) return null;
+        const headerSize = head.readUInt32LE(4);
+        if (headerSize <= 8 || headerSize > 64 * 1024 * 1024) return null;
+        const buf = Buffer.alloc(headerSize);
+        if (readSync(fd, buf, 0, headerSize, 8) !== headerSize) return null;
+        const jsonLen = buf.readUInt32LE(4);
+        if (jsonLen <= 0 || jsonLen > headerSize - 8) return null;
+        const files = JSON.parse(buf.toString('utf8', 8, 8 + jsonLen))?.files;
+        if (!files || typeof files !== 'object') return null;
+        const rec = { key, files, dataStart: 8 + headerSize };
+        asarIndexCache.set(asarPath, rec);
+        return rec;
+      } finally {
+        if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+      }
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
-  }
+  });
 }
 
 /** DSH Desktop 0.3+：资源目录磁盘上是空的，真正运行时在 resources/app.asar/dsh 里。 */
@@ -73,19 +93,21 @@ export function readPackedDshVersion(runtimeDir = '') {
   const rec = readAsarIndex(asarPath);
   const entry = rec?.files?.dsh?.files?.['package.json'];
   if (!rec || !entry?.offset) return '';
-  let fd;
-  try {
-    fd = openSync(asarPath, 'r');
-    const size = Number(entry.size);
-    if (!Number.isFinite(size) || size <= 0 || size > 256 * 1024) return '';
-    const buf = Buffer.alloc(size);
-    if (readSync(fd, buf, 0, size, rec.dataStart + Number(entry.offset)) !== size) return '';
-    return String(JSON.parse(buf.toString('utf8'))?.version || '');
-  } catch {
-    return '';
-  } finally {
-    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
-  }
+  return withoutAsarPatch(() => {
+    let fd;
+    try {
+      fd = openSync(asarPath, 'r');
+      const size = Number(entry.size);
+      if (!Number.isFinite(size) || size <= 0 || size > 256 * 1024) return '';
+      const buf = Buffer.alloc(size);
+      if (readSync(fd, buf, 0, size, rec.dataStart + Number(entry.offset)) !== size) return '';
+      return String(JSON.parse(buf.toString('utf8'))?.version || '');
+    } catch {
+      return '';
+    } finally {
+      if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+    }
+  });
 }
 
 /** 目录"像 DSH 运行时"：DSH Desktop（含 0.3+ 打包 asar）或独立安装形态。 */
@@ -97,7 +119,7 @@ export function looksLikeDshRuntime(dir) {
       || existsSync(join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
     ) return true;
     const asarPath = join(dirname(dir), 'app.asar');
-    return existsSync(asarPath) && asarHasDshRuntime(asarPath);
+    return withoutAsarPatch(() => existsSync(asarPath)) && asarHasDshRuntime(asarPath);
   } catch {
     return false;
   }
