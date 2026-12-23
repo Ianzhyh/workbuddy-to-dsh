@@ -16243,6 +16243,7 @@ function pluginAccountShape(cred) {
     expiresAt: Number(cred?.expiresAtMs || cred?.expiresAt || 0),
     domain: String(cred?.domain || ''),
     endpoint: String(cred?.endpoint || ''),
+    region: cred?.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(cred?.domain || '')) ? 'global' : 'cn',
     nickname: String(cred?.nickname || ''),
     uin: '',
     authFile: '',
