@@ -1284,31 +1284,16 @@ function Handle-ServiceResult {
   $info = $null
   if ($out) { try { $info = $out | ConvertFrom-Json } catch { $info = $null } }
   if ($script:wpfVisible) { Update-WpfStatus }
-  $bs = Get-BridgesStatus $true
   if ($info -and $info.ok) {
     $title = '服务已启动'
     if ($action -eq 'stop') { $title = '服务已停止' }
     elseif ($action -eq 'restart') { $title = '服务已重启' }
     $c = if ($info.console) { '运行中' } else { '已停止' }
-    $parts = @("控制台 $c")
-    if ($action -eq 'stop') {
-      foreach ($b in @($bs.bridges)) { $parts += "桥$($b.id) 已停止" }
-    } else {
-      foreach ($b in @($bs.bridges)) {
-        $st = if ($b.ok -or $b.running) { '运行中' } else { '失败' }
-        $parts += "桥$($b.id) $st"
-      }
-    }
-    Show-Toast $title ($parts -join ' · ') 'good'
+    $b = if ($info.bridge) { '运行中' } else { '已停止' }
+    Show-Toast $title ("控制台 $c · API 桥 $b") 'good'
   } else {
-    $failed = @()
-    if ($bs -and $bs.failed) { $failed = @($bs.failed | ForEach-Object { "桥$_失败" }) }
-    if ($failed.Count -gt 0) {
-      Show-Toast '服务操作失败' ($failed -join ' / ') 'warn'
-    } else {
-      $e = if ($info -and $info.error) { [string]$info.error } elseif ($out) { $out } elseif ($err) { $err } else { '未知错误' }
-      Show-Toast '服务操作失败' $e 'warn'
-    }
+    $e = if ($info -and $info.error) { [string]$info.error } elseif ($out) { $out } elseif ($err) { $err } else { '未知错误' }
+    Show-Toast '服务操作失败' $e 'warn'
   }
 }
 
@@ -1448,10 +1433,9 @@ $trayXaml = @'
                 <Grid Margin="0,0,0,10">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <Ellipse Name="BridgeDot" Width="6" Height="6" VerticalAlignment="Center" HorizontalAlignment="Left"/>
-                  <TextBlock Name="BridgeLbl" Grid.Column="1" Text="桥1" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
+                  <TextBlock Name="BridgeLbl" Grid.Column="1" Text="API 桥" FontFamily="Microsoft YaHei UI" FontSize="12" VerticalAlignment="Center"/>
                   <TextBlock Name="BridgeHint" Grid.Column="2" Text="—" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="11.5" VerticalAlignment="Center"/>
                 </Grid>
-                <StackPanel Name="ExtraBridges" Margin="0,0,0,10"/>
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                   <Border Name="BtnStartSrv" Grid.Column="0" CornerRadius="6" Height="28" BorderThickness="1" Cursor="Hand">
@@ -1535,7 +1519,6 @@ $script:uiConsoleH   = Get-UiElem 'ConsoleHint'
 $script:uiBridgeDot  = Get-UiElem 'BridgeDot'
 $script:uiBridgeLbl  = Get-UiElem 'BridgeLbl'
 $script:uiBridgeH    = Get-UiElem 'BridgeHint'
-$script:uiExtraBridges = Get-UiElem 'ExtraBridges'
 $script:uiAutoHint   = Get-UiElem 'AutoStartHint'
 
 $script:actionRows = @(
@@ -1598,136 +1581,32 @@ function Update-AutoStartItem {
   }
 }
 
-$script:bridgesStatusCache = @{ at = 0; data = $null }
-function Get-BridgesStatus([bool]$Force = $false) {
-  if (-not $Force -and $script:bridgesStatusCache.data -and
-      (((Get-Date) - $script:bridgesStatusCache.at).TotalMilliseconds -lt 1000)) {
-    return $script:bridgesStatusCache.data
-  }
-  # 优先直接向控制台取多桥健康状态（与网页徽章同源，能识别 401/超时异常），
-  # 失败时回退读注册表 + 端口探测；不依赖 node 子进程 stdout，托盘长期驻留更稳
-  $list = @()
-  try {
-    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$DashboardPort/api/bridges" `
-      -Headers @{ 'x-workbuddy-panel' = '1' } -TimeoutSec 3 -ErrorAction Stop
-    if ($resp -and $resp.instances) {
-      foreach ($it in @($resp.instances)) {
-        $list += [pscustomobject]@{
-          id = [int]$it.id
-          port = [int]$it.port
-          running = [bool]$it.running
-          ok = [bool]$it.ok
-          error = [string]$it.error
-        }
-      }
-    }
-  } catch {
-    $regPath = Join-Path $Root 'dashboard\.bridge-instances.json'
-    try {
-      if (Test-Path -LiteralPath $regPath) {
-        $reg = Get-Content -LiteralPath $regPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($it in @($reg.instances)) {
-          $port = [int]$it.port
-          $up = Test-PortFast $port
-          $list += [pscustomobject]@{ id = [int]$it.id; port = $port; running = $up; ok = $up; error = '' }
-        }
-      }
-    } catch {
-      Write-TrayTrace ('bridge registry read failed: ' + $_.Exception.Message)
-    }
-  }
-  if (-not $list.Count) {
-    $up = Test-PortFast $BridgePort
-    $list = @([pscustomobject]@{ id = 1; port = $BridgePort; running = $up; ok = $up; error = '' })
-  }
-  $data = [pscustomobject]@{
-    ok = $true
-    console = (Test-PortFast $DashboardPort)
-    bridges = $list
-    failed = @($list | Where-Object { -not $_.ok } | ForEach-Object { [int]$_.id })
-  }
-  $script:bridgesStatusCache = @{ at = (Get-Date); data = $data }
-  return $data
-}
-
 function Update-WpfStatus {
   $dark = Test-SystemDarkTheme
   Apply-WpfTheme $dark
   $good = New-Brush $(if ($dark) { '#30D158' } else { '#22C55E' })
   $goodTxt = New-Brush $(if ($dark) { '#4ADE80' } else { '#16A34A' })
   $warn = New-Brush $(if ($dark) { '#FBBF24' } else { '#F59E0B' })
-  $warnTxt = New-Brush $(if ($dark) { '#FBBF24' } else { '#D97706' })
   $off  = New-Brush $(if ($dark) { '#71717A' } else { '#A1A1AA' })
   $muted = New-Brush $(if ($dark) { '#9A9AA4' } else { '#71717A' })
 
   $srvUp = Test-PortFast $DashboardPort
-  $bs = Get-BridgesStatus
-  $list = @()
-  if ($bs -and $bs.bridges) { $list = @($bs.bridges | Sort-Object id) }
-  $br1 = $list | Where-Object { $_.id -eq 1 } | Select-Object -First 1
-  $br1Port = if ($br1) { [int]$br1.port } else { $BridgePort }
-  $br1Up = if ($br1) { [bool]$br1.ok } else { (Test-PortFast $BridgePort) }
-  # PS 5.1 下管道只返回一个 PSCustomObject 时 .Count 为空，必须 @() 强制数组
-  $okCount = @($list | Where-Object { $_.ok }).Count
-  $badCount = @($list | Where-Object { -not $_.ok }).Count
-  $brAnyUp = $okCount -gt 0
-  $allUp = ($badCount -eq 0)
+  $brUp  = Test-PortFast $BridgePort
   $srv = if ($srvUp) { '运行中' } else { '已停止' }
-  $sum = if ($srvUp -and $allUp -and $brAnyUp) { '运行中' } elseif (-not $srvUp -and -not $brAnyUp) { '已停止' } else { '部分停止' }
+  $br  = if ($brUp)  { '运行中' } else { '已停止' }
+  $sum = if ($srvUp -and $brUp) { '运行中' } elseif (-not $srvUp -and -not $brUp) { '已停止' } else { '部分停止' }
 
-  $script:uiHeaderDot.Fill = if ($srvUp -and $brAnyUp) { $good } elseif ($srvUp -or $brAnyUp) { $warn } else { $off }
-  $parts = @("控制台 $srv")
-  foreach ($b in $list) {
-    $st = if ($b.error) { '异常' } elseif ($b.ok) { '运行中' } elseif ($b.running) { '异常' } else { '已停止' }
-    $parts += "桥$($b.id) $st"
-  }
-  $script:uiHeaderSub.Text = $parts -join ' · '
+  $script:uiHeaderDot.Fill = if ($srvUp -and $brUp) { $good } elseif ($srvUp -or $brUp) { $warn } else { $off }
+  $script:uiHeaderSub.Text = "控制台 $srv · API 桥 $br"
   $script:uiStatusHint.Text = $sum
-  $script:uiStatusHint.Foreground = if ($sum -eq '运行中') { $muted } elseif ($sum -eq '已停止') { $off } else { $warn }
+  $script:uiStatusHint.Foreground = if ($srvUp -and $brUp) { $muted } elseif (-not $srvUp -and -not $brUp) { $off } else { $warn }
 
   $script:uiConsoleDot.Fill = if ($srvUp) { $good } else { $off }
-  $script:uiBridgeDot.Fill  = if ($br1Up) { $good } else { $off }
+  $script:uiBridgeDot.Fill  = if ($brUp)  { $good } else { $off }
   $script:uiConsoleH.Text   = if ($srvUp) { "$srv · :$DashboardPort" } else { $srv }
-  $script:uiBridgeH.Text    = if ($br1Up) { "运行中 · :$br1Port" } else { '已停止' }
+  $script:uiBridgeH.Text    = if ($brUp)  { "$br · :$BridgePort" } else { $br }
   $script:uiConsoleH.Foreground = if ($srvUp) { $goodTxt } else { $muted }
-  $script:uiBridgeH.Foreground  = if ($br1Up) { $goodTxt } else { $muted }
-
-  $script:uiExtraBridges.Children.Clear()
-  foreach ($b in ($list | Where-Object { $_.id -ne 1 })) {
-    $up = [bool]$b.ok
-    $st = if ($b.error) { '异常' } elseif ($up) { '运行中' } elseif ($b.running) { '异常' } else { '已停止' }
-    $row = New-Object System.Windows.Controls.Grid
-    $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, 7)
-    [void]$row.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
-    $row.ColumnDefinitions[0].Width = 14
-    [void]$row.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
-    $row.ColumnDefinitions[1].Width = '*'
-    [void]$row.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
-    $row.ColumnDefinitions[2].Width = 'Auto'
-    $dot = New-Object System.Windows.Shapes.Ellipse
-    $dot.Width = 6; $dot.Height = 6
-    $dot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-    $dot.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
-    $dot.Fill = if ($up) { $good } elseif ($b.error -or $b.running) { $warn } else { $off }
-    $lbl = New-Object System.Windows.Controls.TextBlock
-    $lbl.Text = "桥$($b.id)"
-    $lbl.FontFamily = New-Object System.Windows.Media.FontFamily 'Microsoft YaHei UI'
-    $lbl.FontSize = 12
-    $lbl.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-    $lbl.Foreground = $script:uiBridgeLbl.Foreground
-    [System.Windows.Controls.Grid]::SetColumn($lbl, 1)
-    $hint = New-Object System.Windows.Controls.TextBlock
-    $hint.Text = "$st · :$($b.port)"
-    $hint.FontFamily = New-Object System.Windows.Media.FontFamily 'Segoe UI, Microsoft YaHei UI'
-    $hint.FontSize = 11.5
-    $hint.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-    $hint.Foreground = if ($up -and -not $b.error) { $goodTxt } elseif ($b.error -or $b.running) { $warnTxt } else { $muted }
-    [System.Windows.Controls.Grid]::SetColumn($hint, 2)
-    [void]$row.Children.Add($dot)
-    [void]$row.Children.Add($lbl)
-    [void]$row.Children.Add($hint)
-    [void]$script:uiExtraBridges.Children.Add($row)
-  }
+  $script:uiBridgeH.Foreground  = if ($brUp)  { $goodTxt } else { $muted }
 
   Update-AutoStartItem
 }
@@ -1960,17 +1839,11 @@ $script:wpfWin.add_Closing({
 (Get-UiElem 'RowRefresh').add_MouseLeftButtonUp({
   Close-WpfTrayMenu
   $srvUp = Test-PortFast $DashboardPort
-  $bs = Get-BridgesStatus $true
+  $brUp  = Test-PortFast $BridgePort
   $s = if ($srvUp) { '运行中' } else { '已停止' }
-  $parts = @("控制台 $s")
-  $anyUp = $false
-  foreach ($b in @($bs.bridges)) {
-    $st = if ($b.ok -or $b.running) { $anyUp = $true; '运行中' } else { '失败' }
-    $parts += "桥$($b.id) $st"
-  }
-  $tone = if ($srvUp -and $anyUp) { 'good' } elseif ($srvUp -or $anyUp) { 'warn' } else { 'info' }
-  Show-Toast '状态已刷新' ($parts -join ' · ') $tone
-  Update-WpfStatus
+  $b = if ($brUp)  { '运行中' } else { '已停止' }
+  $tone = if ($srvUp -and $brUp) { 'good' } elseif ($srvUp -or $brUp) { 'warn' } else { 'info' }
+  Show-Toast '状态已刷新' "控制台 $s · API 桥 $b" $tone
 })
 (Get-UiElem 'RowExit').add_MouseLeftButtonUp({
   $script:wpfExiting = $true
