@@ -1316,8 +1316,8 @@ test('readProjectEnv/apply：危险键仍被拒绝并给迁移命令；WORKBUDDY
     const { ctx } = fakeCtx();
     ctx.logger.warn = (...args) => warnings.push(args.join(' '));
     ctx.logger.info = (...args) => infos.push(args.join(' '));
-    // 不显式给端口 → 跟随 .env
-    const fromEnv = apply(ctx, { projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
+    // 不显式给端口 → 跟随 .env（此处 .env 给的是 8899，不会探到本机真实 8790）
+    const fromEnv = apply(ctx, { projectRoot: dir, autoStart: false, tools: false, commands: false, routes: false, migrateLegacy: false });
     assert.equal(fromEnv.state.config.bridgePort, 8899, '.env 里的普通端口必须被采纳');
     assert.equal(fromEnv.state.config.bridgeHost, '127.0.0.1', '插件自身仍连回环地址（LAN 只改桥监听）');
     assert.equal(fromEnv.state.config.localToken, 'tok-from-env', '.env 本地令牌必须生效');
