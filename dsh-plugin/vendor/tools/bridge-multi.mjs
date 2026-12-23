@@ -11,13 +11,31 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { existsSync, mkdirSync, openSync, closeSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const REGISTRY_FILE = join(ROOT, 'dashboard', '.bridge-instances.json');
 const BRIDGE_SCRIPT = join(ROOT, 'bridge', 'workbuddy-bridge.mjs');
-const DEFAULT_DATA_ROOT = join(process.env.LOCALAPPDATA || join(ROOT, '.runtime'), 'Workbuddy-to-API-bridges');
+
+/**
+ * 注册表与桥数据根目录都跟随 `WORKBUDDY_DATA_DIR`。
+ * 默认仍落在 `dashboard/.bridge-instances.json` + LOCALAPPDATA（与既有部署一致）；
+ * 但测试 / 临时控制台只要设了隔离数据目录，就不会读到真实注册表、也不会去探真实桥端口，
+ * 避免把测试探针的 401 写进用户真实桥的 usage.jsonl。
+ */
+function registryFile() {
+  const explicit = typeof process.env.WORKBUDDY_DATA_DIR === 'string'
+    ? process.env.WORKBUDDY_DATA_DIR.trim() : '';
+  return explicit ? join(resolve(explicit), 'bridge-instances.json') : join(ROOT, 'dashboard', '.bridge-instances.json');
+}
+
+function dataRoot() {
+  const explicit = typeof process.env.WORKBUDDY_DATA_DIR === 'string'
+    ? process.env.WORKBUDDY_DATA_DIR.trim() : '';
+  return explicit
+    ? join(resolve(explicit), 'bridges')
+    : join(process.env.LOCALAPPDATA || join(ROOT, '.runtime'), 'Workbuddy-to-API-bridges');
+}
 
 function readEnv() {
   const out = {};
@@ -36,6 +54,8 @@ function readEnv() {
 }
 
 export function bridgeLocalToken() {
+  // 真实进程环境变量优先（测试/临时控制台注入的令牌必须与它自己一致）
+  if (process.env.WORKBUDDY_LOCAL_TOKEN) return process.env.WORKBUDDY_LOCAL_TOKEN.trim();
   const env = readEnv();
   if (env.WORKBUDDY_LOCAL_TOKEN) return env.WORKBUDDY_LOCAL_TOKEN;
   try { return readFileSync(join(ROOT, 'dsh-plugin', '.bridge-token'), 'utf8').trim(); } catch { return ''; }
@@ -48,17 +68,18 @@ export function dashboardPort() {
 
 export function readRegistry() {
   try {
-    const data = JSON.parse(readFileSync(REGISTRY_FILE, 'utf8'));
+    const data = JSON.parse(readFileSync(registryFile(), 'utf8'));
     if (Array.isArray(data?.instances)) return data;
   } catch { /* 首次运行 */ }
   return { version: 1, activeId: 1, instances: [] };
 }
 
 export function writeRegistry(data) {
-  mkdirSync(dirname(REGISTRY_FILE), { recursive: true });
-  const tmp = `${REGISTRY_FILE}.tmp`;
+  const file = registryFile();
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmp, REGISTRY_FILE);
+  renameSync(tmp, file);
 }
 
 /** 端口空闲探测（能 bind 即视为可用），跳过控制台端口。 */
@@ -335,7 +356,7 @@ export async function ensureInstance(inst) {
 }
 
 function dataDirFor(id) {
-  return join(DEFAULT_DATA_ROOT, `bridge-${id}`);
+  return join(dataRoot(), `bridge-${id}`);
 }
 
 /** 取注册表未占用的最小 ID（删除桥后重建复用该编号；旧数据由 clean 启动归档隔离）。 */
