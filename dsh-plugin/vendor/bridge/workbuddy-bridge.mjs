@@ -16238,7 +16238,7 @@ function autoCheckinTargets(currentAuth, accounts) {
  *   accessToken?: string, refreshToken?: string,
  *   enterpriseId?: string,
  *   expiresAtMs?: number, expiresAt?: number,
- *   domain?: string, endpoint?: string, nickname?: string,
+ *   domain?: string, endpoint?: string, region?: string, nickname?: string,
  * }} cred `readAllPluginCredentials()` 的产物
  */
 function pluginAccountShape(cred) {
@@ -16252,6 +16252,7 @@ function pluginAccountShape(cred) {
     expiresAt: Number(cred?.expiresAtMs || cred?.expiresAt || 0),
     domain: String(cred?.domain || ''),
     endpoint: String(cred?.endpoint || ''),
+    region: cred?.region === 'global' || /workbuddy\.ai|workbuddy\.cc|codebuddy\.ai/i.test(String(cred?.domain || '')) ? 'global' : 'cn',
     nickname: String(cred?.nickname || ''),
     uin: '',
     authFile: '',
