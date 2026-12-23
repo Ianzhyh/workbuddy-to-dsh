@@ -2167,6 +2167,7 @@ test('桥源码里读取的每个 WORKBUDDY_*/CODEBUDDY_* 都在透传 / 密钥 
     'WORKBUDDY_AUTH_FILE', 'WORKBUDDY_AUTH_FILE_FOLLOW', 'WORKBUDDY_AUTH_FOLLOW_UID',
     'WORKBUDDY_CREDENTIAL_SOURCE', 'WORKBUDDY_CREDENTIAL_STORE', 'WORKBUDDY_CREDENTIAL_DIR',
     'WORKBUDDY_LOGIN_REGION', 'WORKBUDDY_AUTO_CHECKIN', 'WORKBUDDY_LOG',
+    'WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS', // 多桥注册表按实例注入，不走 .env 透传
   ]);
   const missing = [...used].filter((k) => !passthrough.has(k) && !secret.has(k) && !managed.has(k)).sort();
   assert.deepEqual(missing, [],
