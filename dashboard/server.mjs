@@ -2185,7 +2185,6 @@ async function handleConsoleRequest(req, res) {
     /* ===== 多桥实例托管（本地定制：桥1 / 桥2 / … 同页签切换） ===== */
     const syncActiveBridge = () => {
       const reg = multiBridge.readRegistry();
-      const basePort = reg.instances[0]?.port || realBridgeConfig.port;
       const wanted = Number(req.headers['x-wb-bridge-id'] || reg.activeId) || 1;
       const inst = reg.instances.find((x) => x.id === wanted) || reg.instances[0];
       if (!inst) return null;
@@ -2230,7 +2229,6 @@ async function handleConsoleRequest(req, res) {
       const action = String(body.action || '');
       const reg = multiBridge.readRegistry();
       const findInst = (id) => reg.instances.find((x) => x.id === Number(id));
-      let error = '';
       try {
         if (action === 'add') {
           const port = await multiBridge.allocatePort();

@@ -16229,7 +16229,7 @@ function autoCheckinTargets(currentAuth, accounts) {
  *   accessToken?: string, refreshToken?: string,
  *   enterpriseId?: string,
  *   expiresAtMs?: number, expiresAt?: number,
- *   domain?: string, endpoint?: string, nickname?: string,
+ *   domain?: string, endpoint?: string, nickname?: string, region?: string,
  * }} cred `readAllPluginCredentials()` 的产物
  */
 function pluginAccountShape(cred) {
@@ -16276,6 +16276,7 @@ function pluginAccountShape(cred) {
  *   access?: string, refresh?: string, expiresAt?: number,
  *   domain?: string, endpoint?: string, nickname?: string,
  *   enterpriseId?: string, uin?: string, authFile?: string, mtimeMs?: number,
+ *   region?: string,
  * }>>} 同形状的账号记录（桌面优先顺序）
  */
 async function checkinAccountList() {
