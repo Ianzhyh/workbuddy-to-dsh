@@ -1041,6 +1041,8 @@ export const BRIDGE_ENV_PASSTHROUGH = Object.freeze([
   'WORKBUDDY_ACCOUNT_ARCHIVE_DIR',
   // 存档总开关（`0` = 完全不写存档，含临时目录夹具场景）
   'WORKBUDDY_ACCOUNT_ARCHIVE',
+  // 多桥隔离账号视图（本地定制；默认关，额外桥由 tools/bridge-multi.mjs 注入）
+  'WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS',
   // 自动存档（启动即扫 / 目录监听 / 轮询兜底 / 降级存档）的细粒度开关
   'WORKBUDDY_ACCOUNT_ARCHIVE_AUTO',
   'WORKBUDDY_ACCOUNT_VAULT_REFRESH',

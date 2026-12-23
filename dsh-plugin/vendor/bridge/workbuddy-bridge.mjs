@@ -621,6 +621,16 @@ const PORT = numEnv('WORKBUDDY_PORT', 8790, { min: 1, max: 65535 });
 const LAN_MODE = ['1', 'true', 'yes', 'on'].includes(String(process.env.WORKBUDDY_LAN || '').trim().toLowerCase());
 const HOST = process.env.WORKBUDDY_HOST || (LAN_MODE ? '0.0.0.0' : '127.0.0.1');
 /**
+ * 多桥独立账号视图（本地定制，默认关，单桥行为零变化）。
+ *
+ * 开启后，本桥的账号类数据源（签到清单 / 全部领取 / 自动签到 / 配额余额 /
+ * 昵称表）**只认本桥当前生效的凭据**，绝不枚举共享桌面登录文件与其它桥的
+ * 插件凭据。这样桥2 的「账户签到状态」从根上就只有桥2 自己的账号，
+ * 而不是先枚举全部本机账号再在前端过滤。
+ */
+const BRIDGE_SCOPED_ACCOUNTS = ['1', 'true', 'yes', 'on']
+  .includes(String(process.env.WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS || '').trim().toLowerCase());
+/**
  * 本地回环令牌。**永远非空** —— 这是认证闸门的前提。
  *
  * 曾经的写法是 `process.env.WORKBUDDY_LOCAL_TOKEN || ''`，配合闸门里的
@@ -1274,7 +1284,9 @@ const LEGACY_AUTH_DIRS = [
 const AUTH_DIRS = [
   process.env.WORKBUDDY_AUTH_DIR,
   ...SHARED_AUTH_DIRS,
-  ...LEGACY_AUTH_DIRS,
+  /* 显式 WORKBUDDY_AUTH_DIR 是覆盖而不是追加：与 config.mjs「覆盖一切」同义，
+     独立桥才能彻底不扫同机其它桌面登录文件。 */
+  ...(process.env.WORKBUDDY_AUTH_DIR ? [] : LEGACY_AUTH_DIRS),
   /*
    * 最后一道闸：**只放行绝对路径**。
    * 家目录万一还是解析不出来（极端容器 / 被剥光的 env），宁可让这个候选为空，
@@ -2953,6 +2965,9 @@ async function readStoredAuth() {
   const claims = decodeJwt(access);
   const domain = auth.domain || claims.iss || '';
   const endpoint = EXPLICIT_ENDPOINT || pickUpstream(domain);
+  /* 昵称/uin/区域随 auth 一起返回：隔离桥的账号列表、/v1/accounts/names 直接取这里，不读到空昵称 */
+  let nickname = '';
+  try { nickname = await loginNicknameOf(raw); } catch { /* 昵称缺失不影响鉴权 */ }
   const result = {
     source: 'desktop',
     access,
@@ -2964,6 +2979,9 @@ async function readStoredAuth() {
     tenantId: claims.tenant_id || claims.tenant || '',
     endpoint,
     domain,
+    nickname,
+    uin: String(raw?.account?.uin || ''),
+    region: regionOfDomain(domain),
     // 凭据签发时刻：重新登录/续期后 issuedAt 变新，用来作废旧的「登录已失效」结论。
     issuedAt: Number(auth.lastRefreshTime || 0) || Number(claims.iat || 0) * 1000 || 0,
   };
@@ -2974,7 +2992,6 @@ async function readStoredAuth() {
   try {
     if (loginArchiveAutoEnabled() && result.userId) {
       /* 昵称一起带上：先写一个空昵称的 meta 后，目录扫描若看不到这份文件就再也补不回来。 */
-      const nickname = await loginNicknameOf(raw);
       archiveOneLoginFile({
         path: AUTH_PATH,
         name: basename(AUTH_PATH),
@@ -4279,8 +4296,18 @@ function loginScanDirs() {
  * 在读的位置，写回它才能保证"放回去的文件立刻可见"。全都不可用时返回空串。
  */
 function loginWriteDir() {
+  /*
+   * 独立桥（scoped）的快照只能写进本桥隔离目录：AUTH_PATH 可能指向共享桌面
+   * 登录文件（如 WORKBUDDY_AUTH_FILE 钉住国际版），若沿用 dirname(AUTH_PATH)
+   * 会把 restored 快照写回共享目录，污染非隔离桥的账号枚举（实测桥2 恢复
+   * 国际版快照后，桥1 的签到/账号列表凭空多出已退出的国际版账号）。
+   */
+  const explicitDir = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
+  if ((BRIDGE_SCOPED_ACCOUNTS || explicitDir) && explicitDir && isAbsolute(explicitDir)) {
+    return existsSync(explicitDir) ? explicitDir : '';
+  }
   const candidates = [
-    (() => { try { return dirname(AUTH_PATH); } catch { return ''; } })(),
+    ...(BRIDGE_SCOPED_ACCOUNTS ? [] : [(() => { try { return dirname(AUTH_PATH); } catch { return ''; } })()]),
     ...loginScanDirs(),
   ];
   for (const dir of candidates) {
@@ -15805,6 +15832,15 @@ async function claimDailyCheckin(auth) {
  * 同一账号会留下多个快照（客户端换号时带时间戳的旧文件），按 `mtime` 取最新一份；
  * 解不开的（另一个 build 的信封）直接跳过，不影响其它账号。
  */
+/** 当前桥活动登录文件所属区域（cn/intl）；空目录启动时返回空，保持自动切换语义。 */
+function activeAuthRegion() {
+  try {
+    const raw = JSON.parse(readFileSync(AUTH_PATH, 'utf8'));
+    const domain = String(raw?.auth?.domain || '');
+    return domain ? regionOfDomain(domain) : '';
+  } catch { return ''; }
+}
+
 async function readLocalAccounts() {
   const byUid = new Map();
   /*
@@ -15814,10 +15850,22 @@ async function readLocalAccounts() {
    */
   const explicit = String(process.env.WORKBUDDY_AUTH_DIR || '').trim();
   const scanDirs = explicit && isAbsolute(explicit) ? [explicit] : AUTH_DIRS;
+  /*
+   * 桥只识别与自己同一账号体系的桌面登录态：桥1 钉住国内版桌面文件时，
+   * 共享目录里残留的国际版快照（用户已退出国际版，或别的桥恢复出来的副本）
+   * 不是本桥的可用账号，不能进签到/账号列表。空目录启动时 activeRegion 为空，
+   * 保持「用户登录国际版后自动切换」的既有语义。
+   */
+  /*
+   * 只在隔离桥（BRIDGE_SCOPED_ACCOUNTS）启用区域/恢复副本过滤：
+   * 默认单桥仍按原契约枚举所有区域的登录文件（多号协同配额池等依赖跨区列表）。
+   */
+  const activeRegion = BRIDGE_SCOPED_ACCOUNTS ? activeAuthRegion() : '';
   for (const dir of scanDirs) {
     let names = [];
     try {
-      names = readdirSync(dir).filter((name) => name.endsWith('.info'));
+      names = readdirSync(dir).filter((name) => name.endsWith('.info')
+        && !(BRIDGE_SCOPED_ACCOUNTS && /\.restored-\d+\.info$/i.test(name)));
     } catch { continue; }
     for (const name of names) {
       const path = join(dir, name);
@@ -15838,6 +15886,7 @@ async function readLocalAccounts() {
       const previous = byUid.get(userId);
       if (previous && previous.mtimeMs >= stat.mtimeMs) continue;
       const domain = String(raw?.auth?.domain || claims.iss || '');
+      if (activeRegion && regionOfDomain(domain) !== activeRegion) continue;
       let nickname = '';
       try {
         const value = raw?.account?.nickname;
@@ -16235,9 +16284,37 @@ function pluginAccountShape(cred) {
  *   access?: string, refresh?: string, expiresAt?: number,
  *   domain?: string, endpoint?: string, nickname?: string,
  *   enterpriseId?: string, uin?: string, authFile?: string, mtimeMs?: number,
+ *   region?: string,
  * }>>} 同形状的账号记录（桌面优先顺序）
  */
 async function checkinAccountList() {
+  /*
+   * 多桥独立账号视图：数据源直接收敛为本桥生效凭据，不进入桌面/插件全量枚举。
+   * 签到页、全部领取、自动签到、/v1/quota/all 共用这个函数，所以一处收口全部生效。
+   */
+  if (BRIDGE_SCOPED_ACCOUNTS) {
+    try {
+      const auth = await resolveAuth();
+      if (!auth || !auth.userId || !auth.access) return [];
+      const expired = Number(auth.expiresAt || 0) > 0 && Number(auth.expiresAt) <= Date.now();
+      if (expired) return [];
+      return [{
+        source: auth.source || '',
+        access: auth.access,
+        refresh: auth.refresh || '',
+        userId: auth.userId,
+        enterpriseId: auth.enterpriseId || '',
+        expiresAt: Number(auth.expiresAt || 0),
+        domain: auth.domain || '',
+        endpoint: auth.endpoint || '',
+        nickname: auth.nickname || '',
+        uin: auth.uin || '',
+        authFile: auth.source === 'desktop' ? AUTH_PATH : '',
+        mtimeMs: 0,
+        region: auth.region || '',
+      }];
+    } catch { return []; }
+  }
   const [desktopRaw, pluginRaw] = await Promise.all([
     safeLocalAccounts(),
     safePluginAccounts(),
@@ -17562,6 +17639,29 @@ async function handleRequest(req, res) {
   } catch {
     return json(res, 400, { error: { message: 'workbuddy-bridge: invalid Host header' } });
   }
+  /*
+   * 客户端 Base URL 兼容归一（只影响本桥的入站路由，不动上游与凭据）：
+   * 1) 面板「复制地址」给出的通用 OpenAI Base URL 带 /v1；部分客户端会再自动拼 /v1，
+   *    于是发出 /v1/v1/models 导致 404。把连续的 /v1 前缀折叠掉。
+   * 2) 少数客户端按 Base URL 拼接后请求不带 /v1 的标准 OpenAI 路径（如 /models），
+   *    一并映射到 /v1/...；/health 等非 OpenAI 路由不受影响。
+   */
+  {
+    let p = url.pathname;
+    for (let i = 0; i < 3 && (p === '/v1/v1' || p.startsWith('/v1/v1/')); i++) p = p.slice(3);
+    if (p === '/models' || p === '/chat/completions' || p === '/responses'
+      || p === '/embeddings' || p === '/audio/speech' || p === '/audio/transcriptions'
+      || p === '/audio/translations' || p === '/images/generations' || p === '/images/edits'
+      || p === '/videos' || p === '/videos/generations') p = `/v1${p}`;
+    /*
+     * 桌面端自定义模型（api=openai-responses, useCustomProtocol=true, URL passthrough）
+     * 直接 POST 到 Base URL 根路径，不拼 /responses 或 /v1/responses；
+     * 原先根路径返回 200 的服务说明横幅（502 字节），客户端解析不到任何输出项，
+     * 最终报「Model did not produce a final response!」。GET / 仍保留服务说明。
+     */
+    if (p === '/' && req.method === 'POST') p = '/v1/responses';
+    if (p !== url.pathname) url.pathname = p;
+  }
   observeResponse(req, res);
   try {
     if (!originAllowed(req)) {
@@ -17849,8 +17949,33 @@ async function handleRequest(req, res) {
       } catch (e) {
         // 带上 pid：未登录/凭据异常时 stop() 也要能停掉自己的进程（否则用户点停止只会得到一个假错误）
         const rawCredential = await credentialStatus();
+        const msg = String(e?.message || e);
+        // 干净新建的桥尚未登录：桥服务本身健康，只是没有凭据。
+        // 回 503 会让控制台/托盘把「待登录」误判成「异常」并隐藏端口。
+        if (BRIDGE_SCOPED_ACCOUNTS && /no local login credential/i.test(msg)) {
+          /*
+           * 仅隔离桥（多桥新建的待登录实例）用 200 + loginRequired 表示「服务健康、只是还没登录」。
+           * 默认单桥保持原契约 503，插件/托盘据此判定「凭据异常」。
+           */
+          return json(res, 200, {
+            ok: true,
+            loginRequired: true,
+            loginMessage: msg,
+            pid: process.pid,
+            build: BRIDGE_BUILD,
+            startedAt: new Date(STARTED_AT).toISOString(),
+            uptimeMs: Date.now() - STARTED_AT,
+            scopedAccounts: BRIDGE_SCOPED_ACCOUNTS,
+            auth: null,
+            credential: isLocalCaller ? rawCredential : redactCredentialStatus(rawCredential),
+            authFile: isLocalCaller ? AUTH_PATH : basename(AUTH_PATH),
+            rateLimit: rateLimitSummary(rateLimitIdentity),
+            clientExe: atRestUsedExe || wbExeCache || '',
+            models: [],
+          });
+        }
         return json(res, 503, {
-          ok: false, error: e.message,
+          ok: false, error: msg,
           // 与 200 分支同一套分层：路径只给本机管理钥匙
           authFile: isLocalCaller ? AUTH_PATH : basename(AUTH_PATH),
           pid: process.pid,
@@ -17893,6 +18018,7 @@ async function handleRequest(req, res) {
         build: BRIDGE_BUILD,
         startedAt: new Date(STARTED_AT).toISOString(),
         uptimeMs: Date.now() - STARTED_AT,
+        scopedAccounts: BRIDGE_SCOPED_ACCOUNTS,
         auth,
         /*
          * 账号身份同样分层（`auth.userId` 是本机账号的 sub）。
@@ -18677,6 +18803,11 @@ if (url.pathname === '/v1/quota') {
     if (url.pathname === '/v1/accounts/names') {
       const names = {};
       try {
+        if (BRIDGE_SCOPED_ACCOUNTS) {
+          const auth = await resolveAuth();
+          if (auth?.userId && auth.nickname) names[auth.userId] = String(auth.nickname).trim();
+          return json(res, 200, { ok: true, names, count: Object.keys(names).length });
+        }
         /*
          * 不经过 readStoredAuth：它只返回派生的令牌字段（source/access/expiresAt…），
          * 把 account 那一层丢掉了。这里直接读原始文件。
@@ -18685,6 +18816,8 @@ if (url.pathname === '/v1/quota') {
          * 那个账号；历史上登录过的还在同目录的其它 .info 快照里（实测 4 个账号
          * 只有 1 个在当前文件里）。
          */
+        /* 与 readLocalAccounts 同一判据：只认本桥区域的登录态，排除其它桥恢复出来的快照 */
+        const activeRegion = BRIDGE_SCOPED_ACCOUNTS ? activeAuthRegion() : '';
         const files = [];
         try {
           for (const dir of AUTH_DIRS) {
@@ -18696,7 +18829,10 @@ if (url.pathname === '/v1/quota') {
               continue;
             }
             for (const f of list) {
-              if (f.endsWith('.info') && !f.includes('.observation.')) files.push(join(dir, f));
+              if (f.endsWith('.info') && !f.includes('.observation.')
+                && !(BRIDGE_SCOPED_ACCOUNTS && /\.restored-\d+\.info$/i.test(f))) {
+                files.push(join(dir, f));
+              }
             }
           }
         } catch { /* 目录读不到 */ }
@@ -18710,6 +18846,8 @@ if (url.pathname === '/v1/quota') {
           } catch {
             continue; // 加密的 / 坏文件
           }
+          const domain = String(raw?.auth?.domain || '');
+          if (activeRegion && domain && regionOfDomain(domain) !== activeRegion) continue;
           const candidates = [raw.account, ...Object.values(raw.allAccounts || {})];
           for (const a of candidates) {
             if (!a) continue;
@@ -20097,6 +20235,8 @@ if (url.pathname === '/v1/quota') {
       if (!isJsonObjectBody(body)) {
         return json(res, 400, { error: { type: 'invalid_request', message: 'workbuddy-bridge: request body must be a JSON object' } });
       }
+      /* 根路径 POST 归一到 Responses 后，兼容客户端发 chat 风格 messages 字段 */
+      if (body.input === undefined && Array.isArray(body.messages)) body.input = body.messages;
 
       /*
        * 桥是无状态的：没有实现 Responses 的服务端 store。客户端带

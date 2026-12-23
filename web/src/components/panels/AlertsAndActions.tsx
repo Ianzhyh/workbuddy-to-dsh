@@ -194,7 +194,8 @@ export const AlertsAndActions: React.FC<AlertsAndActionsProps> = ({
     }
 
     // 5. Bridge account != desktop login file (sev 2, non-dismissible)
-    if (b?.auth?.userId && activeCred?.userId && b.auth.userId !== activeCred.userId) {
+    // desktopMatch=true（桥生效账号与国际版桌面端当前登录一致）时不误报
+    if (b?.auth?.userId && activeCred?.userId && b.auth.userId !== activeCred.userId && !b.desktopMatch) {
       const srcLabel = b.auth.source === 'plugin' ? t('插件登录', 'plugin sign-in') : t('桌面端快照', 'desktop snapshot');
       list.push({
         id: 'acct-mismatch',

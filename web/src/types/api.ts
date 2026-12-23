@@ -33,6 +33,8 @@ export interface BridgeInfo {
   auth: BridgeAuth | null;
   credentialSource?: string;
   desktopUserId?: string;
+  /** 桥生效账号是否与国际版桌面端当前登录一致（用于抑制 acct-mismatch 误报） */
+  desktopMatch?: boolean;
   build?: string;
   expectedBuild?: string;
   staleBuild?: boolean;

@@ -73,7 +73,11 @@ function inlineBundleToTwoFiles(): Plugin {
            * 注释里 —— 控制台白屏，且静态 grep 脚本标签还在，很难一眼看出来。
            */
           const beforeBody = (inject: string) => (src: string) => src.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => `${inject}\n</body>`);
-          html = beforeBody(`<script>\n${safeCode}\n</script>`)(html);
+          /*
+           * 多桥顶部标签栏：先加载本地脚本（安装请求级 X-WB-Bridge-Id 注入），
+           * 再执行内联 React bundle；脚本是本地静态文件，不引入任何外部依赖。
+           */
+          html = beforeBody(`<script src="/bridge-tabs.js"></script>\n<script>\n${safeCode}\n</script>`)(html);
 
 
           htmlAsset.source = html;

@@ -8118,6 +8118,94 @@ test('桥：空目录启动（尚无任何登录文件）→ 用户登录国际�
   }
 });
 
+test('入站路径兼容：重复 /v1 与裸根路径归一；POST / 走 Responses 而不是服务说明横幅', { timeout: 90_000 }, async () => {
+  const bridge = await startBridge({}, { auth: READABLE_FAKE_AUTH });
+  try {
+    const base = await fetch(bridge.baseUrl + '/v1/identity', { headers: auth });
+    const dup = await fetch(bridge.baseUrl + '/v1/v1/identity', { headers: auth });
+    assert.equal(dup.status, base.status, '/v1/v1/... 应与 /v1/... 同状态');
+    assert.notEqual(dup.status, 404, '重复 /v1 不能被当成未知路由');
+    const rootGet = await fetch(bridge.baseUrl + '/', { headers: auth });
+    assert.equal(rootGet.status, 200);
+    assert.match(await rootGet.text(), /WorkBuddy/i, 'GET / 仍返回服务说明');
+    const rootPost = await fetch(bridge.baseUrl + '/', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: '{bad json',
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(rootPost.status, 400, 'POST / 必须归一到 /v1/responses（坏 JSON → 400），不能返回 200 横幅');
+    const body = await rootPost.json().catch(() => null);
+    assert.ok(body && body.error, '应返回 JSON 错误体');
+  } finally { await bridge.stop(); }
+});
+
+test('隔离桥（WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS）：未登录 /health 返回 200 + loginRequired；默认桥仍 503', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-scoped-clean-'));
+  const authDir = join(home, 'auth');
+  mkdirSync(authDir, { recursive: true });
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: '',
+    WORKBUDDY_AUTH_DIR: authDir,
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_CREDENTIAL_DIR: join(home, 'credentials'),
+    WORKBUDDY_ACCOUNT_ARCHIVE: '0',
+    WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS: '1',
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: READABLE_FAKE_AUTH });
+  try {
+    const res = await fetch(bridge.baseUrl + '/health', { headers: auth });
+    const j = await res.json();
+    assert.equal(res.status, 200, '隔离桥尚未登录时服务本身健康，应 200 而不是 503');
+    assert.equal(j.ok, true);
+    assert.equal(j.loginRequired, true, '要明确标出 loginRequired 供 UI 显示「待登录」');
+    assert.equal(j.auth, null);
+    assert.equal(j.scopedAccounts, true);
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
+test('隔离桥：账号昵称/列表只认本桥当前凭据（桌面登录文件在 auth 目录内也只取当前区域/当前号）', { timeout: 90_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'wb-scoped-names-'));
+  const authDir = join(home, 'auth');
+  mkdirSync(authDir, { recursive: true });
+  const writeInfo = (file, uid, domain, nickname) => writeFileSync(file, JSON.stringify({
+    auth: { accessToken: fakeJwt(uid), refreshToken: 'r-' + uid, domain, expiresAt: Date.now() + 20 * 86_400_000 },
+    account: { uid, uin: '100' + uid.slice(0, 4), nickname },
+  }));
+  writeInfo(join(authDir, 'workbuddy-desktop.info'), 'uid-scoped-cn', 'www.workbuddy.cn', '隔离号');
+  writeInfo(join(authDir, 'workbuddy-desktop-ai.info'), 'uid-other-intl', 'www.workbuddy.ai', '别的号');
+  writeInfo(join(authDir, 'workbuddy-desktop.20261216T104052.restored-1.info'), 'uid-restored', 'www.workbuddy.cn', '恢复副本');
+  const bridge = await startBridge({
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    WORKBUDDY_AUTH_FILE: join(authDir, 'workbuddy-desktop.info'),
+    WORKBUDDY_AUTH_DIR: authDir,
+    WORKBUDDY_DATA_DIR: join(home, 'data'),
+    WORKBUDDY_CREDENTIAL_DIR: join(home, 'credentials'),
+    WORKBUDDY_ACCOUNT_ARCHIVE: '0',
+    WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS: '1',
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  }, { auth: READABLE_FAKE_AUTH });
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/accounts/names', { headers: auth });
+    assert.equal(res.status, 200);
+    const j = await res.json();
+    assert.equal(j.names['uid-scoped-cn'], '隔离号', '隔离桥必须能读出当前桌面凭据的昵称');
+    assert.equal(j.names['uid-other-intl'], undefined, '不能混入其它区域账号');
+    assert.equal(j.names['uid-restored'], undefined, '不能混入恢复副本');
+  } finally {
+    await bridge.stop();
+    try { rmSync(home, { recursive: true, force: true }); } catch { /* 句柄释放稍慢 */ }
+  }
+});
+
 /**
  * 自动签到必须**按账号**判定（issue #32）。
  *

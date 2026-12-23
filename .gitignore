@@ -31,6 +31,10 @@ dashboard/.upstream-state.json
 dashboard/.update-history.json
 dashboard/update.log
 
+# 多桥实例注册表（运行期状态，不入库）
+dashboard/.bridge-instances.json
+dashboard/.bridge-instances.json.tmp-*
+
 # 凭据：任何情况下都不得提交
 *.info
 *.info.bak-*

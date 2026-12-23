@@ -114,6 +114,7 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
     'accountHealthKey',
     'decodeJwt',
     'shouldClearHealthForNewCredential',
+    'BRIDGE_SCOPED_ACCOUNTS',
     'return (async () => {\n' + code.replace('return checkinAccountList;', '') + '\nreturn checkinAccountList();\n})();',
   );
   const accounts = await factory(
@@ -123,6 +124,7 @@ test('① 签到账号清单合并桌面与插件 OAuth（唯一实现，三处�
     (r, u) => `${r}:${u}`,
     () => ({}),
     () => false,
+    false, // 默认单桥：不启用隔离账号视图
   );
 
   const keys = accounts.map((a) => a.userId);

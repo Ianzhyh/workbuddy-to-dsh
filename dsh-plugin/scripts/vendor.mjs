@@ -34,6 +34,13 @@ const ENTRIES = [
   ['config.mjs', 'config.mjs'],
   ['lib', 'lib'],
   /*
+   * 控制台的多桥实例托管直接 import `../tools/bridge-multi.mjs`。
+   * 不带进 vendor 时独立包启动控制台会报 ERR_MODULE_NOT_FOUND
+   * （`verify:standalone` 的「自带 vendor 的控制台能启动」会拦住）。
+   * 这个脚本只依赖 node 内置模块和 `../config.mjs`，在 vendor/tools 下路径同样成立。
+   */
+  ['tools/bridge-multi.mjs', 'tools/bridge-multi.mjs'],
+  /*
    * 控制台（dashboard/server.mjs）直接复用插件的导入/昵称模块：
    * 它们位于 `dsh-plugin/lib/`，不在根 `lib/` 里。不随 vendor 带上这几个文件的话，
    * 独立包的 `vendor/dashboard/server.mjs` 一启动就 MODULE_NOT_FOUND（verify:standalone 会拦住）。
@@ -68,6 +75,9 @@ const SKIP = [
   /\.(test|spec)\.(mjs|js|cjs|ts)$/i,
   /^\.state\.json$/i,
   /^\.upstream-state\.json$/i,  // 控制台运行时状态（上游检查时间戳），不进分发包
+  /^\.bridge-instances\.json(?:\.tmp-.*)?$/i,  // 多桥实例注册表（运行期数据），不进分发包
+  /^\.update-history\.json$/i,  // 一键更新历史（运行期数据），不进分发包
+  /^\.update-progress\.json$/i,  // 更新进度（运行期数据），不进分发包
   /^\.env$/i,           // 使用者自己的配置（发 .env.example 就够）
   /^node_modules$/,
   /^\.backup$/,

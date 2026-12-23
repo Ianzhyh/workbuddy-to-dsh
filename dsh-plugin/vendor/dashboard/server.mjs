@@ -7,10 +7,33 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import config, { bridgeEnv, envSafetyReport } from '../config.mjs';
+/*
+ * 多桥请求级隔离：控制台同一时刻会并发发多个 /api/* 请求（概览、模型、用量、对话…），
+ * 旧实现把选中的桥端口写进全局 config.bridge，并在每个请求 finish/close 时复位到桥1，
+ * 并发时会把「桥2」的请求串到桥1（实测 16 个并发中有 12 个串号）。
+ * 这里用 AsyncLocalStorage 让 config.bridge 的端口类字段按请求解析，互不干扰。
+ */
+const bridgeScope = new AsyncLocalStorage();
+const realBridgeConfig = config.bridge;
+config.bridge = new Proxy(realBridgeConfig, {
+  get(target, prop, receiver) {
+    const scope = bridgeScope.getStore();
+    if (scope && Number.isInteger(scope.port)) {
+      const base = `http://127.0.0.1:${scope.port}`;
+      if (prop === 'port') return scope.port;
+      if (prop === 'url') return base;
+      if (prop === 'chatUrl') return `${base}/v1/chat/completions`;
+      if (prop === 'modelsUrl') return `${base}/v1/models`;
+      if (prop === 'healthUrl') return `${base}/health`;
+    }
+    return Reflect.get(target, prop, receiver);
+  },
+});
 import { waitDrain } from '../bridge/wait-drain.mjs';
 import { rotateLogIfNeeded } from '../lib/log-rotate.mjs';
 import {
@@ -109,6 +132,35 @@ import {
 } from '../lib/limits.mjs';
 // 本地增强：上游提交监控（fire-and-forget，前端据此弹窗提醒新 commit）。
 import { acknowledgeUpstream, checkUpstreamNow, startUpstreamWatch, upstreamStatus } from './upstream-watch.mjs';
+import * as multiBridge from '../tools/bridge-multi.mjs';
+/**
+ * 读取多桥注册表，并保证桥1 始终在册：
+ * 桥1 是控制台原生单桥（端口与数据目录沿用配置），不交给 multiBridge 的隔离 spawn。
+ */
+function readBridgeRegistry() {
+  const reg = multiBridge.readRegistry();
+  let first = reg.instances.find((x) => x.id === 1);
+  let changed = false;
+  if (!first) {
+    first = {
+      ...multiBridge.makeInstance(1, Number(realBridgeConfig.port) || 8790, ''),
+      dataDir: String(config.paths.data || ''),
+    };
+    reg.instances.unshift(first);
+    changed = true;
+  } else if (Number(first.port) !== Number(realBridgeConfig.port)) {
+    first.port = Number(realBridgeConfig.port) || first.port;
+    changed = true;
+  }
+  if (!reg.instances.some((x) => x.id === Number(reg.activeId))) {
+    reg.activeId = 1;
+    changed = true;
+  }
+  if (changed) {
+    try { multiBridge.writeRegistry(reg); } catch { /* 只读请求里写失败不阻断 */ }
+  }
+  return reg;
+}
 import { readAutostartAsync, setAutostart } from '../lib/autostart.mjs';
 import { previewSelfUpdate, runSelfRollback, runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
 
@@ -1627,10 +1679,10 @@ function makeCachedLoader(loader, ttlMs = SYSTEM_STATE_TTL_MS) {
 const autostartState = makeCachedLoader(() => readAutostartAsync());
 const safeSwitchState = makeCachedLoader(() => inspectDesktopEditionsAsync());
 
-/** 签到账号只读状态：15 秒内复用（领取/手动签到成功后立即作废）。 */
+/** 签到账号只读状态：按桥端口分桶，15 秒内复用（领取/手动签到成功后立即作废）。 */
 const CHECKIN_ACCOUNTS_TTL_MS = 15_000;
-let checkinAccountsCache = { at: 0, value: null };
-function invalidateCheckinAccountsCache() { checkinAccountsCache = { at: 0, value: null }; }
+const checkinAccountsCache = new Map(); // port → { at, value }
+function invalidateCheckinAccountsCache() { checkinAccountsCache.clear(); }
 
 /**
  * 当前账号签到状态缓存：只由 `GET /api/checkin?refresh=1` 或 `POST /api/checkin`
@@ -2087,7 +2139,7 @@ function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = ''
   }, 450);
 }
 
-const server = createServer(async (req, res) => {
+async function handleConsoleRequest(req, res) {
   activeRequests += 1;
   let released = false;
   const release = () => {
@@ -2157,6 +2209,184 @@ const server = createServer(async (req, res) => {
      */
     const panelHeader = req.headers['x-workbuddy-panel'] === '1';
     const isRead = req.method === 'GET' || req.method === 'HEAD';
+
+    /* ===== 多桥实例托管（桥1 = 控制台原生单桥；额外桥 id>1 由注册表托管） ===== */
+    if (route === '/api/bridges' || route.startsWith('/api/bridges/')) {
+      /*
+       * 该路由会返回本机账号登录文件路径/uid（auth-files），或触发启停/账号操作；
+       * 所有方法都强制面板头，不把本机账号元数据暴露给无头 GET。
+       */
+      if (!panelHeader) {
+        return sendJson(res, 403, { ok: false, error: '需要 x-workbuddy-panel: 1' });
+      }
+      if (isRead) {
+        /* 新用户/新桥自助绑定账号：列出本机桌面端登录文件元数据（不含令牌） */
+        if (route === '/api/bridges/auth-files') {
+          return sendJson(res, 200, { ok: true, files: multiBridge.discoverAuthFiles() });
+        }
+        const reg = readBridgeRegistry();
+        const statuses = await Promise.all(reg.instances.map((x) => multiBridge.probeInstance(x)));
+        return sendJson(res, 200, { ok: true, activeId: reg.activeId, instances: statuses });
+      }
+      let body = {};
+      try {
+        const raw = await readBody(req, 64 * 1024);
+        if (raw && raw.trim()) body = JSON.parse(raw);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${err.message}` });
+      }
+      const action = String(body.action || '');
+      const reg = readBridgeRegistry();
+      const findInst = (id) => reg.instances.find((x) => x.id === Number(id));
+      /* 临时把请求级 scope 切到目标实例：桥1 走原生 startBridgeAndWait/stopBridgeAndWait 时端口才对得上 */
+      const withInstanceScope = async (inst, fn) => {
+        const scope = bridgeScope.getStore();
+        const prev = scope ? scope.port : null;
+        if (scope && inst?.port) scope.port = inst.port;
+        try { return await fn(); } finally { if (scope && prev !== null) scope.port = prev; }
+      };
+      try {
+        if (action === 'add') {
+          const port = await multiBridge.allocatePort();
+          const id = multiBridge.nextId(reg.instances);
+          /*
+           * 新建桥从空白环境起步：绝不继承 .env 里钉住的桥1 国内桌面登录文件，
+           * 也不共享桌面登录目录与全局账号状态。新桥只用自己的隔离 auth/凭据目录，
+           * 未登录时呈现干净的「待登录」界面；用户可单独给它登录/切号，
+           * 全程不触碰已成功的桥。
+           */
+          const authFile = body.authFile && existsSync(String(body.authFile))
+            ? String(body.authFile)
+            : '';
+          const inst = multiBridge.makeInstance(id, port, authFile, { clean: !authFile, scoped: true });
+          const spawned = multiBridge.spawnInstance(inst);
+          if (!spawned.started) throw new Error(spawned.error || '桥启动失败');
+          reg.instances.push(inst);
+          /* 新桥就绪前不切 activeId，避免默认桥端口抖动影响启动 */
+          multiBridge.writeRegistry(reg);
+          return sendJson(res, 200, { ok: true, action, id, port, clean: inst.clean === true, activeId: reg.activeId });
+        }
+        if (action === 'select') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          reg.activeId = inst.id;
+          multiBridge.writeRegistry(reg);
+          return sendJson(res, 200, { ok: true, action, activeId: inst.id, port: inst.port });
+        }
+        if (action === 'start' || action === 'restart') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          let r;
+          if (inst.id === 1) {
+            /*
+             * 桥1 必须走控制台原生启动逻辑：它用的 .env / WORKBUDDY_DATA_DIR / 凭据目录
+             * 与既有单桥完全一致，不能用隔离桥的 env 覆写（否则会丢旧账本与凭据）。
+             */
+            const res1 = await runBridgeLifecycle(async () => {
+              if (action === 'restart') await stopBridgeAndWait(inst.port);
+              return withInstanceScope(inst, () => startBridgeAndWait());
+            });
+            r = { started: res1?.started === true, alreadyRunning: res1?.reused === true, pid: res1?.pid ?? null, error: res1?.error || null };
+          } else {
+            if (action === 'restart') await multiBridge.stopInstance(inst);
+            r = await multiBridge.ensureInstance(inst);
+          }
+          if (action === 'start') { reg.activeId = inst.id; multiBridge.writeRegistry(reg); }
+          return sendJson(res, 200, { ok: r.started !== false && !r.error, action, id: inst.id, ...r });
+        }
+        if (action === 'stop') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          const r = inst.id === 1
+            ? await runBridgeLifecycle(() => stopBridgeAndWait(inst.port))
+            : await multiBridge.stopInstance(inst);
+          return sendJson(res, 200, { ok: true, action, id: inst.id, ...r });
+        }
+        if (action === 'remove') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          if (inst.id === 1) throw new Error('桥1 是控制台默认实例，不能删除');
+          if (reg.instances.length <= 1) throw new Error('至少保留一个桥实例');
+          const stopped = await multiBridge.stopInstance(inst);
+          if (!stopped.stopped && stopped.refused) throw new Error(stopped.reason || '删除前停止桥失败');
+          reg.instances = reg.instances.filter((x) => x.id !== inst.id);
+          if (reg.activeId === inst.id) reg.activeId = reg.instances[0].id;
+          multiBridge.writeRegistry(reg);
+          return sendJson(res, 200, { ok: true, action, id: inst.id, activeId: reg.activeId });
+        }
+        if (action === 'account') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          if (inst.id === 1) throw new Error('桥1 请在账号页切换账号；绑定账号用于额外桥实例');
+          const authFile = String(body.authFile || '').trim();
+          if (!authFile || !existsSync(authFile)) throw new Error(`登录文件不存在：${authFile}`);
+          const stopped = await multiBridge.stopInstance(inst);
+          if (!stopped.stopped && stopped.refused) throw new Error(stopped.reason || '绑定前停止桥失败');
+          inst.authFile = authFile;
+          inst.clean = false;
+          inst.scoped = true;
+          multiBridge.writeRegistry(reg);
+          const r = multiBridge.spawnInstance(inst);
+          if (!r.started) throw new Error(r.error || '桥重启失败');
+          return sendJson(res, 200, { ok: true, action, id: inst.id, authFile, ...r });
+        }
+        /*
+         * 新用户/新账号通用登录：桥内置设备码 OAuth，凭据落在本桥独立目录，
+         * 不需要桌面端登录文件，也不会污染其它桥。region=global 即国际版账号。
+         */
+        if (action === 'device-login') {
+          const inst = findInst(body.id);
+          if (!inst) throw new Error(`找不到桥${body.id}`);
+          const probe = await multiBridge.probeInstance(inst);
+          if (!probe.ok) throw new Error(`桥${inst.id} 未运行，请先启动该桥`);
+          const region = body.region === 'global' ? 'global' : 'cn';
+          const started = await withInstanceScope(inst, () => bridgeDeviceStart(region, { open: body.open === true }));
+          if (!started || started.ok === false) {
+            return sendJson(res, 200, { ok: false, action, id: inst.id, error: started?.error || '发起设备码登录失败' });
+          }
+          return sendJson(res, 200, { ok: true, action, id: inst.id, region, ...started });
+        }
+        if (action === 'device-login-poll') {
+          const state = String(body.state || '').trim();
+          if (!state) throw new Error('缺少登录 state');
+          const inst = body.id ? findInst(body.id) : null;
+          const polled = await withInstanceScope(inst || { port: config.bridge.port }, () => bridgeDevicePoll(state));
+          if (!polled || polled.ok === false) {
+            return sendJson(res, 200, { ok: false, action, error: polled?.error || '查询登录状态失败' });
+          }
+          if (polled.status === 'ready' && inst) {
+            /* 设备码登录成功后解除旧的桌面文件钉住，并重启该桥让新凭据立即生效 */
+            if (inst.authFile) {
+              inst.authFile = '';
+              inst.clean = false;
+              multiBridge.writeRegistry(reg);
+              if (inst.id === 1) {
+                await runBridgeLifecycle(async () => {
+                  await stopBridgeAndWait(inst.port);
+                  await withInstanceScope(inst, () => startBridgeAndWait());
+                });
+              } else {
+                await multiBridge.stopInstance(inst);
+                const r = multiBridge.spawnInstance(inst);
+                if (!r.started) throw new Error(r.error || '桥重启失败');
+              }
+            }
+          }
+          return sendJson(res, 200, { ok: true, action, ...polled });
+        }
+        if (action === 'device-login-cancel') {
+          const state = String(body.state || '').trim();
+          if (state) {
+            const inst = body.id ? findInst(body.id) : null;
+            await withInstanceScope(inst || { port: config.bridge.port }, () => bridgeDeviceCancel(state)).catch(() => {});
+          }
+          return sendJson(res, 200, { ok: true, action });
+        }
+        return sendJson(res, 400, { ok: false, error: `未知操作：${action}` });
+      } catch (err) {
+        return sendJson(res, 200, { ok: false, action, id: body.id, error: String(err?.message || err) });
+      }
+    }
     /**
      * 读接口里也有需要这道门槛的（审计 R2 / R4，2026-10-10）：
      *
@@ -2419,7 +2649,8 @@ const server = createServer(async (req, res) => {
        */
       const desktopUid = health.body?.credential?.desktopUserId || '';
       const pinReconcileKey = `${desktopUid}|${creds.active?.userId || ''}`;
-      const pinLooksStale = Boolean(health.running && creds.active?.userId && (
+      const scopedBridge = bridgeScope.getStore()?.scoped === true;
+      const pinLooksStale = Boolean(!scopedBridge && health.running && creds.active?.userId && (
         (health.body?.auth?.source === 'desktop'
           && bridgeAccount && creds.active.userId !== bridgeAccount)
         || (health.body?.auth?.source === 'plugin'
@@ -2450,6 +2681,58 @@ const server = createServer(async (req, res) => {
       // 积分在账号校正之后再取：即使桥刚被重启，也拿当前这个账号的余额。
       const quota = await bridgeQuota({ expectedAccount: bridgeAccount });
       const runningBuild = health.body?.build || '';
+      const desktopEditions = await safeSwitchState.get().catch(() => null);
+      /*
+       * 独立桥「当前账号」卡片的昵称/账号取自本桥自己的凭据源（/v1/accounts/names、
+       * /v1/auth/credentials），不能留空退回 `uid cc8232a0…` 占位；仍绝不读共享桌面登录文件。
+       */
+      let scopedAccountMeta = null;
+      if (scopedBridge && health.body?.auth?.userId) {
+        const uid = String(health.body.auth.userId);
+        try {
+          const r = await fetch(`${config.bridge.url}/v1/accounts/names`, {
+            headers: { Authorization: `Bearer ${config.bridge.token}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          const j = await r.json().catch(() => null);
+          const nick = String(j?.names?.[uid] || '').trim();
+          if (nick) scopedAccountMeta = { nickname: nick };
+        } catch { /* 再试凭据清单 */ }
+        if (!scopedAccountMeta) {
+          try {
+            const r = await fetch(`${config.bridge.url}/v1/auth/credentials`, {
+              headers: { Authorization: `Bearer ${config.bridge.token}` },
+              signal: AbortSignal.timeout(5000),
+            });
+            const j = await r.json().catch(() => null);
+            const hit = (j?.credentials || []).find((c) => String(c?.uid || '') === uid);
+            if (hit?.nickname) scopedAccountMeta = { nickname: String(hit.nickname) };
+          } catch { /* 保持空昵称 */ }
+        }
+      }
+      /* 独立桥的凭据视图同样只认本桥生效身份，绝不把共享桌面登录文件塞进「当前账号」卡片 */
+      const overviewCredentials = scopedBridge ? {
+        files: [],
+        active: health.body?.auth?.userId ? {
+          userId: health.body.auth.userId,
+          account: '',
+          nickname: scopedAccountMeta?.nickname || '',
+          domain: String(health.body?.auth?.endpoint || '').replace(/^https?:\/\//, ''),
+          expiresAt: health.body?.auth?.expiresAt ? Date.parse(health.body.auth.expiresAt) : 0,
+          encrypted: true,
+          keyIdMatches: true,
+        } : (health.body?.loginRequired ? {
+          userId: '',
+          account: '未登录',
+          nickname: '',
+          domain: '',
+          expiresAt: 0,
+          encrypted: false,
+          keyIdMatches: false,
+        } : null),
+        error: null,
+        authFile: health.body?.authFile || '',
+      } : creds;
       sendJson(res, 200, {
         bridge: {
           running: health.running,
@@ -2464,12 +2747,18 @@ const server = createServer(async (req, res) => {
           auth: health.body?.auth || null,
           credentialSource: health.body?.credential?.source || health.body?.auth?.source || '',
           desktopUserId: health.body?.credential?.desktopUserId || '',
+          /* 桥生效账号是否与国际版桌面端当前登录一致（用于消除「与桌面端登录文件不一致」误报） */
+          desktopMatch: (() => {
+            const uid = String(health.body?.auth?.userId || '');
+            const globalUid = String(desktopEditions?.editions?.global?.account?.uid || '');
+            return Boolean(uid && globalUid && uid === globalUid);
+          })(),
           build: runningBuild,
           expectedBuild,
           // 空 build = 旧桥（没有这个字段）；与本地脚本不一致 = 升级后旧进程还在跑
           staleBuild: !!(expectedBuild && runningBuild !== expectedBuild),
-          authFile: health.body?.authFile || effectiveAuthFile(),
-          selectedAuthFile: effectiveAuthFile(),
+          authFile: health.body?.authFile || (scopedBridge ? '' : effectiveAuthFile()),
+          selectedAuthFile: scopedBridge ? (health.body?.authFile || '') : effectiveAuthFile(),
           // 桥自述的进程信息：用于在页面上显示 PID 与运行时长
           pid: health.body?.pid ?? null,
           startedAt: health.body?.startedAt ?? null,
@@ -2501,7 +2790,7 @@ const server = createServer(async (req, res) => {
         },
         // 控制台自身版本：诊断报告头部要用，避免用户报障时说不清是哪个版本
         console: { version: consoleVersion(), build: consoleBuild(), pid: process.pid, node: process.version },
-        credentials: creds,
+        credentials: overviewCredentials,
         quota: quotaForOverview(quota),
         pool: (() => {
           if (health.running && lastQuotaAllAccounts.length === 0) triggerBackgroundQuotaAllWarm();
@@ -3282,13 +3571,21 @@ const server = createServer(async (req, res) => {
 
   if (route === '/api/accounts') {
       /*
+       * 独立桥（桥2 及以后新建的桥）的账号数据源只从该桥自身的凭据与
+       * /v1/quota/all 来，根本不进入共享桌面登录目录枚举与全局钉住对账，
+       * 避免把桥1 的国内账号、全局隐藏/存档状态混进独立桥。
+       */
+      const scopedBridge = bridgeScope.getStore()?.scoped === true;
+      /*
        * 先校正"钉住的快照 vs 桌面端当前账号"：用户在 WorkBuddy 客户端里换号后，
        * 这里解除旧钉住并让桥跟着桌面走（issue #6）。列表随后再读，active 标记
        * 才是当前真实生效的那份文件。
        */
-      const pin = await reconcileAccountPin();
-      const correction = await applyAccountPinCorrection(pin);
-      let listed = await listAccounts();
+      const pin = scopedBridge ? { changed: false, reason: '' } : await reconcileAccountPin();
+      const correction = scopedBridge ? { restarted: false, error: null } : await applyAccountPinCorrection(pin);
+      let listed = scopedBridge
+        ? { dir: '', active: '', desktopAuth: '', desktopUid: '', accounts: [], keyError: null }
+        : await listAccounts();
       /*
        * 给账号条目附上**积分包**，供切号排序判断"有没有临期积分"。
        *
@@ -3334,28 +3631,49 @@ const server = createServer(async (req, res) => {
     const activeSource = alive.body?.auth?.source || alive.body?.credential?.source || '';
     const activePluginUid = String(credsRes?.activeUid || (activeSource === 'plugin' ? alive.body?.auth?.userId : '') || '');
     const archiveEntries = Array.isArray(archiveRes?.accounts) ? archiveRes.accounts : [];
-    // 把插件 OAuth 凭据按 uid 合并进主账号列表（同号优先健康插件凭据，纯插件号成一等账号行）。
-    listed.accounts = mergePluginAccounts(listed.accounts, pluginCreds, {
-      activeSource,
-      activePluginUid,
-      aliases: readAccountAliases(),
-      order: readAccountOrder(),
-      hidden: readHiddenAccounts(),
-      archiveEntries,
-    });
-    /*
-     * 已归档账号（既不在登录目录里，也没有活着的插件凭据，只在存档里还有）：单独一列。
-     * 归档拉取失败不影响主列表（沿用「附加信息失败不 500」原则）。
-     */
-    {
-      archiveMeta = {
-        ok: archiveRes?.ok === true,
-        dir: String(archiveRes?.dir || ''),
-        lastSweepAt: String(archiveRes?.lastSweepAt || ''),
-        count: archiveEntries.length,
-        error: archiveRes?.ok === true ? '' : String(archiveRes?.error || ''),
+    if (scopedBridge) {
+      /*
+       * 独立桥只认本桥生效 uid 对应的那一份凭据：同机其它账号（包括桥1 的
+       * 国内桌面号）连进入列表的机会都没有，而不是列出来再过滤。
+       */
+      const ownCreds = activePluginUid
+        ? pluginCreds.filter((c) => String(c?.uid || '') === activePluginUid)
+        : [];
+      const mergeOpts = {
+        activeSource,
+        activePluginUid,
+        aliases: readAccountAliases(),
+        order: readAccountOrder(),
+        hidden: [],
+        archiveEntries: [],
       };
-      archivedAccounts = mergeArchivedAccounts(listed.accounts, archiveEntries, readAccountAliases());
+      listed = { ...listed, accounts: mergePluginAccounts([], ownCreds, mergeOpts) };
+      archiveMeta = { ok: true, dir: '', lastSweepAt: '', count: 0, error: '' };
+      archivedAccounts = [];
+    } else {
+      // 把插件 OAuth 凭据按 uid 合并进主账号列表（同号优先健康插件凭据，纯插件号成一等账号行）。
+      listed.accounts = mergePluginAccounts(listed.accounts, pluginCreds, {
+        activeSource,
+        activePluginUid,
+        aliases: readAccountAliases(),
+        order: readAccountOrder(),
+        hidden: readHiddenAccounts(),
+        archiveEntries,
+      });
+      /*
+       * 已归档账号（既不在登录目录里，也没有活着的插件凭据，只在存档里还有）：单独一列。
+       * 归档拉取失败不影响主列表（沿用「附加信息失败不 500」原则）。
+       */
+      {
+        archiveMeta = {
+          ok: archiveRes?.ok === true,
+          dir: String(archiveRes?.dir || ''),
+          lastSweepAt: String(archiveRes?.lastSweepAt || ''),
+          count: archiveEntries.length,
+          error: archiveRes?.ok === true ? '' : String(archiveRes?.error || ''),
+        };
+        archivedAccounts = mergeArchivedAccounts(listed.accounts, archiveEntries, readAccountAliases());
+      }
     }
     /*
      * 每个账号一行余额：`balance` 给界面显示，`quota.packages` 给切号排序
@@ -3388,7 +3706,7 @@ const server = createServer(async (req, res) => {
      * 生效中 / 曾经不可用而现在上游校验成功的号自动放回；手动隐藏且仍可用的号保持隐藏。
      * 放在附余额之后、发送响应之前，这样这一次响应里它就已经可见。
      */
-    try {
+    if (!scopedBridge) try {
       const visibility = await reconcileAccountVisibility({ upstream: quotaAccounts });
       if (visibility.changed) {
         listed = await listAccounts();
@@ -3422,6 +3740,14 @@ const server = createServer(async (req, res) => {
          * 面板的账号表会因为一行"积分包"而整块消失。
          */
         console.warn(`账号积分包附加失败（不影响账号列表）：${error?.message || error}`);
+      }
+      /*
+       * 单桥场景下若桥自身使用插件凭据，仍保留展示层兜底；
+       * 独立桥（scopedBridge）的数据源本就只有本桥那一份凭据，无需再过滤。
+       */
+      if (!scopedBridge && bridgePoolHealth?.auth?.source === 'plugin' && Array.isArray(listed?.accounts)) {
+        const pluginAccounts = listed.accounts.filter((a) => a && (a.source === 'plugin' || a.hasPlugin));
+        if (pluginAccounts.length) listed = { ...listed, accounts: pluginAccounts };
       }
       const poolCfg = effectivePoolConfig();
       const poolExcludedSet = new Set(poolCfg.excludedUids || []);
@@ -3582,6 +3908,24 @@ const server = createServer(async (req, res) => {
         if (!rawFile) throw new Error('缺少 file');
 
         const result = await switchAccount(rawFile, { forceDesktop: body?.forceDesktop === true });
+        if (result.switched) {
+          /* 多桥：把切号后的有效登录文件回写到当前桥实例，避免下次重启回到旧账号 */
+          try {
+            const reg = multiBridge.readRegistry();
+            const active = reg.instances.find((x) => x.id === reg.activeId);
+            if (active) {
+              const h = await fetch(`http://127.0.0.1:${active.port}/health`, {
+                headers: { Authorization: `Bearer ${config.bridge.token}` },
+                signal: AbortSignal.timeout(2000),
+              }).then((r) => r.json()).catch(() => null);
+              const eff = h?.effective?.authFile || h?.authFile || '';
+              if (eff && existsSync(eff)) {
+                active.authFile = eff;
+                multiBridge.writeRegistry(reg);
+              }
+            }
+          } catch { /* 同步失败不影响切号结果 */ }
+        }
         sendJson(res, result.switched ? 200 : 500, result);
       } catch (err) {
         if (err.code === 'BODY_TOO_LARGE') return bodyTooLarge(req, res);
@@ -4008,9 +4352,11 @@ const server = createServer(async (req, res) => {
         sendJson(res, 405, { ok: false, error: 'GET only' });
         return;
       }
-      // 只读状态 15 秒内复用：页面每次进入都会拉这张表，而它要逐账号打上游
-      if (!claim && checkinAccountsCache.value && Date.now() - checkinAccountsCache.at < CHECKIN_ACCOUNTS_TTL_MS) {
-        sendJson(res, 200, checkinAccountsCache.value);
+      // 只读状态 15 秒内复用：按桥端口分桶，避免切桥后把上一座桥的签到表发给另一座桥
+      const cacheKey = config.bridge.port;
+      const cachedCheckin = checkinAccountsCache.get(cacheKey);
+      if (!claim && cachedCheckin && Date.now() - cachedCheckin.at < CHECKIN_ACCOUNTS_TTL_MS) {
+        sendJson(res, 200, cachedCheckin.value);
         return;
       }
       try {
@@ -4034,7 +4380,7 @@ const server = createServer(async (req, res) => {
           invalidateCheckinCache();
         }
         if (!claim && upstream.ok && body && body.ok !== false) {
-          checkinAccountsCache = { at: Date.now(), value: body };
+          checkinAccountsCache.set(cacheKey, { at: Date.now(), value: body });
         }
         sendJson(res, upstream.ok ? 200 : upstream.status, body);
       } catch (err) {
@@ -4155,6 +4501,18 @@ const server = createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) });
   }
+}
+
+const server = createServer((req, res) => {
+  let port = null;
+  let inst = null;
+  try {
+    const reg = readBridgeRegistry();
+    const wanted = Number(req.headers['x-wb-bridge-id'] || reg.activeId) || 1;
+    inst = reg.instances.find((x) => x.id === wanted) || reg.instances[0];
+    port = inst ? inst.port : realBridgeConfig.port;
+  } catch { /* 读注册表失败时退回默认桥 */ }
+  return bridgeScope.run({ port, id: inst?.id ?? null, scoped: inst ? multiBridge.isScopedInstance(inst) : false }, () => handleConsoleRequest(req, res));
 });
 
 /** 用系统默认浏览器打开地址（仅 启动.cmd 会开启这个行为）。 */
@@ -4345,9 +4703,24 @@ function startConsoleServer() {
      * 走同一个生命周期队列：启动期间的 HTTP 请求（页面自动刷新）可能也触发
      * 重启，两条路径不能交错。
      */
+    /*
+     * 桥1 一律走原生单桥启动逻辑（保留用户既有 .env / WORKBUDDY_DATA_DIR / 凭据目录）；
+     * 多桥注册表只额外托管 id>1 的实例。
+     */
     const result = await runBridgeLifecycle(() => startBridgeAndWait());
     if (result.started) {
       console.log(`桥地址            ->  ${config.bridge.url}/v1（${result.reused ? '已在运行，复用' : '已就绪'}，PID ${result.pid}）`);
+      /* 多桥初始化：把现有单桥登记为「桥1」，并拉起注册表里的额外实例 */
+      try {
+        const reg = readBridgeRegistry();
+        for (const inst of reg.instances) {
+          if (inst.id === 1) continue;
+          const r = await multiBridge.ensureInstance(inst);
+          console.log(`多桥实例         -> 桥${inst.id} :${inst.port} ${r.alreadyRunning ? '复用' : (r.started ? '已启动' : '启动失败')}`);
+        }
+      } catch (err) {
+        console.warn(`多桥初始化失败（不影响单桥）：${err.message}`);
+      }
       // 概览首屏依赖的配额/凭据在后台先取一次：否则进程启动后的第一次进控制台仍要等上游计费接口
       setImmediate(() => { void warmOverviewCaches(); });
     } else {

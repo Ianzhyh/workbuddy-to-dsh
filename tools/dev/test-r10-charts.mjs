@@ -384,9 +384,14 @@ try {
 
   // ── R10.4-1 无新依赖 ────────────────────────────────────────────────
   {
-    const extScripts = await q(cdp, `document.querySelectorAll('script[src]').length`);
-    if (extScripts === 0) pass('R10.4-1 未引入任何图表库（index.html 无 <script src>）');
-    else fail(`R10.4-1 出现了外部脚本：${extScripts} 个`);
+    const extScripts = await q(cdp, `[...document.querySelectorAll('script[src]')].map((s) => s.getAttribute('src') || '')`);
+    // 只允许本地多桥标签栏脚本；不得出现任何外部/CDN/图表库脚本
+    const allowed = (extScripts || []).filter((src) => src === '/bridge-tabs.js');
+    if ((extScripts || []).length === allowed.length) {
+      pass(`R10.4-1 未引入任何图表库/外部脚本（script[src] 仅本地：${allowed.join(', ') || '无'}）`);
+    } else {
+      fail(`R10.4-1 出现了外部脚本：${(extScripts || []).filter((s) => s !== '/bridge-tabs.js').join(', ')}`);
+    }
   }
 } catch (err) {
   fail(`异常中断：${err.message}`);
