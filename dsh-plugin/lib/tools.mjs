@@ -16,16 +16,29 @@ import {
   mergeDuplicateSessionDirs,
 } from './workbuddy-import.mjs';
 
+import {
+  toolCard,
+  statusCardView,
+  usageCardView,
+  checkinCardView,
+  modelsCardView,
+  webSearchCardView,
+} from './dsh-go-cards.mjs';
+
 /** 把一次调用包装成 TextBlock 数组。 */
 const asText = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
 
-/** 统一构造一个「返回文本报告」的工具。 */
-function textTool({ name, description, parameters, execute, timeoutMs }) {
+/** 统一构造一个「返回文本报告」的工具；可选附带 dsh-go 原生工具卡（presentationMeta）。 */
+function textTool({ name, description, parameters, execute, timeoutMs, presentationMeta }) {
   return {
     name,
     description,
     parameters,
-    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => asText(value),
+      ...(presentationMeta ? { presentationMeta } : {}),
+    },
     execute,
     ...(timeoutMs ? { timeoutMs } : {}),
   };
@@ -396,6 +409,7 @@ export function createTools(deps) {
 
   const statusTool = textTool({
     name: 'workbuddy_status',
+    presentationMeta: toolCard(statusCardView),
     description:
       '查看本机 WorkBuddy 中转的当前状态：本地桥是否在运行、登录账号与令牌剩余有效期、积分余额、可用模型数量、dsh 侧模型路由是否注册成功、控制台地址。'
       + '排查「WorkBuddy 模型不出现在模型选择器里」时先调用它。'
@@ -489,6 +503,7 @@ export function createTools(deps) {
 
   const modelsTool = textTool({
     name: 'workbuddy_models',
+    presentationMeta: toolCard(modelsCardView),
     description:
       '列出本机 WorkBuddy 中转当前可用的对话模型（本机已登录账号能真正调用的那些），含上下文长度、单次输出上限与消耗倍率。'
       + '需要给用户推荐模型、或确认某个模型 ID 是否可用时调用。',
@@ -536,6 +551,7 @@ export function createTools(deps) {
 
   const usageTool = textTool({
     name: 'workbuddy_usage',
+    presentationMeta: toolCard(usageCardView),
     description: '查看本机 WorkBuddy 中转的本地调用账本：最近若干天的调用次数、token 数、消耗积分与失败数，以及积分花在哪些模型上。',
     parameters: {
       type: 'object',
@@ -582,6 +598,7 @@ export function createTools(deps) {
 
   const checkinTool = textTool({
     name: 'workbuddy_checkin',
+    presentationMeta: toolCard(checkinCardView),
     description: '查看 WorkBuddy 每日签到状态与连续天数；claim=true 时立即领取当日签到积分。',
     parameters: {
       type: 'object',
@@ -641,6 +658,7 @@ export function createTools(deps) {
    */
   const webSearchTool = textTool({
     name: 'workbuddy_web_search',
+    presentationMeta: toolCard(webSearchCardView),
     description:
       '用 WorkBuddy 原生网页搜索查资料（不经过 DeepSeek，不需要 DeepSeek key）。'
       + '当 dsh 内置网页搜索报错（例如 401 / api key invalid）、提示未接入，或你想确保搜索走 WorkBuddy 额度时，用这个工具兜底。'

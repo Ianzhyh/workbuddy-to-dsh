@@ -1,21 +1,24 @@
 {
   "name": "workbuddy-to-dsh",
-  "version": "1.28.0",
+  "version": "1.29.0",
   "private": false,
   "description": "把 WorkBuddy 的模型（桌面端登录或插件内浏览器授权）经本地桥暴露为 OpenAI 兼容接口，供 DeepSeek Harness 或任意 OpenAI 客户端调用。根包即 dsh bundle：dsh「添加插件」填 github:Ianzhyh/workbuddy-to-dsh 可直装；发布到 npm 后也可填 workbuddy-to-dsh。",
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public"
   },
   "main": "./dsh-plugin/lib/index.js",
+  "icon": "./dsh-plugin/icon.png",
   "exports": {
     ".": "./dsh-plugin/lib/index.js",
     "./client": "./dsh-plugin/lib/client.js",
+    "./icon": "./dsh-plugin/icon.png",
     "./cordis.patch.yml": "./dsh-plugin/cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -84,6 +87,7 @@
     "lib/quota-packages.mjs",
     "lib/state.mjs",
     "dsh-plugin/lib",
+    "dsh-plugin/icon.png",
     "dsh-plugin/vendor/lib/account-health.mjs",
     "dsh-plugin/vendor/lib/account-visibility.mjs",
     "dsh-plugin/vendor/lib/env-file.mjs",
@@ -104,6 +108,114 @@
     },
     "client": {
       "platform": "web"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "WorkBuddy",
+      "en": "WorkBuddy"
+    },
+    "icon": "robot",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "wb-strip",
+          "icon": "coin",
+          "panel": "wb-credits"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "wb-accounts-btn",
+          "label": {
+            "zh": "WB 账号",
+            "en": "WB Acct"
+          },
+          "icon": "account",
+          "effect": {
+            "type": "open",
+            "page": "panel:wb-accounts"
+          }
+        }
+      ],
+      "composer.tools": [
+        {
+          "id": "wb-tool-models",
+          "label": {
+            "zh": "WB 模型",
+            "en": "Models"
+          },
+          "icon": "model",
+          "panel": "wb-models"
+        }
+      ],
+      "session.actions": [
+        {
+          "id": "wb-status-copy",
+          "label": {
+            "zh": "复制 WB 状态",
+            "en": "Copy WB Info"
+          },
+          "icon": "copy"
+        }
+      ],
+      "panels": [
+        {
+          "id": "wb-credits",
+          "title": {
+            "zh": "余额与协同池",
+            "en": "Credits & Pool"
+          },
+          "icon": "coin",
+          "placement": [
+            "chat.panel",
+            "session.tab",
+            "features"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "wb-accounts",
+          "title": {
+            "zh": "账号与登录",
+            "en": "Accounts"
+          },
+          "icon": "account",
+          "placement": [
+            "chat.panel",
+            "session.tab",
+            "features"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "wb-models",
+          "title": {
+            "zh": "模型",
+            "en": "Models"
+          },
+          "icon": "model",
+          "placement": [
+            "chat.panel",
+            "session.tab",
+            "features"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "wb-status",
+          "title": {
+            "zh": "桥状态与诊断",
+            "en": "Bridge Status"
+          },
+          "icon": "server",
+          "placement": [
+            "plugin",
+            "features"
+          ]
+        }
+      ]
     }
   },
   "scripts": {

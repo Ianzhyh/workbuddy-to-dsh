@@ -198,6 +198,12 @@ const EFFORT_LABELS = { minimal: 'Minimal', low: '低', medium: '中', high: '�
   min-width: 0;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+.wb-root *,
+[class^="wb-chat-"],[class*=" wb-chat-"],[class^="wb-chat-"] *,[class*=" wb-chat-"] *,
+.wb-turn-cost,.wb-turn-cost *{
+  -webkit-tap-highlight-color: transparent;
 }
 .wb-root input[type="checkbox"]{accent-color:var(--dsw-alias-brand-primary,light-dark(#0f1115,#6366f1))}
 @media (prefers-color-scheme: dark) {
@@ -973,10 +979,7 @@ body.dark .wb-root,
   .wb-card,.wb-btn,.wb-input,.wb-select,.wb-dropdown-trigger,.wb-dropdown-menu{box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l3,light-dark(#0000004d,#ffffff59))}
   .wb-pill{box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l3,light-dark(#0000004d,#ffffff59))}
 }
-/* 触摸/粗指针：hover 会粘住，位移与缩放收掉，颜色和边框反馈保留 */
-@media (hover: none){
-  .wb-metric:hover,.wb-prop-legend-item:hover .wb-prop-legend-dot,.wb-range::-webkit-slider-thumb:hover{transform:none}
-}
+/* 触摸/粗指针完整规则已移至样式表末尾，确保覆盖后定义的 .wb-rail-* / .wb-pool-* / .wb-import-* 规则 */
 
 /*
  * ───────────────── 右侧栏（sidebar.right）的宽度适配 ─────────────────
@@ -1114,7 +1117,16 @@ body.dark .wb-root,
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .wb-rail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
-.wb-rail-title{flex:1 1 auto;min-width:0;font-size:13px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:font-size .18s var(--wb-ease)}
+.wb-rail-title{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:font-size .18s var(--wb-ease)}
+.wb-rail-title>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wb-rail-login-wrap{padding-bottom:10px;margin-bottom:10px;border-bottom:.5px solid var(--dsw-alias-border-l1,light-dark(#0000000f,#ffffff14))}
+.wb-rail-login-wrap .wb-login-toolbar{gap:6px 8px}
+.wb-rail-login-wrap .wb-segmented-wrap{flex:1 1 100%;width:100%}
+.wb-rail-login-wrap .wb-segmented{width:100%;flex-wrap:nowrap}
+.wb-rail-login-wrap .wb-segmented-item{flex:1 1 0;min-width:0;text-align:center;padding-inline:6px;white-space:nowrap}
+.wb-rail-login-wrap .wb-login-pending{margin-top:8px;padding:10px}
+.wb-rail-login-wrap .wb-login-actions{gap:6px}
+.wb-rail-login-wrap a.wb-btn{text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
 .wb-rail-status-btn{
   appearance:none;flex:none;display:inline-flex;align-items:center;gap:5px;
   padding:2px 8px;border-radius:999px;font:inherit;font-size:11px;font-weight:600;line-height:16px;
@@ -1871,6 +1883,84 @@ body.dark .wb-root,
   .wb-import-collapse{transition:none}
   .wb-import-caret{transition:none}
 }
+
+/* ── 移动端/触控优化（放样式表末尾，压过所有 :hover 与基础态）── */
+.wb-rail-toast{
+  -webkit-tap-highlight-color:transparent;
+}
+.wb-btn,.wb-tab,.wb-segmented-item,.wb-lang,.wb-version-link,
+.wb-dropdown-trigger,.wb-dropdown-item,.wb-acct-toggle,
+.wb-quota-more,.wb-expiry-dismiss,.wb-model-search-clear,
+.wb-rail-search-clear,.wb-rail-notice-close,.wb-rail-badge-btn,
+.wb-rail-status-btn,.wb-rail-chip,.wb-rail-filter,.wb-rail-item,
+.wb-rail-toast,.wb-check,.wb-pool-seg,.wb-pool-chip,
+.wb-prop-legend-item,.wb-import-twisty,.wb-import-row,
+.wb-import-force,.wb-model-tools>summary,.wb-detail-meta>summary,
+.wb-usage-details>summary,.wb-update-manual>summary,
+.wb-chat-quota,.wb-chat-login-link,.wb-chat-login-cancel,
+.wb-login-pending a{
+  touch-action:manipulation;
+}
+.wb-btn,.wb-tab,.wb-segmented-item,.wb-lang,.wb-version-link,
+.wb-dropdown-trigger,.wb-dropdown-item,.wb-acct-toggle,
+.wb-quota-more,.wb-expiry-dismiss,.wb-model-search-clear,
+.wb-rail-search-clear,.wb-rail-notice-close,.wb-rail-badge-btn,
+.wb-rail-status-btn,.wb-rail-chip,.wb-rail-filter,.wb-rail-toast,
+.wb-pool-seg,.wb-pool-chip,.wb-import-twisty,.wb-chat-quota,
+.wb-chat-login-cancel{
+  user-select:none;
+  -webkit-user-select:none;
+}
+.wb-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));transform:scale(0.97)}
+.wb-btn.primary:active:not(:disabled){background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));opacity:.84}
+.wb-tab:active{background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));transform:scale(0.96)}
+.wb-segmented-item:active{opacity:.78;transform:scale(0.96)}
+.wb-lang:active,.wb-version-link:active,.wb-acct-toggle:active,
+.wb-dropdown-trigger:active:not(:disabled),.wb-dropdown-item:active,
+.wb-model-search-clear:active,.wb-rail-search-clear:active,
+.wb-rail-notice-close:active,.wb-quota-more:active,.wb-expiry-dismiss:active,
+.wb-rail-filter:active,.wb-rail-item:active,.wb-pool-chip:active,
+.wb-prop-legend-item:active,.wb-import-twisty:active,.wb-import-row:active,
+.wb-import-user>.wb-import-head:active,.wb-import-group>.wb-import-head:active,
+.wb-chat-quota:active:not(:disabled){
+  background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));
+}
+.wb-rail-chip:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));transform:scale(0.96)}
+.wb-rail-chip.on:active:not(:disabled){background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));opacity:.84}
+.wb-rail-status-btn:active,.wb-rail-badge-btn:active,.wb-pool-seg:active,
+.wb-rail-toast:active,.wb-chat-login-cancel:active,.wb-chat-login-link:active{
+  opacity:.78;
+}
+.wb-rail-badge-btn:active,.wb-lang:active,.wb-rail-filter:active{transform:scale(0.97)}
+@media (hover: none){
+  .wb-metric:hover,.wb-prop-legend-item:hover .wb-prop-legend-dot,.wb-range::-webkit-slider-thumb:hover{transform:none}
+  .wb-tab:hover:not(.on),.wb-acct-toggle:hover,.wb-model-search-clear:hover,
+  .wb-rail-search-clear:hover,.wb-rail-notice-close:hover,.wb-dropdown-item:hover:not(.on),
+  .wb-quota-more:hover,.wb-expiry-dismiss:hover,.wb-rail-item:hover:not(.on),
+  .wb-import-user>.wb-import-head:hover,.wb-import-group>.wb-import-head:hover,
+  .wb-import-row:hover,.wb-chat-quota:hover{background:transparent}
+  .wb-btn:hover:not(.primary){background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480f,#ffffff14));border-color:var(--dsw-alias-border-l1,light-dark(#00000014,#ffffff1a))}
+  .wb-btn.primary:hover{opacity:1}
+  .wb-rail-chip:hover:not(.on){background:var(--dsw-alias-interactive-bg-hover,light-dark(#2631480a,#ffffff0d));color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6))}
+  .wb-rail-filter:hover:not(.on){border-color:var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e))}
+  .wb-pool-chip:hover:not(.is-active){color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));border-color:var(--dsw-alias-border-l1,light-dark(#00000012,#ffffff1a))}
+  .wb-pool-seg:hover:not(.is-hovered){filter:none;transform:none}
+  .wb-rail-status-btn:hover{filter:none}
+  .wb-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));transform:scale(0.97)}
+  .wb-btn.primary:active:not(:disabled){background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));opacity:.84}
+  .wb-tab:active:not(.on),.wb-acct-toggle:active,.wb-model-search-clear:active,
+  .wb-rail-search-clear:active,.wb-rail-notice-close:active,.wb-dropdown-item:active,
+  .wb-quota-more:active,.wb-expiry-dismiss:active,.wb-rail-item:active,
+  .wb-import-user>.wb-import-head:active,.wb-import-group>.wb-import-head:active,
+  .wb-import-row:active,.wb-chat-quota:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24))}
+  .wb-rail-chip:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24));transform:scale(0.96)}
+  .wb-rail-chip.on:active:not(:disabled){background:var(--dsw-alias-brand-primary,light-dark(#0f1115,#f9fafb));opacity:.84}
+}
+@media (prefers-reduced-motion: reduce){
+  .wb-tab:active,.wb-btn:active:not(:disabled),.wb-segmented-item:active,
+  .wb-rail-chip:active:not(:disabled),.wb-rail-status-btn:active,
+  .wb-rail-badge-btn:active,.wb-lang:active,.wb-rail-filter:active{transform:none}
+}
 `;
 
 /* 高度档位的**内容**规则（JS 侧）：
@@ -2351,8 +2441,14 @@ body.dark .wb-root,
       '插件账号': 'Plugin accounts',
       '还没有插件账号。点「开始登录」在浏览器里添加一个。':
         'No plugin account yet. Click "Sign in" to add one in the browser.',
+      '还没有插件账号，点上方「开始登录」添加。':
+        'No plugin account yet. Tap "Sign in" above to add one.',
       '使用这个账号': 'Use this account',
       '退出登录': 'Sign out',
+      '退出中…': 'Signing out…',
+      '确认退出': 'Confirm sign out',
+      '确定退出 ': 'Remove local credential for ',
+      '？（仅清除本地插件凭据，不会注销上游账号）': '? (Local plugin credential only; does not revoke the upstream account.)',
       '有效期至 ': 'Expires ',
       '登录成功，已切换为插件账号。': 'Signed in and switched to the plugin account.',
       '登录成功，当前使用插件账号。': 'Signed in; the plugin account is in use.',
@@ -6484,8 +6580,17 @@ body.dark .wb-root,
      * 第二条凭据来源：桥自己走 OAuth 设备码，不读桌面端登录文件。
      * 面板只负责展示/触发；令牌永远不经过浏览器（桥的 /v1/auth/* 响应里没有 token）。
      */
-    function PluginLoginCard({ onChanged, onData, refreshKey }) {
-      const { data, error, reload, loading } = useJson('/workbuddy/login', { interval: 15000, refreshKey });
+    function isMobileClient() {
+      try {
+        return /Android|iPhone|iPad|iPod|Mobile/i.test(String((typeof navigator !== 'undefined' && navigator.userAgent) || ''));
+      } catch {
+        return false;
+      }
+    }
+
+    function PluginLoginCard({ onChanged, onData, refreshKey, compact = false, externalApi = null }) {
+      const ownApi = useJson('/workbuddy/login', { interval: 15000, refreshKey, enabled: !externalApi });
+      const { data, error, reload, loading } = externalApi || ownApi;
       const [region, setRegion] = useState('cn');
       /** 用户手动改过区域后，不再被服务端建议覆盖。 */
       const regionTouched = useRef(false);
@@ -6523,7 +6628,7 @@ body.dark .wb-root,
 
       const startLogin = async () => {
         setBusy('start'); setMessage(''); setCopied(false);
-        const res = await postJson('/workbuddy/login/start', { region, open: true });
+        const res = await postJson('/workbuddy/login/start', { region, open: !isMobileClient() });
         if (!alive.current) return;
         setBusy('');
         if (res.data?.ok && res.data?.state && res.data?.url) {
@@ -6626,21 +6731,29 @@ body.dark .wb-root,
        * 就是一个陷阱；auto 的文案也不再声称"桌面端优先"。
        */
       const desktopUsable = data?.desktop?.available === true;
-      const sourceOptions = [
-        { value: 'auto', label: desktopUsable ? '自动（同号独立凭据优先）' : '自动' },
-        ...(desktopUsable || sourceValue === 'desktop'
-          ? [{ value: 'desktop', label: '仅桌面端' }]
-          : []),
-        { value: 'plugin', label: '仅插件登录' },
-      ];
+      const sourceOptions = compact
+        ? [
+          { value: 'auto', label: '自动' },
+          ...(desktopUsable || sourceValue === 'desktop'
+            ? [{ value: 'desktop', label: '桌面端' }]
+            : []),
+          { value: 'plugin', label: '插件登录' },
+        ]
+        : [
+          { value: 'auto', label: desktopUsable ? '自动（同号独立凭据优先）' : '自动' },
+          ...(desktopUsable || sourceValue === 'desktop'
+            ? [{ value: 'desktop', label: '仅桌面端' }]
+            : []),
+          { value: 'plugin', label: '仅插件登录' },
+        ];
       /*
        * 还没有任何凭据时，来源/存储/实际使用对新手全是噪音：只留区域和
        * 「开始登录」。登录成功后再出现这些高级项；被 env 锁定或来自旧配置时
        * 仍显示，避免把真实约束藏起来。
        */
       const showAdvanced = creds.length > 0 || data?.envPinned === true || sourceValue !== 'auto';
-      return h(Card, { title: '插件登录（不依赖桌面端）' },
-        h('p', { className: 'wb-note wb-login-intro' },
+      const inner = [
+        compact ? null : h('p', { className: 'wb-note wb-login-intro' },
           '在浏览器里完成 WorkBuddy / CodeBuddy 授权；不需要安装或切换到桌面端，密码不会经过本插件。'),
         error ? h(Alert, { bad: true }, error) : null,
         message ? h(Alert, null, message) : null,
@@ -6688,7 +6801,7 @@ body.dark .wb-root,
           }),
           h(Btn, { primary: true, disabled: !!pending || busy === 'start', onClick: startLogin },
             busy === 'start' ? '正在创建…' : (pending ? '等待授权…' : '开始登录'))),
-        data?.desktop?.available && creds.length
+        data?.desktop?.available && creds.length && !compact
           ? h('p', { className: 'wb-note' },
             sameAccount
               ? '桌面端与插件端当前是同一账号；两条凭据互通，一条鉴权失败会自动用另一条。'
@@ -6702,11 +6815,14 @@ body.dark .wb-root,
               '请在浏览器打开下面的链接并完成授权（链接约 10 分钟内有效）。本页每 3.5 秒自动检查一次结果。'),
             h('a', { href: pending.url, target: '_blank', rel: 'noreferrer' }, pending.url),
             h('div', { className: 'wb-login-actions' },
+              h('a', { className: 'wb-btn sm primary', href: pending.url, target: '_blank', rel: 'noreferrer' }, '打开授权页'),
               h(Btn, { sm: true, onClick: () => { copyText(pending.url).then((ok) => setCopied(ok)); } }, copied ? '已复制' : '复制链接'),
               h(Btn, { sm: true, disabled: busy === 'poll', onClick: pollOnce }, busy === 'poll' ? '检查中…' : '我已完成授权'),
               h(Btn, { sm: true, onClick: cancelLogin }, '取消')))
           : null,
-        );
+      ];
+      if (compact) return h('div', { className: 'wb-rail-login-wrap' }, ...inner);
+      return h(Card, { title: '插件登录（不依赖桌面端）' }, ...inner);
     }
 
     /*
@@ -13262,6 +13378,8 @@ const probeOne = async (id) => {
        */
       const [ctxDraft, setCtxDraft] = useState({});
       const [confirmSwitch, setConfirmSwitch] = useState(null);
+      const [confirmLogout, setConfirmLogout] = useState(null);
+      const isMobile = isMobileClient();
       /*
        * 「无签到活动的账号」在右栏也折叠，并能展开。
        *
@@ -13272,6 +13390,7 @@ const probeOne = async (id) => {
       const switchTab = useCallback((next) => {
         if (next === tab) return;
         setConfirmSwitch(null);
+        setConfirmLogout(null);
         setNotice({ text: '', bad: false });
         setTabState((s) => ({ tab: next, prevTab: s.tab }));
       }, [tab]);
@@ -13769,6 +13888,29 @@ const probeOne = async (id) => {
           limitsApi.reload();
           notifyAuthChanged();
           notifyIdentityChanged();
+        } finally {
+          setBusy('');
+        }
+      };
+
+      /** 退出某个插件凭据（仅清除本地凭据，不注销上游账号）。 */
+      const logoutPlugin = async (uid) => {
+        setConfirmLogout(null);
+        setBusy('logout:' + uid);
+        setNotice({ text: '', bad: false });
+        try {
+          const res = await postJson('/workbuddy/login/logout', { uid });
+          setNotice(res.data?.ok
+            ? { text: t('已清除插件凭据。'), bad: false }
+            : { text: t('退出失败：') + (res.data?.error || res.status), bad: true });
+          if (res.data?.ok) {
+            loginApi.reload();
+            accountApi.reload();
+            limitsApi.reload();
+            railQuotaApi.reload();
+            notifyAuthChanged();
+            notifyIdentityChanged();
+          }
         } finally {
           setBusy('');
         }
@@ -14587,8 +14729,10 @@ const probeOne = async (id) => {
                 h('div', { className: 'wb-rail-foot', style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
                   h(Btn, { disabled: Boolean(busy), onClick: () => startConsole(false) },
                     busy === 'console' ? t('启动中…') : t('启动控制台')),
-                  h(Btn, { disabled: Boolean(busy), onClick: () => startConsole(true) },
-                    busy === 'console-tray' ? t('启动中…') : t('带托盘进入控制台'))))
+                  isMobile
+                    ? null
+                    : h(Btn, { disabled: Boolean(busy), onClick: () => startConsole(true) },
+                      busy === 'console-tray' ? t('启动中…') : t('带托盘进入控制台'))))
               : null,
             confirmSwitch
               ? h('div', { className: 'wb-rail-confirm', role: 'alert' },
@@ -14699,6 +14843,31 @@ const probeOne = async (id) => {
               pluginCreds.length
                 ? h('span', { className: 'wb-rail-cardmeta' }, t('插件浏览器登录'))
                 : null),
+            h(PluginLoginCard, {
+              compact: true,
+              externalApi: loginApi,
+              onChanged: () => {
+                loginApi.reload();
+                accountApi.reload();
+                limitsApi.reload();
+                railQuotaApi.reload();
+              },
+            }),
+            confirmLogout
+              ? h('div', { className: 'wb-rail-confirm', role: 'alert' },
+                h('div', null,
+                  t('确定退出 '),
+                  h(Raw, { text: confirmLogout.label }),
+                  t('？（仅清除本地插件凭据，不会注销上游账号）')),
+                h('div', { className: 'wb-rail-confirm-actions' },
+                  h(Btn, {
+                    primary: true,
+                    sm: true,
+                    disabled: Boolean(busy),
+                    onClick: () => logoutPlugin(confirmLogout.uid),
+                  }, t('确认退出')),
+                  h(Btn, { sm: true, onClick: () => setConfirmLogout(null) }, t('取消'))))
+              : null,
             loginApi.error ? h(Alert, { bad: true }, loginApi.error) : null,
             isInitialLoading(loginApi.loading, loginApi.data, loginApi.error)
               ? h(RailSkeleton, { compact: true, label: '正在读取…' })
@@ -14707,17 +14876,17 @@ const probeOne = async (id) => {
                   pluginCreds.map((c) => {
                     const active = effectiveSource === 'plugin' && c.uid === effectiveUid;
                     const lim = c.uid ? limitCountByUid.get(c.uid) : null;
+                    const cLabel = String(c.nickname || c.uid.slice(0, 8));
                     return h('div', {
                       className: 'wb-rail-item' + (active ? ' on' : ''),
                       key: c.uid,
                       title: narrow
-                        ? [String(c.nickname || c.uid.slice(0, 8)),
-                          (c.region === 'global' ? 'global' : 'cn') + ' · ' + (c.domain || '')].join(' · ')
+                        ? [cLabel, (c.region === 'global' ? 'global' : 'cn') + ' · ' + (c.domain || '')].join(' · ')
                         : undefined,
                     },
                       h('span', { className: 'wb-rail-item-main' },
                         h('span', { className: 'wb-rail-item-name', 'data-wb-raw': '', title: c.uid },
-                          h(Raw, { text: String(c.nickname || c.uid.slice(0, 8)) })),
+                          h(Raw, { text: cLabel })),
                         narrow
                           ? null
                           : h('span', { className: 'wb-rail-item-sub', 'data-wb-raw': '' },
@@ -14730,9 +14899,14 @@ const probeOne = async (id) => {
                             sm: true,
                             disabled: busy === 'plugin:' + c.uid,
                             onClick: () => switchPlugin(c.uid, c.nickname),
-                          }, busy === 'plugin:' + c.uid ? t('切换中…') : t('使用'))));
+                          }, busy === 'plugin:' + c.uid ? t('切换中…') : t('使用')),
+                        h(Btn, {
+                          sm: true,
+                          disabled: busy === 'logout:' + c.uid,
+                          onClick: () => setConfirmLogout({ uid: c.uid, label: cLabel }),
+                        }, busy === 'logout:' + c.uid ? t('退出中…') : t('退出'))));
                   }))
-                : h('div', { className: 'wb-rail-empty' }, t('没有可切换的账号。'))),
+                : h('div', { className: 'wb-rail-empty' }, t('还没有插件账号，点上方「开始登录」添加。'))),
           h('div', { className: 'wb-card' },
             h('div', { className: 'wb-rail-cardhead' },
               h('h3', null, t('用量上限')),
@@ -14934,7 +15108,16 @@ const probeOne = async (id) => {
             ? null
             : h('div', { className: 'wb-rail-head' },
               h('div', { className: 'wb-rail-title', title: t('模型、签到与账号') },
-                narrow ? 'WorkBuddy' : t('模型、签到与账号')),
+                h0('img', {
+                  className: 'wb-rail-brand-icon',
+                  src: WORKBUDDY_ICON_URL,
+                  width: 16,
+                  height: 16,
+                  alt: '',
+                  'aria-hidden': 'true',
+                  style: { borderRadius: '4px' },
+                }),
+                h('span', null, narrow ? 'WorkBuddy' : t('模型、签到与账号'))),
               limits.length > 0 && tab !== 'account'
                 ? h('button', {
                   type: 'button',

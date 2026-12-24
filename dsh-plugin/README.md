@@ -902,6 +902,30 @@ npm run panel:check                    # 以上四个一起跑
 
 ---
 
+## dsh-go 原生客户端适配
+
+根包 `workbuddy-to-dsh` 与子包 `dsh-plugin-workbuddy` 均已声明 `dshGo` 原生清单（协议 `v: 1`）并移除 `os: ["win32"]` 限制，桌面 DSH Web 与 `dsh-go`（Android / SSH）共用同一个包：
+
+- **零额外依赖、零 WebView 开销**：仅通过 `ctx.inject(['dshGo'], ...)` 在装有 `dsh-go` 桥接的主机上激活，桌面端不受影响。
+- **原生插槽**：
+  - `composer.strip`（`wb-strip`）：实时积分余额与多号协同状态，点按打开「余额与协同池」弹层。
+  - `composer.actions`（`wb-accounts-btn`）：一键打开「账号与登录」弹层。
+  - `composer.tools`（`wb-tool-models`）：加号面板打开「模型」弹层。
+  - `session.actions`（`wb-status-copy`）：复制脱敏后的 WorkBuddy 运行摘要。
+  - **4 个原生面板**：余额与协同池（分包明细、协同模式切换、近 7 天用量图）、账号与登录（国内/国际版双步浏览器 OAuth——不调用 PRoot 内 `xdg-open`，改由系统浏览器确认域名打开、每日/批量签到、插件账号切换、跨账号上限提示）、模型（列表/倍率/点按设默认）、桥状态与诊断（`placement: ["plugin", "features"]`，启动/重启桥与脱敏诊断）。
+- **5 张原生工具卡**（`presentationMeta["dsh-go/view"]`，所有主机含中转可用）：`workbuddy_status`、`workbuddy_usage`、`workbuddy_checkin`、`workbuddy_models`、`workbuddy_web_search`。
+
+在 `dsh-go` 手机端终端或远程主机上安装：
+
+```sh
+dsh plugin --profile web add /绝对路径/workbuddy-to-dsh
+# 或指向独立的 dsh-plugin/ 目录
+```
+
+> 鸿蒙本机暂不支持安装第三方插件（平台限制）。非 Windows 环境不依赖桌面端 exe，请直接在「账号与登录」面板发起浏览器授权登录。
+
+---
+
 ## 通过 npm 分发（维护者备忘）
 
 `dsh-plugin-workbuddy` 这个 npm 名**已被他人占用**（0.0.1，非本项目），不要发布它；

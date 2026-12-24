@@ -69,7 +69,7 @@ let consoleProc = null;
 try {
   // ── 1. 造出"别人拿到的那份"（不含仓库、不含 node_modules）
   mkdirSync(pluginDir, { recursive: true });
-  for (const name of ['lib', 'scripts', 'vendor', 'package.json', 'cordis.patch.yml', 'README.md']) {
+  for (const name of ['lib', 'icon.png', 'scripts', 'vendor', 'package.json', 'cordis.patch.yml', 'README.md']) {
     const src = join(PLUGIN, name);
     if (existsSync(src)) copyTree(src, join(pluginDir, name));
   }

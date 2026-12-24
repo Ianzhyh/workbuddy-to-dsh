@@ -194,12 +194,14 @@ bash bridge/start-bridge.sh    # macOS / Linux
 # ── 第 2 步（可选）：再装进 DeepSeek Harness ──────────────────────────
 # 只有用 dsh 的人需要。三种方式装的是同一个插件，任选一种。
 
-# 方式一：一条命令直装（v1.1.0 起，仓库根已声明 dsh.bundle）
+# 方式一：一条命令直装（npm 或 GitHub，仓库根已声明 dsh.bundle）
+dsh plugin --profile desktop add workbuddy-to-dsh
+# 或从 GitHub 直装：
 dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 
 # 方式二：release 附件（tgz 安装包，无构建、无需 allowBuilds 授权）
 #   从 GitHub Releases 下载 dsh-plugin-workbuddy-<版本>.tgz 后：
-dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.28.0.tgz
+dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.29.0.tgz
 
 # 方式三：从源码（插件在 dsh-plugin/ 子目录，接第 1 步的 git clone）
 dsh plugin --profile desktop add workbuddy-to-dsh/dsh-plugin
@@ -249,10 +251,9 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 | 操作系统 | **Windows**（主力环境完整验证）；**macOS / Linux** 已实现路径探测、钥匙串/密钥环、开机自启与启动脚本并通过 GitHub CI 矩阵测试（作者主力为 Windows，未在这两套系统做实机长测，**欢迎提交 PR 协助打磨体验**） |
 
 > **复用桌面端登录态目前只支持 Windows**：解密的密钥**不在本包里**，每次由 WorkBuddy 客户端
-> 自己的 Electron 原生绑定现取，这条路只在 Windows 上验过。插件包虽然声明了 `os: ["win32"]`，
-> 但那个字段**只对 npm 生效**（`npm install` 会报 `EBADPLATFORM`）；dsh 的插件安装走它自带的
-> pnpm，**pnpm 不检查 `os`**（实测 11.7.0）—— 所以非 Windows 上**装是装得上的**，
-> 只是大概率卡在「读不出登录凭据」。
+> 自己的 Electron 原生绑定现取，这条路只在 Windows 上验过。插件包已移除 `os: ["win32"]`
+> 限制（兼容 `dsh-go` / Android PRoot / macOS / Linux 安装）；非 Windows 上请使用「插件登录」
+> 完成浏览器授权，凭据由本机加密落盘保管。
 >
 > **插件登录不依赖这个二进制**。Windows 用 DPAPI 加密落盘；macOS / Linux 默认用
 > 文件密钥 + AES-GCM 落盘（桥重启、更新插件都不需要重登）。容器部署请把

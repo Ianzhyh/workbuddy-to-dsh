@@ -17,6 +17,24 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.29.0] - 2026-12-24
+
+### Added
+
+- **dsh-go 原生客户端适配（协议 v1，零新增运行期依赖）**：
+  - 根包与子包同步声明 `engines.dsh`（兼容 `0.2.x` 与 `0.3.x`）、移除 `os: ["win32"]`，新增 `dshGo` 清单（状态条 `wb-strip`、胶囊 `wb-accounts-btn`、加号工具 `wb-tool-models`、对话操作 `wb-status-copy` 与 4 个面板：`wb-credits` / `wb-accounts` / `wb-models` / `wb-status`）。
+  - 新增 `dsh-plugin/lib/dsh-go.js` 与 `dsh-plugin/lib/dsh-go-cards.mjs`：通过 `ctx.inject(['dshGo'], ...)` 条件挂载（顶层 `inject = ['llm']` 保持不变，不影响桌面版 DSH Web）；支持移动端两步安全 OAuth 登录、签到/全部签到、协同池配置与模型默认切换；为 5 个工具补充只读 `dsh-go/view` 工具卡（8 个稳定 v1 组件、无绑定、≤ 8 KiB）。
+  - 新增 `dsh-plugin/tests/dsh-go.test.mjs`，通过 `dsh-go` 官方 `check.mjs --load` 检查。
+- **侧栏内嵌登录、移动端触控优化与包图标声明**：
+  - `WorkBuddyRail`「凭据」卡内嵌紧凑登录区（单行 `自动 | 桌面端 | 插件登录` 切换、区域选择、移动端 `open: false` + 醒目「打开授权页」按钮、内联确认「退出」、隐藏 Windows 专属托盘按钮、标题栏品牌图标）。
+  - `dsh-plugin/lib/client.js` 补齐移动端触控优化：局部启用 `-webkit-tap-highlight-color: transparent`、`touch-action: manipulation`、`user-select: none`、按压态 `:active` 及 `@media (hover: none)` 防粘滞 hover 重置。
+  - 从现有 `WORKBUDDY_ICON_URL` 提取 `256×256` PNG 到 `dsh-plugin/icon.png`（`20,690` bytes），并在根包与子包 `package.json` 同步声明 `"icon"`、`exports["./icon"]` 与 `files` 白名单。
+- **发布到 npm（根包 `workbuddy-to-dsh`）**：支持通过 `dsh plugin --profile desktop add workbuddy-to-dsh` 直接安装（子包 `dsh-plugin-workbuddy` 因 npm 同名包已被占用保持 `private: true`）。
+
+### Fixed
+
+- **多桥实例凭据/限流隔离与跨平台稳定 Node 解析（合入 PR #48 并重构优化）**：隔离多桥凭据与用量历史，后台服务固定解析稳定系统 Node（`04c562a`）。
+
 ## [1.28.0] - 2026-12-23
 
 ### Added
