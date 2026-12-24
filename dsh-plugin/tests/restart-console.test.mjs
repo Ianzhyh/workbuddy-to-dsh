@@ -157,3 +157,64 @@ for (const scenario of [
     assert.match(logText, /rollback server ok/);
   });
 }
+
+test('更新健康回滚端到端（archive 非 git 模式）：新版本 503 → 从备份快照还原并恢复旧版服务', { timeout: 40_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-restart-arch-e2e-'));
+  const port = await freePort();
+  t.after(async () => {
+    const now = await probeVersion(port);
+    if (now.body && now.body.pid) await killPid(Number(now.body.pid));
+    try { rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  const oldSha = '1111111111111111111111111111111111111111';
+  const newSha = '2222222222222222222222222222222222222222';
+  mkdirSync(join(root, 'dashboard', '.update-backup', 'previous', 'files', 'dashboard'), { recursive: true });
+  mkdirSync(join(root, 'tools'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'tools', 'restart-console.mjs'), join(root, 'tools', 'restart-console.mjs'));
+  // 备份保存旧健康版；当前目录放坏新版和模拟新增文件
+  writeFileSync(join(root, 'dashboard', '.update-backup', 'previous', 'files', 'dashboard', 'server.mjs'), OLD_SERVER, 'utf8');
+  writeFileSync(join(root, 'dashboard', '.update-backup', 'previous', 'manifest.json'), JSON.stringify({
+    from: oldSha,
+    to: newSha,
+    overwritten: ['dashboard/server.mjs'],
+    added: ['added-by-v2.mjs'],
+  }, null, 2), 'utf8');
+  writeFileSync(join(root, 'dashboard', 'server.mjs'), BROKEN_HTTP_SERVER, 'utf8');
+  writeFileSync(join(root, 'added-by-v2.mjs'), '// should be deleted on rollback\n', 'utf8');
+  writeFileSync(join(root, 'dashboard', '.upstream-state.json'), JSON.stringify({ lastSeenSha: newSha }), 'utf8');
+  writeFileSync(join(root, 'dashboard', '.update-history.json'), JSON.stringify([
+    { at: new Date().toISOString(), action: 'update', from: oldSha, to: newSha, status: 'restarting' },
+  ], null, 2), 'utf8');
+
+  const run = spawnSync(process.execPath, [
+    join(root, 'tools', 'restart-console.mjs'),
+    '--parent', '0',
+    '--port', String(port),
+    '--action', 'update',
+    '--mode', 'archive',
+    '--from', oldSha,
+    '--to', newSha,
+    '--rollback-sha', oldSha,
+    '--health-timeout-ms', '1200',
+    '--rollback-timeout-ms', '6000',
+  ], {
+    cwd: root,
+    env: { ...process.env, DASHBOARD_PORT: String(port), DASHBOARD_OPEN_BROWSER: '0' },
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 35_000,
+  });
+  assert.equal(run.error, undefined, `restart-console 子进程异常：${run.error}`);
+  assert.equal(run.status, 0, `archive 回滚应退出 0，实际 ${run.status}\nstderr=${run.stderr}\nlog=${existsSync(join(root, 'dashboard', 'update.log')) ? readFileSync(join(root, 'dashboard', 'update.log'), 'utf8') : ''}`);
+
+  assert.equal(readFileSync(join(root, 'dashboard', 'server.mjs'), 'utf8'), OLD_SERVER);
+  assert.equal(existsSync(join(root, 'added-by-v2.mjs')), false);
+  assert.equal(JSON.parse(readFileSync(join(root, 'dashboard', '.upstream-state.json'), 'utf8')).lastSeenSha, oldSha);
+  const live = await probeVersion(port);
+  assert.equal(live.status, 200);
+  assert.equal(live.body?.version, '1.0.0-old');
+  const history = JSON.parse(readFileSync(join(root, 'dashboard', '.update-history.json'), 'utf8'));
+  assert.equal(history[0].status, 'rolled-back');
+  assert.match(String(history[0].error), new RegExp(oldSha.slice(0, 7)));
+});

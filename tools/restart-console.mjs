@@ -11,7 +11,7 @@
  * （detached），再让旧进程关服务退出，本脚本等 pid 消失后启动新进程。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, appendFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,6 +33,7 @@ const action = argValue('--action', 'update');
 const fromSha = argValue('--from', '');
 const toSha = argValue('--to', '');
 const rollbackSha = argValue('--rollback-sha', '');
+const updateMode = argValue('--mode', '') || (existsSync(join(ROOT, '.git')) ? 'git' : 'archive');
 const healthTimeoutMs = Math.max(200, Number(argValue('--health-timeout-ms', '22000')) || 22000);
 const rollbackTimeoutMs = Math.max(200, Number(argValue('--rollback-timeout-ms', '18000')) || 18000);
 const shortSha = (s) => String(s || '').slice(0, 7);
@@ -174,27 +175,80 @@ if (healthyPid) {
   process.exit(0);
 }
 
-// 新版本未通过健康检查：先停掉它（否则它占着端口，旧版本回滚后也起不来），
-// 再自动回退（只在提供了 rollbackSha 且确实是 git 工作区时）。
-log(`new console unhealthy after ${action}; newPid=${newPid} rollbackSha=${shortSha(rollbackSha) || '(none)'}`);
-await stopPid(newPid);
-if (rollbackSha) {
-  let reset = null;
-  let resetThrew = '';
-  try {
-    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-    reset = spawnSync('git', ['-C', ROOT, 'reset', '--hard', rollbackSha], {
-      cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env,
-    });
-    log(`rollback git reset status=${reset.status} stderr=${String(reset.stderr || '').trim().slice(0, 200)}`);
-  } catch (err) {
-    resetThrew = String(err?.message || err);
-    log(`rollback git reset threw: ${resetThrew}`);
+function isSafeBackupRel(rel) {
+  const s = String(rel || '');
+  if (!s || s.includes('\0') || s.includes('\\')) return false;
+  if (s.startsWith('/') || /^[A-Za-z]:/.test(s)) return false;
+  return !s.split('/').some((p) => p === '..');
+}
+
+function restoreArchiveBackupSelf() {
+  const backupDir = join(ROOT, 'dashboard', '.update-backup', 'previous');
+  const manifest = JSON.parse(readFileSync(join(backupDir, 'manifest.json'), 'utf8'));
+  const filesDir = join(backupDir, 'files');
+  for (const rel of (Array.isArray(manifest.overwritten) ? manifest.overwritten : [])) {
+    if (!isSafeBackupRel(rel)) continue;
+    const src = join(filesDir, ...rel.split('/'));
+    if (!existsSync(src)) continue;
+    const dest = join(ROOT, ...rel.split('/'));
+    mkdirSync(dirname(dest), { recursive: true });
+    const tmp = `${dest}.wb-upd-tmp`;
+    copyFileSync(src, tmp);
+    renameSync(tmp, dest);
   }
-  if (!reset || reset.status !== 0) {
-    const why = resetThrew || `exit ${reset ? reset.status : 'unknown'}`;
+  for (const rel of (Array.isArray(manifest.added) ? manifest.added : [])) {
+    if (!isSafeBackupRel(rel)) continue;
+    try { unlinkSync(join(ROOT, ...rel.split('/'))); } catch { /* ignore */ }
+  }
+  const mFrom = String(manifest?.from || '').toLowerCase();
+  if (/^[0-9a-f]{40}$/.test(mFrom)) {
+    try {
+      const stFile = join(ROOT, 'dashboard', '.upstream-state.json');
+      let prev = {};
+      try { prev = JSON.parse(readFileSync(stFile, 'utf8')) || {}; } catch { /* ignore */ }
+      writeFileSync(stFile, `${JSON.stringify({ ...prev, lastSeenSha: mFrom, lastSeenAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
+    } catch { /* ignore */ }
+  }
+  return mFrom;
+}
+
+// 新版本未通过健康检查：先停掉它（否则它占着端口，旧版本回滚后也起不来），
+// 再自动回退（git 模式走 reset --hard；archive 模式从备份快照还原）。
+log(`new console unhealthy after ${action}; mode=${updateMode} newPid=${newPid} rollbackSha=${shortSha(rollbackSha) || '(none)'}`);
+await stopPid(newPid);
+if (updateMode === 'archive' || (rollbackSha && existsSync(join(ROOT, '.git')))) {
+  let rollbackOk = false;
+  let rollbackErr = '';
+  let rolledLabel = shortSha(rollbackSha);
+  if (updateMode === 'archive') {
+    try {
+      const restoredSha = restoreArchiveBackupSelf();
+      if (restoredSha) rolledLabel = shortSha(restoredSha);
+      rollbackOk = true;
+      log(`rollback archive backup ok from=${rolledLabel || '(unknown)'}`);
+    } catch (err) {
+      rollbackErr = String(err?.message || err);
+      log(`rollback archive backup failed: ${rollbackErr}`);
+    }
+  } else {
+    let reset = null;
+    let resetThrew = '';
+    try {
+      const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      reset = spawnSync('git', ['-C', ROOT, 'reset', '--hard', rollbackSha], {
+        cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 30000, env,
+      });
+      log(`rollback git reset status=${reset.status} stderr=${String(reset.stderr || '').trim().slice(0, 200)}`);
+    } catch (err) {
+      resetThrew = String(err?.message || err);
+      log(`rollback git reset threw: ${resetThrew}`);
+    }
+    if (reset && reset.status === 0) rollbackOk = true;
+    else rollbackErr = `git reset ${resetThrew || `exit ${reset ? reset.status : 'unknown'}`}`;
+  }
+  if (!rollbackOk) {
     updateHistory('failed', {
-      error: `新版本（${shortSha(toSha)}）未能通过健康检查，且自动回滚到 ${shortSha(rollbackSha)} 失败（git reset ${why}）；请手动恢复`,
+      error: `新版本（${shortSha(toSha)}）未能通过健康检查，且自动回滚到 ${rolledLabel || '上一版本'} 失败（${rollbackErr}）；请手动恢复`,
     });
     process.exit(1);
   }
@@ -203,14 +257,14 @@ if (rollbackSha) {
   if (okPid) {
     log(`rollback server ok pid=${okPid}`);
     updateHistory('rolled-back', {
-      error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${shortSha(rollbackSha)}，旧版本已恢复运行`,
+      error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${rolledLabel || '上一版本'}，旧版本已恢复运行`,
       pid: okPid,
     });
     process.exit(0);
   }
   log('rollback server also failed');
   updateHistory('failed', {
-    error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${shortSha(rollbackSha)} 但旧版本也未能启动；请查看 dashboard/server.err.log`,
+    error: `新版本（${shortSha(toSha)}）未能通过健康检查，已自动回滚到 ${rolledLabel || '上一版本'} 但旧版本也未能启动；请查看 dashboard/server.err.log`,
   });
   process.exit(1);
 }

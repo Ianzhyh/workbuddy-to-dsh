@@ -84,6 +84,7 @@ const SKIP = [
   /^\.bridge-instances\.json(?:\.tmp-.*)?$/i,  // 多桥实例注册表（运行期数据），不进分发包
   /^\.update-history\.json$/i,  // 一键更新历史（运行期数据），不进分发包
   /^\.update-progress\.json$/i,  // 更新进度（运行期数据），不进分发包
+  /^\.update-backup$/i,          // 非 git 更新备份（运行期数据），不进分发包
   /^\.env$/i,           // 使用者自己的配置（发 .env.example 就够）
   /^node_modules$/,
   /^\.backup$/,

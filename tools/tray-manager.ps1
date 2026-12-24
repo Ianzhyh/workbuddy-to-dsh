@@ -1090,12 +1090,26 @@ $script:pollTimer.add_Tick({
     $timedOut = ((Get-Date) - $job.started).TotalMilliseconds -gt $job.timeout
     if (-not $exited -and -not $timedOut) { continue }
     if ($timedOut -and -not $exited) { try { $p.Kill() } catch { } }
+    # 等待异步读任务收尾（最多 2s，避免孙进程继承句柄时拖死 UI 线程）。
+    try {
+      $tasks = [System.Threading.Tasks.Task[]]@($job.outTask, $job.errTask)
+      [void][System.Threading.Tasks.Task]::WaitAll($tasks, 2000)
+    } catch { }
     $out = ''; $err = ''
-    try { $out = $p.StandardOutput.ReadToEnd().Trim() } catch { }
-    try { $err = $p.StandardError.ReadToEnd().Trim() } catch { }
+    try { if ($job.outTask -and $job.outTask.Status -eq 'RanToCompletion') { $out = ([string]$job.outTask.Result).Trim() } } catch { }
+    try { if ($job.errTask -and $job.errTask.Status -eq 'RanToCompletion') { $err = ([string]$job.errTask.Result).Trim() } } catch { }
+    if ($timedOut -and -not $out -and -not $err) {
+      $err = "操作超时（$([Math]::Round($job.timeout / 1000)) 秒）"
+    }
     [void]$script:pendingJobs.Remove($job)
     try { $p.Dispose() } catch { }
-    Write-TrayTrace ('async done: ' + $out.Substring(0, [Math]::Min(400, $out.Length)))
+    if ($timedOut) {
+      Write-TrayTrace ('async timeout (' + [Math]::Round($job.timeout / 1000) + 's): ' + $err)
+    } elseif ($out) {
+      Write-TrayTrace ('async done: ' + $out.Substring(0, [Math]::Min(400, $out.Length)))
+    } else {
+      Write-TrayTrace ('async empty: ' + $err.Substring(0, [Math]::Min(400, $err.Length)))
+    }
     try { & $job.onDone $out $err } catch { Write-TrayTrace ('async callback failed: ' + $_.Exception.Message) }
   }
   if ($script:pendingJobs.Count -eq 0) { $script:pollTimer.Stop() }
@@ -1114,12 +1128,17 @@ function Start-NodeAsync {
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $psi.CreateNoWindow = $true
     try { [void]$psi.EnvironmentVariables.Remove('NODE_OPTIONS') } catch { }
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
-    [void]$script:pendingJobs.Add(@{ proc = $proc; onDone = $OnDone; started = (Get-Date); timeout = $TimeoutMs })
+    # 立即开启异步读取，避免 stdout/stderr 超过 Windows 匿名管道 4KB 缓冲后死锁。
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    [void]$script:pendingJobs.Add(@{ proc = $proc; outTask = $outTask; errTask = $errTask; onDone = $OnDone; started = (Get-Date); timeout = $TimeoutMs })
     if (-not $script:pollTimer.Enabled) { $script:pollTimer.Start() }
   } catch {
     Write-TrayTrace ('async start failed: ' + $_.Exception.Message)

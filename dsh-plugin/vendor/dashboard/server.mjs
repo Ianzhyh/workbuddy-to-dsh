@@ -2265,9 +2265,10 @@ async function runUpdateJob(action, sha = '', { preserveLocal = false } = {}) {
     if (detail.to) job.to = detail.to;
   };
   try {
+    const up = upstreamStatus();
     const result = action === 'rollback'
       ? await runSelfRollback(config.paths.root, sha, { onStage })
-      : await runSelfUpdate(config.paths.root, { onStage, preserveLocal });
+      : await runSelfUpdate(config.paths.root, { onStage, preserveLocal, targetSha: up.commit?.sha || '' });
     if (!result.ok) {
       setUpdateJob({ state: 'error', error: result.error || '更新失败', finishedAt: new Date().toISOString() });
       appendUpdateHistory({ action, from: result.from || job?.from || '', to: result.to || job?.to || '', status: 'failed', error: result.error || '更新失败' });
@@ -2303,7 +2304,7 @@ async function runUpdateJob(action, sha = '', { preserveLocal = false } = {}) {
       console.warn(`更新后重启桥失败（不影响控制台重启）：${err?.message || err}`);
     }
     setUpdateJob({ stage: 'restarting-console', progress: 92 });
-    scheduleConsoleRestartForUpdate({ action, from: result.from || '', to: result.to || '' });
+    scheduleConsoleRestartForUpdate({ action, from: result.from || '', to: result.to || '', mode: result.mode || '' });
   } catch (err) {
     const message = String(err?.message || err);
     setUpdateJob({ state: 'error', error: message, finishedAt: new Date().toISOString() });
@@ -2315,7 +2316,7 @@ async function runUpdateJob(action, sha = '', { preserveLocal = false } = {}) {
  * 让新代码生效：由独立脚本等本进程退出后拉起新的控制台进程并做健康探测；
  * 新版本起不来时自动 git 回退到 `from` 再拉起旧版本。
  */
-function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = '' } = {}) {
+function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = '', mode = '' } = {}) {
   if (consoleRestartScheduled) return;
   consoleRestartScheduled = true;
   setTimeout(() => {
@@ -2328,6 +2329,7 @@ function scheduleConsoleRestartForUpdate({ action = 'update', from = '', to = ''
         '--from', from,
         '--to', to,
         '--rollback-sha', from,
+        ...(mode ? ['--mode', mode] : []),
       ];
       const env = { ...process.env, DASHBOARD_OPEN_BROWSER: '0', ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
       delete env.NODE_OPTIONS;
@@ -2752,10 +2754,14 @@ async function handleConsoleRequest(req, res) {
         capability: selfUpdateCapability(config.paths.root),
       });
     }
-    /* 更新前预览：fetch 后返回本次会带来的提交列表与改动规模（不修改工作区）。 */
+    /* 更新前预览：git 模式 fetch 对比提交；archive 模式对比上游提交与本地基准 sha。 */
     if (route === '/api/upstream-commits/preview' && req.method === 'POST') {
       try {
-        return sendJson(res, 200, await previewSelfUpdate(config.paths.root));
+        const up = upstreamStatus();
+        return sendJson(res, 200, await previewSelfUpdate(config.paths.root, {
+          upstreamCommits: up.commits,
+          upstreamCommit: up.commit,
+        }));
       } catch (err) {
         return sendJson(res, 200, { ok: false, error: String(err?.message || err) });
       }
