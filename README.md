@@ -6,6 +6,7 @@
   <a href="https://dshfind.com/zh/plugins/Ianzhyh/workbuddy-to-dsh?ref=badge"><img height="20" src="https://dshfind.com/api/badge/Ianzhyh/workbuddy-to-dsh?lang=zh" alt="dshfind listing"></a>
   <br>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/releases"><img height="20" src="https://img.shields.io/github/release/Ianzhyh/workbuddy-to-dsh?style=flat" alt="GitHub release"></a>
+  <a href="https://www.npmjs.com/package/workbuddy-to-dsh"><img height="20" src="https://img.shields.io/npm/v/workbuddy-to-dsh?style=flat&amp;logo=npm&amp;logoColor=white" alt="npm version"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/stargazers"><img height="20" src="https://img.shields.io/github/stars/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub stars"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/forks"><img height="20" src="https://img.shields.io/github/forks/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub forks"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/LICENSE"><img height="20" src="https://img.shields.io/github/license/Ianzhyh/workbuddy-to-dsh?style=flat" alt="MIT license"></a>
@@ -19,7 +20,7 @@
 </p>
 
 > 🌏 English summary: [README.en.md](README.en.md)
-> 🧭 **快速导航**：[快速开始（Win / macOS / Linux）](#快速开始) · [多号协同共用额度](#多号协同共用额度) · [接入客户端](#接入你的客户端) · [DSH 插件](#作为-deepseek-harness-插件使用) · [控制台](#控制台) · [配置与目录](#配置) · [致谢](#致谢)
+> 🧭 **快速导航**：[快速开始（Win / macOS / Linux）](#快速开始) · [手机端 dsh-go](#在-dsh-里直接装) · [多号协同共用额度](#多号协同共用额度) · [接入客户端](#接入你的客户端) · [DSH 插件](#作为-deepseek-harness-插件使用) · [控制台](#控制台) · [配置与目录](#配置) · [致谢](#致谢)
 
 把本机 **WorkBuddy** 的模型能力（DeepSeek / GLM / Kimi / MiniMax 等），
 经一个本地桥变成本机的 **OpenAI 兼容**、**Anthropic 兼容**与 **OpenAI Responses**
@@ -62,7 +63,7 @@ dsh 的模型选择器里，日常需要的接入、管理、监控、运维能�
 
 | 步骤 | 操作 | 需要配置 |
 |---|---|---|
-| 1 | 安装插件（dsh「添加插件」填 GitHub 地址 / `dsh plugin add ...` / tgz） | **无** |
+| 1 | 安装插件（dsh「添加插件」填 `workbuddy-to-dsh` / GitHub 地址 / tgz） | **无** |
 | 2 | 设置 → WorkBuddy → 「账号」→「开始登录」（授权页自动打开） | **无** |
 | 3 | 浏览器授权完成，回模型选择器选一个模型 | **无** |
 
@@ -111,21 +112,35 @@ dsh 的模型选择器里，日常需要的接入、管理、监控、运维能�
 | 图片生成（本地 API） | 文生图 / 图生图两种模式，异步提交 + 查询（可长轮询，上游同步完成时 200 直接返回产物/失败原因）+ 下载跳转；**另提供标准 `POST /v1/images/generations`**（URL/b64_json、同步等待/202 降级），Cherry Studio / Open WebUI 等可直接用；与视频共用临时 key 与错误契约，详见 [`docs/IMAGE-GENERATION.md`](docs/IMAGE-GENERATION.md) |
 | 中英双语 | 控制台与 dsh 设置页（9 个标签页）全部双语，右上角 `EN` / `中` 切换 |
 
-**在 dsh 里直接装**：设置 → 插件 → 添加插件，填
+#### 在 dsh 里直接装
+
+设置 → 插件 → 添加插件，直接填 npm 包名（推荐，v1.29.0 起已正式发布到 npm）：
 
 ```text
-github:Ianzhyh/workbuddy-to-dsh
+workbuddy-to-dsh
 ```
 
-安装源保持默认即可（GitHub 地址由 pnpm 直接拉取，国内镜像只影响 npm 依赖）。
 也可以走命令行（安装路线、验收清单与故障排查见 [docs/INSTALL.md](docs/INSTALL.md)）：
 
 ```sh
+# 推荐：npm 直装（国内镜像 registry.npmmirror.com 已同步）
+dsh plugin --profile desktop add workbuddy-to-dsh
+
+# 备用：GitHub 直装（无需经过 npm）
 dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 ```
 
-> npm 包名 `workbuddy-to-dsh` 已按可发布形态准备好；发布后「添加插件」里直接填
-> `workbuddy-to-dsh` 即可（npm 名 `dsh-plugin-workbuddy` 已被他人占用，不要填它）。
+**手机端 `dsh-go`（原生适配协议 v1 + 侧栏内嵌登录 + 移动端触控优化）**：
+
+- 在 `dsh-go`「插件」页添加 **`workbuddy-to-dsh`**（从旧 GitHub 源切换时建议先移除旧版），或在内置「终端」执行：
+  ```sh
+  (dsh plugin --profile web remove workbuddy-to-dsh || true) && dsh plugin --profile web add workbuddy-to-dsh
+  # 下载慢可走国内镜像：
+  npm_config_registry=https://registry.npmmirror.com/ dsh plugin --profile web add workbuddy-to-dsh
+  ```
+- **装完一定要在「引擎」页重启引擎**以加载新模块；详见 [dsh-plugin/README.md — dsh-go 原生客户端适配](dsh-plugin/README.md#dsh-go-原生客户端适配)。
+
+> npm 上 `dsh-plugin-workbuddy` 已被他人占用（非本项目），**请务必填根包名 `workbuddy-to-dsh`**。
 
 装完**重启一次 dsh**，模型选择器里直接多出 WorkBuddy。
 

@@ -124,17 +124,19 @@ dsh 设置页与控制台网页是**两个前端、一个后端**，所以天然
 插件就在本仓库的 `dsh-plugin/` 里，安装到某个 dsh profile：
 
 ```sh
-# 方式零：在 dsh 设置 → 插件 → 添加插件，填 GitHub 地址（推荐给最终用户）
-github:Ianzhyh/workbuddy-to-dsh
+# 方式零：在 dsh 设置 → 插件 → 添加插件，填 npm 包名（推荐，v1.29.0 起已发布）
+workbuddy-to-dsh
 
 # 方式一：用 dsh 自带的插件管理（等价命令行）
+dsh plugin --profile desktop add workbuddy-to-dsh
+# 或从 GitHub 直装：
 dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 
 # 方式二：本机开发 —— 设置 → 插件 → 添加插件，填本仓库 dsh-plugin 目录的绝对路径
 ```
 
-> npm 名 `dsh-plugin-workbuddy` 已被他人占用（不是本项目），不要填；npm 分发使用
-> 根包 `workbuddy-to-dsh`（已准备发布，发布后可直接填这个裸包名）。
+> npm 名 `dsh-plugin-workbuddy` 已被他人占用（不是本项目），不要填；npm 安装请使用
+> 根包名 **`workbuddy-to-dsh`**（`v1.29.0` 起已发布到 npmjs.org）。
 
 装完 **重启一次 DeepSeek Harness**。原因：插件模块会被 ESM 缓存，客户端半个
 插件的引导行也只在应用启动时组装一次 —— 热更新看不到新面板。
@@ -914,15 +916,22 @@ npm run panel:check                    # 以上四个一起跑
   - `session.actions`（`wb-status-copy`）：复制脱敏后的 WorkBuddy 运行摘要。
   - **4 个原生面板**：余额与协同池（分包明细、协同模式切换、近 7 天用量图）、账号与登录（国内/国际版双步浏览器 OAuth——不调用 PRoot 内 `xdg-open`，改由系统浏览器确认域名打开、每日/批量签到、插件账号切换、跨账号上限提示）、模型（列表/倍率/点按设默认）、桥状态与诊断（`placement: ["plugin", "features"]`，启动/重启桥与脱敏诊断）。
 - **5 张原生工具卡**（`presentationMeta["dsh-go/view"]`，所有主机含中转可用）：`workbuddy_status`、`workbuddy_usage`、`workbuddy_checkin`、`workbuddy_models`、`workbuddy_web_search`。
+- **侧栏与移动端体验**：右侧栏「凭据」卡内嵌紧凑登录区（区域切换、单行 `自动 | 桌面端 | 插件登录`、移动端 `open: false` + 醒目「打开授权页」按钮、内联确认「退出」、隐藏 Windows 专属托盘按钮、标题栏品牌图标），并补齐移动端触控优化（禁用 WebView 原生蓝色点击闪烁、`touch-action: manipulation`、`@media (hover: none)` 防粘滞 hover）；包清单已声明 `icon.png`（`256×256` PNG，`< 32 KiB`）。
 
-在 `dsh-go` 手机端终端或远程主机上安装：
+在 `dsh-go` 手机端直接安装（无需开「访问手机文件」）：
 
 ```sh
+# 在「插件」页直接填 workbuddy-to-dsh，或在内置「终端」执行：
+(dsh plugin --profile web remove workbuddy-to-dsh || true) && dsh plugin --profile web add workbuddy-to-dsh
+# 下载慢可改走国内镜像：
+npm_config_registry=https://registry.npmmirror.com/ dsh plugin --profile web add workbuddy-to-dsh
+
+# 本地开发目录调试时：
 dsh plugin --profile web add /绝对路径/workbuddy-to-dsh
-# 或指向独立的 dsh-plugin/ 目录
 ```
 
-> 鸿蒙本机暂不支持安装第三方插件（平台限制）。非 Windows 环境不依赖桌面端 exe，请直接在「账号与登录」面板发起浏览器授权登录。
+> 装完或更新 `lib/` 后，**请务必到 `dsh-go`「引擎」页重启引擎**以重载模块。
+> 鸿蒙本机暂不支持安装第三方插件（平台限制）。非 Windows 环境不依赖桌面端 exe，请直接在「账号与登录」面板或侧栏「凭据」卡发起浏览器授权登录。
 
 ---
 
@@ -931,20 +940,19 @@ dsh plugin --profile web add /绝对路径/workbuddy-to-dsh
 `dsh-plugin-workbuddy` 这个 npm 名**已被他人占用**（0.0.1，非本项目），不要发布它；
 该子包的 `private` 已置 true，只用于文件夹 / tgz 分发。
 
-npm 分发使用**仓库根包** `workbuddy-to-dsh`（名字可用，`private: false` 与
-`publishConfig` 已就绪）。发布：
+npm 分发使用**仓库根包** `workbuddy-to-dsh`（`v1.29.0` 起已正式发布到 npmjs.org，`private: false` 与
+`publishConfig` 已配置官方源）。后续发版：
 
 ```cmd
 cd <仓库根>
 npm run release:check
-npm login
+npm login --registry=https://registry.npmjs.org/
 npm run publish:npm
 ```
 
-发布后，dsh **设置 → 插件 → 添加插件**里可直接填 `workbuddy-to-dsh`；未发布时
-填 `github:Ianzhyh/workbuddy-to-dsh`（已实测可装）。GitHub 直装始终可用，npm 只是
-降低"没有 git 环境的用户"的门槛。发布前先跑根目录 `npm run release:check`
-（vendor 快照必须与仓库一致）。
+用户可在 dsh **设置 → 插件 → 添加插件**里直接填 `workbuddy-to-dsh`，也可填
+`github:Ianzhyh/workbuddy-to-dsh`。发布前先跑根目录 `npm run release:check`
+（vendor 快照必须与仓库一致）；若账号开启了 2FA，发布时需按提示完成 OTP 或使用带 Bypass 2FA 的 Granular Access Token。
 
 ---
 

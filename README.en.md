@@ -6,6 +6,7 @@
   <a href="https://dshfind.com/en/plugins/Ianzhyh/workbuddy-to-dsh?ref=badge"><img height="20" src="https://dshfind.com/api/badge/Ianzhyh/workbuddy-to-dsh?lang=en" alt="dshfind listing"></a>
   <br>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/releases"><img height="20" src="https://img.shields.io/github/release/Ianzhyh/workbuddy-to-dsh?style=flat" alt="GitHub release"></a>
+  <a href="https://www.npmjs.com/package/workbuddy-to-dsh"><img height="20" src="https://img.shields.io/npm/v/workbuddy-to-dsh?style=flat&amp;logo=npm&amp;logoColor=white" alt="npm version"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/stargazers"><img height="20" src="https://img.shields.io/github/stars/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub stars"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/forks"><img height="20" src="https://img.shields.io/github/forks/Ianzhyh/workbuddy-to-dsh?style=flat&amp;logo=github" alt="GitHub forks"></a>
   <a href="https://github.com/Ianzhyh/workbuddy-to-dsh/blob/main/LICENSE"><img height="20" src="https://img.shields.io/github/license/Ianzhyh/workbuddy-to-dsh?style=flat" alt="MIT license"></a>
@@ -62,8 +63,18 @@ OpenAI / Anthropic / Responses, so Claude Code, Codex, opencode, Cherry Studio a
 clients can connect directly.
 
 ```sh
+# Recommended: install from npm (available since v1.29.0)
+dsh plugin --profile desktop add workbuddy-to-dsh
+
+# Or directly from GitHub
 dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
+
+# Mobile (dsh-go, native protocol v1 + embedded sidebar login + touch polish)
+# Remove older Git-installed copy first when switching sources, then restart the engine in Settings → Engine:
+(dsh plugin --profile web remove workbuddy-to-dsh || true) && dsh plugin --profile web add workbuddy-to-dsh
 ```
+
+> Use **`workbuddy-to-dsh`** on npm (`dsh-plugin-workbuddy` on npm is occupied by an unrelated package).
 
 > **Packed installs are recognised.** In the Electron build of DSH the core bundles
 > (`@deepseek-ai/dsh-base`, `dsh-web-app`) live inside `resources\app.asar`, which plain
