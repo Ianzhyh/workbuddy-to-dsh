@@ -11,7 +11,7 @@
  * （detached），再让旧进程关服务退出，本脚本等 pid 消失后启动新进程。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -70,20 +70,52 @@ try {
   errFd = openSync(join(ROOT, 'dashboard', 'server.err.log'), 'a');
 } catch { /* 日志打不开就丢弃输出，不能挡住重启 */ }
 
-function cleanEnv() {
-  const e = { ...process.env, DASHBOARD_OPEN_BROWSER: '0', ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
-  delete e.NODE_OPTIONS;
-  return e;
+/**
+ * 自包含稳定 Node 解析（restart-console 必须在回滚到任意旧 commit 后仍零外部依赖可运行）。
+ */
+function resolveStableNodeSelf() {
+  const exe = process.execPath;
+  const sessionScoped = /[\\/]\.(?:workbuddy|codebuddy)(?:-ai)?[\\/]binaries[\\/]node[\\/]/i.test(exe)
+    || /[\\/](?:WorkBuddy|CodeBuddy)[A-Za-z-]*[\\/]versions[\\/]/i.test(exe);
+  if (!sessionScoped) return exe;
+  const explicit = String(process.env.WORKBUDDY_NODE_PATH || '').trim();
+  if (explicit && existsSync(explicit)) return explicit;
+  try {
+    const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const r = spawnSync(cmd, process.platform === 'win32' ? ['node'] : ['-a', 'node'], {
+      encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (r?.status === 0) {
+      for (const p of String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+        if (process.platform === 'win32' && !/node\.exe$/i.test(p)) continue;
+        if (/[\\/]\.(?:workbuddy|codebuddy)(?:-ai)?[\\/]binaries[\\/]node[\\/]/i.test(p)) continue;
+        if (existsSync(p)) return p;
+      }
+    }
+  } catch { /* ignore */ }
+  const fallbacks = process.platform === 'win32'
+    ? [
+      process.env.ProgramFiles ? join(process.env.ProgramFiles, 'nodejs', 'node.exe') : '',
+      process.env['ProgramFiles(x86)'] ? join(process.env['ProgramFiles(x86)'], 'nodejs', 'node.exe') : '',
+      'C:\\Program Files\\nodejs\\node.exe',
+    ]
+    : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node'];
+  for (const c of fallbacks) if (c && existsSync(c)) return c;
+  return exe;
 }
 
 function startServer() {
-  const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
+  const nodeExe = resolveStableNodeSelf();
+  const env = { ...process.env, DASHBOARD_OPEN_BROWSER: '0' };
+  delete env.NODE_OPTIONS;
+  if (process.versions?.electron && nodeExe === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
+  const child = spawn(nodeExe, [join(ROOT, 'dashboard', 'server.mjs')], {
     cwd: ROOT,
     detached: true,
     windowsHide: true,
     stdio: ['ignore', outFd, errFd],
     // 重启是后台行为：不要再弹一个浏览器标签（页面自己会轮询到新进程后刷新）
-    env: cleanEnv(),
+    env,
   });
   child.on('error', (err) => { log(`spawn server failed: ${err?.message || err}`); });
   child.unref();

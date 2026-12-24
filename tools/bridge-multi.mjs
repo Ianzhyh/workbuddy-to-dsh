@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import config from '../config.mjs';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BRIDGE_SCRIPT = join(ROOT, 'bridge', 'workbuddy-bridge.mjs');
@@ -199,9 +200,8 @@ export function discoverAuthFiles() {
   return result;
 }
 
-function bridgeEnv(inst) {
-  const env = { ...process.env };
-  delete env.NODE_OPTIONS;
+function bridgeEnv(inst, nodeExe = resolveStableNode()) {
+  const env = buildSpawnNodeEnv(nodeExe);
   // 控制台进程的 .env 里钉着桥1 的国内桌面登录文件；绝不让新桥/额外桥继承，
   // 否则「+ 添加桥」一创建就带着国内账号，既污染新桥也干扰已成功的桥。
   delete env.WORKBUDDY_AUTH_FILE;
@@ -248,11 +248,12 @@ export function spawnInstance(inst, attempt = 0) {
     try { closeSync(fd); } catch { /* ignore */ }
   };
   const startedAt = Date.now();
+  const nodeExe = resolveStableNode();
   let child;
   try {
-    child = spawn(process.execPath, [BRIDGE_SCRIPT], {
+    child = spawn(nodeExe, [BRIDGE_SCRIPT], {
       cwd: ROOT,
-      env: bridgeEnv(inst),
+      env: bridgeEnv(inst, nodeExe),
       detached: true,
       windowsHide: true,
       stdio: ['ignore', fd, fd],

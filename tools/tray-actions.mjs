@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -59,28 +60,6 @@ function chromeCandidates() {
   const list = [join(pf, rel), join(pf86, rel)];
   if (local) list.push(join(local, rel));
   return list;
-}
-
-/**
- * 后台服务固定用系统 Node，而不是会话注入的版本化 Node（与 launch-detached.mjs 同口径）。
- * 从 WorkBuddy 工具会话拉起时 process.execPath 指向客户端内置 Node，服务进程会
- * 依附客户端会话生命周期，会话清理时控制台与两座桥被一起带走且无崩溃堆栈。
- * @returns {string} 稳定的 node.exe 路径
- */
-function stableNodeExecutable() {
-  const exe = process.execPath;
-  const sessionScoped = /[\\/]\.workbuddy(-ai)?[\\/]binaries[\\/]node[\\/]/i.test(exe)
-    || /[\\/]WorkBuddy[A-Za-z-]*[\\/]versions[\\/]/i.test(exe);
-  if (!sessionScoped) return exe;
-  const candidates = [
-    process.env.ProgramFiles ? join(process.env.ProgramFiles, 'nodejs', 'node.exe') : '',
-    process.env['ProgramFiles(x86)'] ? join(process.env['ProgramFiles(x86)'], 'nodejs', 'node.exe') : '',
-    'C:\\Program Files\\nodejs\\node.exe',
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return exe;
 }
 
 function detached(file, args, visible = false, env = process.env) {
@@ -348,9 +327,8 @@ if (action === 'open') {
     const startAll = async () => {
       let cUp = await consoleUp();
       if (!cUp) {
-        const cleanNodeEnv = { ...process.env };
-        delete cleanNodeEnv.NODE_OPTIONS;
-        detached(stableNodeExecutable(), [join(ROOT, 'tools', 'launch-detached.mjs')], false, cleanNodeEnv);
+        const nodeExe = resolveStableNode();
+        detached(nodeExe, [join(ROOT, 'tools', 'launch-detached.mjs')], false, buildSpawnNodeEnv(nodeExe));
         cUp = await waitUntil(consoleUp, 14000);
       }
       if (!cUp) {

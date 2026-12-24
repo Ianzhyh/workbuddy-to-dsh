@@ -80,6 +80,7 @@
     "lib/tps.mjs",
     "lib/limits.mjs",
     "lib/log-rotate.mjs",
+    "lib/node-runtime.mjs",
     "lib/quota-packages.mjs",
     "lib/state.mjs",
     "dsh-plugin/lib",

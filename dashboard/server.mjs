@@ -8,10 +8,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import config, { bridgeEnv, envSafetyReport } from '../config.mjs';
+import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
 /*
  * 多桥请求级隔离：控制台同一时刻会并发发多个 /api/* 请求（概览、模型、用量、对话…），
  * 旧实现把选中的桥端口写进全局 config.bridge，并在每个请求 finish/close 时复位到桥1，
@@ -162,27 +163,107 @@ function readBridgeRegistry({ persist = false } = {}) {
   return reg;
 }
 
-/**
- * 桥1 专属的插件凭据目录（与 DSH 插件 / 桥2 的 `active.json` 指针隔离）。
- *
- * 桥1 与插件、控制台共用 `WORKBUDDY_DATA_DIR`（全局账本、limit-history 必须同源），
- * 但 `credentials/active.json` 是「当前活动账号」的单一指针：插件切到国际版账号后，
- * 桥1 在 `effectiveSource()==='plugin'` 下会读同一份指针，绕过显式钉住的国内版
- * `WORKBUDDY_AUTH_FILE`，造成「authFile 显示国内版、实际跑国际版」的串号与
- * 国际版模型目录不含某些模型（如 space-bunny）而产生的 404。
- * 桥2+ 已有独立 dataDir，这里给原生桥1 补上同样的凭据隔离。
- */
-function primaryCredentialDir() {
-  try {
-    const first = readBridgeRegistry().instances.find((x) => x.id === 1);
-    if (first?.dataDir && normalizePath(first.dataDir) !== normalizePath(String(config.paths.data || ''))) {
-      return join(first.dataDir, 'credentials');
+/** 收集桥2+ 持有的账号 UID（来自独立凭据目录 active/凭据文件与绑定桌面 authFile）。 */
+function collectExtraBridgeUids(reg) {
+  const owners = new Map(); // uid → inst.dataDir
+  const others = (reg?.instances || []).filter((x) => Number(x.id) !== 1 && x.dataDir);
+  for (const inst of others) {
+    const credDir = join(inst.dataDir, 'credentials');
+    try {
+      const active = JSON.parse(readFileSync(join(credDir, 'active.json'), 'utf8'));
+      if (active?.uid) owners.set(String(active.uid), inst.dataDir);
+    } catch { /* 暂无活动插件凭据 */ }
+    try {
+      for (const name of readdirSync(credDir)) {
+        if (!name.endsWith('.json') || name === 'active.json') continue;
+        try {
+          const item = JSON.parse(readFileSync(join(credDir, name), 'utf8'));
+          const u = String(item?.uid || item?.userId || '').trim();
+          if (u) owners.set(u, inst.dataDir);
+        } catch { /* 单文件异常跳过 */ }
+      }
+    } catch { /* 凭据目录不存在 */ }
+    if (inst.authFile && existsSync(inst.authFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(inst.authFile, 'utf8'));
+        const u = String(raw?.account?.uid || raw?.auth?.uid || raw?.data?.account?.uid || raw?.data?.auth?.uid || '').trim();
+        if (u) owners.set(u, inst.dataDir);
+      } catch { /* 登录文件不可读 */ }
     }
-  } catch { /* 注册表读不到：用下面的独立目录 */ }
-  const local = process.env.LOCALAPPDATA;
-  const legacy = local ? join(local, 'Workbuddy-to-API-bridges', 'bridge-1', 'credentials') : '';
-  if (legacy && existsSync(legacy)) return legacy;
-  return join(String(config.paths.data || ''), 'bridges', 'bridge-1', 'credentials');
+  }
+  return owners;
+}
+
+function authFileRegionHint(filePath) {
+  if (!filePath || !existsSync(filePath)) return '';
+  try {
+    const raw = JSON.parse(readFileSync(filePath, 'utf8'));
+    const d = raw?.data || raw;
+    const reg = String(d?.region || raw?.region || '').toLowerCase();
+    const domain = String(d?.auth?.domain || d?.domain || raw?.auth?.domain || raw?.domain || '');
+    if (reg === 'global' || reg === 'intl' || /workbuddy\.ai|codebuddy\.ai/i.test(domain)) return 'global';
+    if (reg === 'cn' || /workbuddy\.cn|codebuddy\.cn|copilot\.tencent\.com/i.test(domain)) return 'cn';
+  } catch { /* ignore */ }
+  return '';
+}
+
+/**
+ * 首次切入多桥隔离目录时，把原共享目录里不与桥2+ 冲突的插件凭据平滑复制过去，
+ * 避免已有插件登录的账号在「＋ 添加桥」后突然消失。
+ */
+function seedPrimaryCredentialDirOnce(targetDir, pinnedAuth, reg) {
+  if (!targetDir || existsSync(targetDir)) return;
+  const sharedDir = String(config.workbuddy.credentialDir || '').trim();
+  if (!sharedDir || !existsSync(sharedDir) || normalizePath(sharedDir) === normalizePath(targetDir)) return;
+  try {
+    const entries = readdirSync(sharedDir).filter((f) => f.endsWith('.json'));
+    if (!entries.length) return;
+    const extraUids = collectExtraBridgeUids(reg);
+    const pinnedReg = authFileRegionHint(pinnedAuth);
+    mkdirSync(targetDir, { recursive: true });
+    for (const name of entries) {
+      const src = join(sharedDir, name);
+      if (name === 'active.json') {
+        try {
+          const active = JSON.parse(readFileSync(src, 'utf8'));
+          const activeUid = String(active?.uid || '').trim();
+          const activeReg = String(active?.region || '').toLowerCase() === 'intl' ? 'global' : String(active?.region || '').toLowerCase();
+          if (activeUid && extraUids.has(activeUid)) continue;
+          if (pinnedReg && activeReg && activeReg !== pinnedReg) continue;
+        } catch { continue; }
+      } else {
+        try {
+          const item = JSON.parse(readFileSync(src, 'utf8'));
+          const uid = String(item?.uid || item?.userId || '').trim();
+          if (uid && extraUids.has(uid)) continue;
+        } catch { /* 按普通文件复制 */ }
+      }
+      try { copyFileSync(src, join(targetDir, name)); } catch { /* ignore */ }
+    }
+  } catch { /* 迁移失败不阻断启动 */ }
+}
+
+/**
+ * 桥1 插件凭据目录解析：
+ *   - 显式配置了 `WORKBUDDY_CREDENTIAL_DIR`：完全尊重用户配置；
+ *   - 单桥默认态（`!multiBridgeMode` 且 `first.dataDir === config.paths.data`）：
+ *     继续与 DSH 插件共用 `config.workbuddy.credentialDir`，零破坏、零掉登；
+ *   - 多桥模式（`multiBridgeMode`）或桥1 自定义了独立 `dataDir`：
+ *     隔离到 `bridges/bridge-1/credentials`（首次进入时平滑迁移不冲突的现有插件凭据），
+ *     防止插件 / 桥2 改写 `active.json` 把桥1 串号到跨区账号导致模型 404。
+ */
+function primaryCredentialDir({ multiBridgeMode = false, pinnedAuth = '' } = {}) {
+  if (String(process.env.WORKBUDDY_CREDENTIAL_DIR || '').trim()) return '';
+  let reg;
+  try { reg = readBridgeRegistry({ persist: false }); } catch { reg = null; }
+  const first = reg?.instances?.find((x) => x.id === 1);
+  const customDataDir = first?.dataDir && normalizePath(first.dataDir) !== normalizePath(String(config.paths.data || ''));
+  if (!multiBridgeMode && !customDataDir) return '';
+  const targetDir = customDataDir
+    ? join(first.dataDir, 'credentials')
+    : join(String(config.paths.data || ''), 'bridges', 'bridge-1', 'credentials');
+  seedPrimaryCredentialDirOnce(targetDir, pinnedAuth, reg);
+  return targetDir;
 }
 import { readAutostartAsync, setAutostart } from '../lib/autostart.mjs';
 import { previewSelfUpdate, runSelfRollback, runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
@@ -629,21 +710,23 @@ function startBridge(opts = {}) {
    * `workbuddy-desktop-ai.info` 重新出现在签到/账号列表里。单桥模式保持上游默认。
    */
   const multiBridgeMode = readBridgeRegistry({ persist: false }).instances.length > 1;
-  const child = spawn(process.execPath, [script], {
+  const nodeExe = resolveStableNode();
+  const baseEnv = bridgeEnv({
+    authFile: pinnedAuth,
+    credentialDir: primaryCredentialDir({ multiBridgeMode, pinnedAuth }),
+    scopedAccounts: multiBridgeMode,
+    autoCheckin: readCheckinState().auto,
+    followAuthFile,
+    followUid,
+    poolMode: poolCfg.mode,
+    poolExcludedUids: poolCfg.excludedUids,
+    poolStrategy: poolCfg.strategy,
+    poolRules: poolCfg.rules,
+  });
+  const child = spawn(nodeExe, [script], {
     cwd: config.paths.root,
     // 自动签到的开关随启动注入一次 —— 桥侧读 env，改了要重启桥才生效
-    env: bridgeEnv({
-      authFile: pinnedAuth,
-      credentialDir: primaryCredentialDir(),
-      scopedAccounts: multiBridgeMode,
-      autoCheckin: readCheckinState().auto,
-      followAuthFile,
-      followUid,
-      poolMode: poolCfg.mode,
-      poolExcludedUids: poolCfg.excludedUids,
-      poolStrategy: poolCfg.strategy,
-      poolRules: poolCfg.rules,
-    }),
+    env: buildSpawnNodeEnv(nodeExe, baseEnv),
     detached: true,
     stdio: ['ignore', logFd, logFd],
     windowsHide: true,
@@ -1063,40 +1146,54 @@ function limitHistoryFileForScope() {
 }
 
 /**
- * 一次性迁移：把旧版共用全局 `limit-history.json` 里属于桥2+ 的条目
+ * 幂等迁移：把旧版共用全局 `limit-history.json` 里属于桥2+ 的条目
  * **搬到该实例自己的历史文件**（不是删除、不是隐藏），随后只留桥1 的账号记录。
- * 只在首次读取桥1 历史时执行一次，幂等。
+ * 按当前桥2+ 的 UID 集合签名去重：新增/重绑额外桥后会自动再迁一次；
+ * 绝不迁走桥1 当前正在服务的 `currentPrimaryUid`，也不拿旧条目覆盖目标桥的新条目。
  */
-let limitHistoryMigrated = false;
-function migrateGlobalLimitHistory() {
-  if (limitHistoryMigrated) return;
-  limitHistoryMigrated = true;
+let migratedLimitHistorySig = '';
+function entryFreshnessMs(entry) {
+  const rec = Date.parse(String(entry?.recordedAt || entry?.updatedAt || '')) || 0;
+  const rst = Date.parse(String(entry?.resetAt || '')) || 0;
+  return Math.max(rec, rst);
+}
+function migrateGlobalLimitHistory(currentPrimaryUid = '') {
   try {
+    if (!existsSync(LIMIT_HISTORY_FILE)) return;
     const reg = readBridgeRegistry({ persist: false });
-    const others = reg.instances.filter((x) => Number(x.id) !== 1 && x.dataDir);
-    if (!others.length || !existsSync(LIMIT_HISTORY_FILE)) return;
-    const owners = new Map();
-    for (const inst of others) {
-      try {
-        const active = JSON.parse(readFileSync(join(inst.dataDir, 'credentials', 'active.json'), 'utf8'));
-        if (active?.uid) owners.set(String(active.uid), inst.dataDir);
-      } catch { /* 没有活动凭据的桥不影响其它桥 */ }
-    }
+    const owners = collectExtraBridgeUids(reg);
+    if (currentPrimaryUid) owners.delete(String(currentPrimaryUid));
     if (!owners.size) return;
-    const map = readLimitHistoryFile(LIMIT_HISTORY_FILE, Date.now());
+    const sig = [...owners.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([u, d]) => `${u}=${d}`).join('|');
+    if (sig === migratedLimitHistorySig) return;
+    migratedLimitHistorySig = sig;
+    const nowMs = Date.now();
+    const map = readLimitHistoryFile(LIMIT_HISTORY_FILE, nowMs);
     if (!map.size) return;
+    const dirtyTargets = new Map(); // targetFile → Map
     let moved = false;
     for (const [key, it] of [...map]) {
       const dir = owners.get(String(it?.uid || ''));
       if (!dir) continue;
       const target = join(dir, 'limit-history.json');
-      const targetMap = readLimitHistoryFile(target, Date.now());
-      targetMap.set(key, it);
-      writeLimitHistoryFile(target, targetMap);
+      let targetMap = dirtyTargets.get(target);
+      if (!targetMap) {
+        targetMap = readLimitHistoryFile(target, nowMs);
+        dirtyTargets.set(target, targetMap);
+      }
+      const existing = targetMap.get(key);
+      if (!existing || entryFreshnessMs(it) >= entryFreshnessMs(existing)) {
+        targetMap.set(key, it);
+      }
       map.delete(key);
       moved = true;
     }
-    if (moved) writeLimitHistoryFile(LIMIT_HISTORY_FILE, map);
+    if (moved) {
+      for (const [target, targetMap] of dirtyTargets) {
+        writeLimitHistoryFile(target, targetMap);
+      }
+      writeLimitHistoryFile(LIMIT_HISTORY_FILE, map);
+    }
   } catch { /* 迁移失败不阻断页面 */ }
 }
 
@@ -1155,7 +1252,7 @@ async function limitsSnapshot({ force = false } = {}) {
   };
 
   /* ② 读盘 + 合并（读-改-写：两个进程都会写这份文件） */
-  if (historyFile === LIMIT_HISTORY_FILE) migrateGlobalLimitHistory();
+  if (historyFile === LIMIT_HISTORY_FILE) migrateGlobalLimitHistory(uid);
   const history = readLimitHistoryFile(historyFile, nowMs);
   const merged = mergeLimitHistory(history, items, { at, nowMs, labelOf });
   let dirty = merged.changed || expiredNow > 0;
@@ -2442,6 +2539,12 @@ async function handleConsoleRequest(req, res) {
           reg.instances = reg.instances.filter((x) => x.id !== inst.id);
           if (reg.activeId === inst.id) reg.activeId = reg.instances[0].id;
           multiBridge.writeRegistry(reg);
+          // 清理已删除实例的进程内缓存，防止端口复用后读到旧桥缓存
+          if (inst.dataDir) limitsCache.delete(join(inst.dataDir, 'limit-history.json'));
+          if (!sharesPrimaryPort) {
+            quotaAllByPort.delete(Number(inst.port));
+            lastBridgePidByPort.delete(Number(inst.port));
+          }
           return sendJson(res, 200, { ok: true, action, id: inst.id, activeId: reg.activeId, skippedStop: sharesPrimaryPort });
         }
         if (action === 'account') {
