@@ -156,7 +156,15 @@ test('控制台闲置：被 403 拒绝的跨站请求不算活动（不能靠恶
         assert.equal(res.status, 403, '跨站请求必须被拒');
         await res.body?.cancel().catch(() => { /* 忽略 */ });
       } catch (error) {
+        if (error?.name === 'AssertionError') throw error;
+        /*
+         * 控制台开始关机时先关监听端口、再发进程 exit 事件；fetch 可能比
+         * child.exitCode 更新早几毫秒吃到连接重置/超时。短暂等待确认是否真
+         * 因闲置退出，不是则原样抛错（不吞真实故障）。
+         */
         if (child.exitCode !== null) break;
+        const exited = await waitExit(child, 1500);
+        if (!exited.timedOut) break;
         throw error;
       }
       await sleep(400);
