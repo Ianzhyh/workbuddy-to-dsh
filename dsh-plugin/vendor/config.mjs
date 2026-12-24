@@ -762,9 +762,12 @@ config.dashboard.url = `http://${config.dashboard.host}:${config.dashboard.port}
 /**
  * 生成给桥进程用的环境变量（保持与桥读取的变量名一致）。
  *
- * @param {{ authFile?: string, autoCheckin?: boolean, followAuthFile?: string, followUid?: string, poolMode?: string, poolExcludedUids?: string[] | string, poolStrategy?: string, poolRules?: Record<string, any> | string }} [overrides] 运行时覆盖：
- *   `authFile` 用于多账号切换；`followAuthFile`/`followUid` 让桥在桌面端换号后
- *   自动跟随桌面登录文件（issue #6），`autoCheckin` 来自 `.state.json` 的 `checkin.auto`
+ * @param {{ authFile?: string, credentialDir?: string, scopedAccounts?: boolean, autoCheckin?: boolean, followAuthFile?: string, followUid?: string, poolMode?: string, poolExcludedUids?: string[] | string, poolStrategy?: string, poolRules?: Record<string, any> | string }} [overrides] 运行时覆盖：
+ *   `authFile` 用于多账号切换；`credentialDir` 隔离插件凭据 `active.json` 指针；
+ *   `scopedAccounts` 让桥只认本桥生效凭据与同区域登录态（多桥模式下桥1 也要开启，
+ *     否则签到/账号枚举会把已退出、放到别的桥上的国际版登录文件重新捡回来）；
+ *   `followAuthFile`/`followUid` 让桥在桌面端换号后自动跟随桌面登录文件（issue #6），
+ *   `autoCheckin` 来自 `.state.json` 的 `checkin.auto`
  *   ——桥侧的开关**要重启桥才生效**，所以这里只能启动时注入一次。
  */
 export function bridgeEnv(overrides = {}) {
@@ -843,7 +846,8 @@ export function bridgeEnv(overrides = {}) {
     ...(process.platform === 'win32' || env.WORKBUDDY_CREDENTIAL_STORE
       ? { WORKBUDDY_CREDENTIAL_STORE: config.workbuddy.credentialStore }
       : {}),
-    WORKBUDDY_CREDENTIAL_DIR: config.workbuddy.credentialDir,
+    WORKBUDDY_CREDENTIAL_DIR: overrides.credentialDir || config.workbuddy.credentialDir,
+    ...(overrides.scopedAccounts ? { WORKBUDDY_BRIDGE_SCOPED_ACCOUNTS: '1' } : {}),
     WORKBUDDY_LOGIN_REGION: config.workbuddy.loginRegion,
     // 探测不到时不注入空值 —— 桥会用自己的同款探测重新定位，而不是把
     // 一个空串当成"显式指定的路径"。
