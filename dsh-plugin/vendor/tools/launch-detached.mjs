@@ -14,13 +14,40 @@
  * which is exactly a hidden console window, and detached:true detaches it.
  */
 import { spawn } from 'node:child_process';
-import { openSync } from 'node:fs';
+import { existsSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const outLog = join(ROOT, 'dashboard', 'server.log');
 const errLog = join(ROOT, 'dashboard', 'server.err.log');
+
+/**
+ * 后台服务固定用系统 Node，而不是会话注入的版本化 Node。
+ *
+ * 从 WorkBuddy 工具会话拉起时 process.execPath 会指向
+ * `~/.workbuddy/binaries/node/versions/<ver>/node.exe`，该进程挂在客户端会话
+ * 环境上；会话清理时会把控制台与它 spawn 的全部桥实例一并带走，且不留下
+ * 崩溃堆栈（现象：8790/8791/8792 同时连接拒绝，只剩托盘宿主存活）。
+ * 托盘宿主本身用的就是系统 Node，这里对齐同一口径。
+ *
+ * @returns {string} 稳定的 node.exe 路径
+ */
+function stableNodeExecutable() {
+  const exe = process.execPath;
+  const sessionScoped = /[\\/]\.workbuddy(-ai)?[\\/]binaries[\\/]node[\\/]/i.test(exe)
+    || /[\\/]WorkBuddy[A-Za-z-]*[\\/]versions[\\/]/i.test(exe);
+  if (!sessionScoped) return exe;
+  const candidates = [
+    process.env.ProgramFiles ? join(process.env.ProgramFiles, 'nodejs', 'node.exe') : '',
+    process.env['ProgramFiles(x86)'] ? join(process.env['ProgramFiles(x86)'], 'nodejs', 'node.exe') : '',
+    'C:\\Program Files\\nodejs\\node.exe',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return exe;
+}
 
 const outFd = openSync(outLog, 'a');
 const errFd = openSync(errLog, 'a');
@@ -33,7 +60,8 @@ const errFd = openSync(errLog, 'a');
 const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
 delete cleanEnv.NODE_OPTIONS;
 
-const child = spawn(process.execPath, [join(ROOT, 'dashboard', 'server.mjs')], {
+const nodeExe = stableNodeExecutable();
+const child = spawn(nodeExe, [join(ROOT, 'dashboard', 'server.mjs')], {
   cwd: ROOT,
   detached: true,
   windowsHide: true,
@@ -48,4 +76,4 @@ child.on('error', (err) => {
   process.exitCode = 1;
 });
 child.unref();
-process.stdout.write(`[launch] console started, pid=${child.pid}\n`);
+process.stdout.write(`[launch] console started, pid=${child.pid}, node=${nodeExe}\n`);

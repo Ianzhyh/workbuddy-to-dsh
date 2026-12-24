@@ -161,6 +161,29 @@ function readBridgeRegistry({ persist = false } = {}) {
   }
   return reg;
 }
+
+/**
+ * 桥1 专属的插件凭据目录（与 DSH 插件 / 桥2 的 `active.json` 指针隔离）。
+ *
+ * 桥1 与插件、控制台共用 `WORKBUDDY_DATA_DIR`（全局账本、limit-history 必须同源），
+ * 但 `credentials/active.json` 是「当前活动账号」的单一指针：插件切到国际版账号后，
+ * 桥1 在 `effectiveSource()==='plugin'` 下会读同一份指针，绕过显式钉住的国内版
+ * `WORKBUDDY_AUTH_FILE`，造成「authFile 显示国内版、实际跑国际版」的串号与
+ * 国际版模型目录不含某些模型（如 space-bunny）而产生的 404。
+ * 桥2+ 已有独立 dataDir，这里给原生桥1 补上同样的凭据隔离。
+ */
+function primaryCredentialDir() {
+  try {
+    const first = readBridgeRegistry().instances.find((x) => x.id === 1);
+    if (first?.dataDir && normalizePath(first.dataDir) !== normalizePath(String(config.paths.data || ''))) {
+      return join(first.dataDir, 'credentials');
+    }
+  } catch { /* 注册表读不到：用下面的独立目录 */ }
+  const local = process.env.LOCALAPPDATA;
+  const legacy = local ? join(local, 'Workbuddy-to-API-bridges', 'bridge-1', 'credentials') : '';
+  if (legacy && existsSync(legacy)) return legacy;
+  return join(String(config.paths.data || ''), 'bridges', 'bridge-1', 'credentials');
+}
 import { readAutostartAsync, setAutostart } from '../lib/autostart.mjs';
 import { previewSelfUpdate, runSelfRollback, runSelfUpdate, selfUpdateCapability } from '../lib/self-update.mjs';
 
@@ -599,11 +622,20 @@ function startBridge(opts = {}) {
   const logOffset = existsSync(logPath) ? statSync(logPath).size : 0;
   const logFd = openSync(logPath, 'a');
   const poolCfg = effectivePoolConfig();
+  /*
+   * 多桥模式下桥1 也启用 `BRIDGE_SCOPED_ACCOUNTS`：
+   * 桥1 的凭据已隔离到 bridge-1/credentials，若仍按默认单桥语义扫整个桌面登录
+   * 目录，用户在「账号管理」退出的国际版（已迁到桥2）会借桌面残留的
+   * `workbuddy-desktop-ai.info` 重新出现在签到/账号列表里。单桥模式保持上游默认。
+   */
+  const multiBridgeMode = readBridgeRegistry({ persist: false }).instances.length > 1;
   const child = spawn(process.execPath, [script], {
     cwd: config.paths.root,
     // 自动签到的开关随启动注入一次 —— 桥侧读 env，改了要重启桥才生效
     env: bridgeEnv({
       authFile: pinnedAuth,
+      credentialDir: primaryCredentialDir(),
+      scopedAccounts: multiBridgeMode,
       autoCheckin: readCheckinState().auto,
       followAuthFile,
       followUid,
@@ -1002,23 +1034,88 @@ function authFileMatches(healthBody, expected) {
  *
  * 桥的 `rateLimit` 是**进程内**表：切号之后上一个账号的记录立刻查不到。
  * 而用户要的是"不管我现在是什么账号，都能看到别的号是不是用完了"。
- * 落盘文件与插件**同一个**：`<数据目录>/limit-history.json`。
+ * 单桥时落盘文件与插件**同一个**：`<数据目录>/limit-history.json`。
+ *
+ * 多桥时**按实例分桶**：桥2+ 写各自 `dataDir/limit-history.json`（与它们的
+ * `rate-state.json` / `usage.jsonl` 同源），桥1 仍写全局文件（与 dsh 插件同源）。
+ * 否则桥2 国际版触顶的条目会串进桥1 国内版的「用量上限」卡片 —— 实测
+ * `cc8232a0 / deepseek-v4.1-flash` 就是这么漏到桥1 的。
  */
 const LIMIT_HISTORY_FILE = join(config.paths.data, 'limit-history.json');
 
 /**
- * 进程内缓存：15 秒内复用上一次的结论。
+ * 当前请求所属桥的用量上限历史文件。
+ * 用请求级 `bridgeScope`（`x-wb-bridge-id` / 注册表 activeId）解析，并发请求互不串桶。
+ */
+function limitHistoryFileForScope() {
+  const scope = bridgeScope.getStore();
+  if (scope && Number.isInteger(scope.id) && scope.id !== 1) {
+    try {
+      const reg = readBridgeRegistry({ persist: false });
+      const inst = reg.instances.find((x) => Number(x.id) === Number(scope.id));
+      if (inst?.dataDir) return join(inst.dataDir, 'limit-history.json');
+    } catch { /* 注册表读不到：退回全局文件 */ }
+    if (scope.port && scope.port !== Number(realBridgeConfig.port)) {
+      return join(String(config.paths.data || ''), 'bridges', `bridge-${scope.port}`, 'limit-history.json');
+    }
+  }
+  return LIMIT_HISTORY_FILE;
+}
+
+/**
+ * 一次性迁移：把旧版共用全局 `limit-history.json` 里属于桥2+ 的条目
+ * **搬到该实例自己的历史文件**（不是删除、不是隐藏），随后只留桥1 的账号记录。
+ * 只在首次读取桥1 历史时执行一次，幂等。
+ */
+let limitHistoryMigrated = false;
+function migrateGlobalLimitHistory() {
+  if (limitHistoryMigrated) return;
+  limitHistoryMigrated = true;
+  try {
+    const reg = readBridgeRegistry({ persist: false });
+    const others = reg.instances.filter((x) => Number(x.id) !== 1 && x.dataDir);
+    if (!others.length || !existsSync(LIMIT_HISTORY_FILE)) return;
+    const owners = new Map();
+    for (const inst of others) {
+      try {
+        const active = JSON.parse(readFileSync(join(inst.dataDir, 'credentials', 'active.json'), 'utf8'));
+        if (active?.uid) owners.set(String(active.uid), inst.dataDir);
+      } catch { /* 没有活动凭据的桥不影响其它桥 */ }
+    }
+    if (!owners.size) return;
+    const map = readLimitHistoryFile(LIMIT_HISTORY_FILE, Date.now());
+    if (!map.size) return;
+    let moved = false;
+    for (const [key, it] of [...map]) {
+      const dir = owners.get(String(it?.uid || ''));
+      if (!dir) continue;
+      const target = join(dir, 'limit-history.json');
+      const targetMap = readLimitHistoryFile(target, Date.now());
+      targetMap.set(key, it);
+      writeLimitHistoryFile(target, targetMap);
+      map.delete(key);
+      moved = true;
+    }
+    if (moved) writeLimitHistoryFile(LIMIT_HISTORY_FILE, map);
+  } catch { /* 迁移失败不阻断页面 */ }
+}
+
+/**
+ * 进程内缓存：15 秒内复用上一次的结论，**按历史文件分桶**。
  *
  * 面板与控制台都按 15 秒轮询这张表，而每次计算要读一次落盘文件 + 可能读一次
  * 失败账本（`/v1/requests`）。桥的 `rateLimit` 本身是内存表、读它不打上游，
  * 但落盘文件每次重读纯属浪费。TTL 与轮询间隔同级，不会让用户看到陈旧结论
- * （`?refresh=1` 可强制绕过）。
+ * （`?refresh=1` 可强制绕过）。以历史文件为 key，切桥（activeId 变化）时
+ * 不会把上一座桥的结论端给另一座桥。
  */
-let limitsCache = { at: 0, body: null };
+const limitsCache = new Map(); // historyFile → { at, body }
 const LIMITS_TTL_MS = 15_000;
 
 async function limitsSnapshot({ force = false } = {}) {
-  if (!force && limitsCache.body && Date.now() - limitsCache.at < LIMITS_TTL_MS) return limitsCache.body;
+  const historyFile = limitHistoryFileForScope();
+  const cached = limitsCache.get(historyFile);
+  if (!force && cached && Date.now() - cached.at < LIMITS_TTL_MS) return cached.body;
   const at = new Date().toISOString();
   const nowMs = Date.now();
 
@@ -1028,7 +1125,7 @@ async function limitsSnapshot({ force = false } = {}) {
     const body = {
       ok: false, limiting: [], accounts: [], at, error: '本地桥未运行，读不到用量上限',
     };
-    limitsCache = { at: Date.now(), body };
+    limitsCache.set(historyFile, { at: Date.now(), body });
     return body;
   }
   const uid = String(health.body?.auth?.userId || health.body?.auth?.uid || '');
@@ -1058,7 +1155,8 @@ async function limitsSnapshot({ force = false } = {}) {
   };
 
   /* ② 读盘 + 合并（读-改-写：两个进程都会写这份文件） */
-  const history = readLimitHistoryFile(LIMIT_HISTORY_FILE, nowMs);
+  if (historyFile === LIMIT_HISTORY_FILE) migrateGlobalLimitHistory();
+  const history = readLimitHistoryFile(historyFile, nowMs);
   const merged = mergeLimitHistory(history, items, { at, nowMs, labelOf });
   let dirty = merged.changed || expiredNow > 0;
 
@@ -1076,7 +1174,7 @@ async function limitsSnapshot({ force = false } = {}) {
     if (filled.changed) dirty = true;
   }
 
-  if (dirty) writeLimitHistoryFile(LIMIT_HISTORY_FILE, history);
+  if (dirty) writeLimitHistoryFile(historyFile, history);
 
   const body = {
     ok: true,
@@ -1092,7 +1190,7 @@ async function limitsSnapshot({ force = false } = {}) {
     /** 这份列表覆盖了几个账号 */
     accountCount: listedHistory.accountCount,
   };
-  limitsCache = { at: Date.now(), body };
+  limitsCache.set(historyFile, { at: Date.now(), body });
   return body;
 }
 
