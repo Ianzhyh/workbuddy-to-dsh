@@ -17,6 +17,21 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.30.1] - 2026-12-27
+
+### Fixed
+
+- **对话导入在 DSH 0.4 续聊后重载报「历史加载失败」**：
+  - 根因：DSH 0.4 会话格式要求「只要日志出现 `system/message`，首个 surface 节点必须是 `system/message`」；导入事件流原本从 `user/message` 开始，续聊时 Agent 追加的真实系统提示词落在历史之后，重新载入报 `system/message requires a protected first surface head`。
+  - 导入器在首轮 step 内、第一条消息前写一个空 `system/message` 占位头（`source: { kind: 'system-prompt' }`，照官方 `dsh-deepseek-chat-import` 的做法），续聊时由真实系统提示词替换该头节点；本地生命周期自检与导入回归测试同步钉住。
+  - 说明：旧版本已导入、已在 DSH 0.4 续聊过并出现该报错的会话不会自动改写，需在导入页勾选「覆盖」重新导入（旧文件会先备份）。
+- **每轮积分在 DSH 0.4 的多请求回合退化成估算**：
+  - 0.4 的 `ChatSnapshot` 不再提供 `legacy.turnTimings`，改为从 `timeline.turns` 的 `TurnLocation.start/end` 取回合时间窗（并兼容 `turn` 传 `TurnLocation` 对象），工具调用等一轮多次请求可继续按 tokens 与本地账本精确核对合计。
+
+### Tests
+
+- 新增导入系统头回归与 panel-render 的 DSH 0.4 形状用例；`npm run release:check` 全绿。
+
 ## [1.30.0] - 2026-12-27
 
 ### Added
