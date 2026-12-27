@@ -618,3 +618,12 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - 客户端槽位：设置页 WorkBuddy 分区与图标、右侧栏 WorkBuddy 页（模型/签到/账号/用量）、对话头部积分胶囊（未登录时让位给「连接 WorkBuddy」）、hero 登录入口、turnTail 每轮积分均正常渲染，无 console/page 错误。
   - 运行时与诊断：真实桌面 0.4 插件桥进程使用 DSH 自带 `node.exe`（不再占用宿主 exe），`readDshStatus()` 显示 runtime `E:\harness\resources\runtime`、packedVersion `0.4.0-rc.1`、10 bundles 全部 installed、`bundlesOk:true`；真实 profile 插件以 junction 指向仓库，`plugin-update` 识别为 `source` 模式。
 - **环境说明**：`node dsh-plugin/tests/panel-render.mjs` 主场景（含新增 0.4 用例）通过；后续场景因本机系统进程 `AcPowerNotification.exe` 占用固定测试端口 8872 无法监听（环境冲突，与本改动无关）。
+
+## 22. v1.30.1 发布与线上验证记录（2026-12-27 追加）
+
+- 版本：`1.30.1`（5 处版本号 + CHANGELOG `[1.30.1] - 2026-12-27`）；提交：`f364b86`（导入系统头）、`3092a9b`（每轮积分时间窗）、`e6ceef7`（release）。
+- 门禁：`npm run release:check` 全绿（vendor:check / check:pack / check:types / lint / test:lib / test:bridge / test:plugin 498 pass / 1 skip / 0 fail / verify:standalone / verify:github / release:drill）。
+- 打包：`npm run pack:plugin` → `dsh-plugin/dsh-plugin-workbuddy-1.30.1.tgz`（1,768,378 字节，119 个文件），sidecar sha256 `2ca83cb11ae4fb575aa70a2f0ff2e4c14603374b54415a9f6e646ec5132ed28d`。
+- 发布：推送 `main`（1b822bc..e6ceef7）与 tag `v1.30.1`；GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.30.1
+- 线上验证：`npm run verify:release` 通过——线上产物与本地逐字节一致、sidecar 与 tgz SHA256 一致、包内 119 项文件、17 项关键文件齐全、14 项逐文件比对通过。
+- 回复：已在 Discussion #50 回帖说明 v1.30.0 只是阻断项适配、本轮全适配审计发现并修复的两处问题、已验证项与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20798680
