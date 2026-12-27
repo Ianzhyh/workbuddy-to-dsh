@@ -2061,6 +2061,49 @@ try {
       } : null;
       multiRoot.unmount(); multiHost.remove();
 
+      /*
+       * DSH 0.4：ChatSnapshot 不再带 legacy.turnTimings，回合起止时间在
+       * timeline.turns 的 TurnLocation 上（start/end.time 为毫秒），且 turnTail
+       * 传入的 turn 是 TurnLocation 对象而不是数字。缺时间窗会把 10 分钟内
+       * 其它轮请求也加进来，多请求回合就无法精确对账。
+       */
+      const v4Snapshot = {
+        timeline: {
+          turnOrder: [4],
+          turns: new Map([[4, { turn: 4, start: { time: now - 20000 }, end: { time: now - 1000 } }]]),
+        },
+        locations: { getTurn: (t) => (String(t) === '4' ? ['turn-node-4'] : []) },
+        nodes: {
+          get: (k) => (k === 'turn-node-4' ? {
+            kind: 'turn-tail',
+            data: { tokenUsage: { uncachedInputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 0, outputTokens: 30, routes: [{ model: 'stub-model' }] } },
+          } : undefined),
+        },
+      };
+      window.__setRoute('/workbuddy/requests', {
+        ok: true,
+        requests: [
+          { t: now - 3000, model: 'stub-model', ok: true, credit: 0.03, ms: 800, promptTokens: 60, completionTokens: 15 },
+          { t: now - 5000, model: 'stub-model', ok: true, credit: 0.02, ms: 700, promptTokens: 60, completionTokens: 15 },
+          { t: now - 595000, model: 'stub-model', ok: true, credit: 0.07, ms: 700, promptTokens: 60, completionTokens: 15 },
+        ],
+      });
+      const v4Host = document.createElement('div');
+      v4Host.setAttribute('data-turn-tail', '4');
+      document.body.appendChild(v4Host);
+      const v4Root = ReactDOM.createRoot(v4Host);
+      v4Root.render(React.createElement(window.__module.ChatTurnCost, {
+        turn: { turn: 4 }, seq: 4, useChat: (selector) => selector(v4Snapshot),
+      }));
+      await new Promise((r) => setTimeout(r, 900));
+      const v4El = v4Host.querySelector('[data-workbuddy-turn-cost]');
+      const v4 = v4El ? {
+        text: v4El.textContent,
+        title: v4El.getAttribute('title') || '',
+        exact: v4El.getAttribute('data-exact'),
+      } : null;
+      v4Root.unmount(); v4Host.remove();
+
       // 同一回合，但会话已经推进到第 2 轮：旧 tail 不能再显示"本轮"。
       const staleSnapshot = { ...snapshot, timeline: { turnOrder: [1, 2] } };
       const staleHost = document.createElement('div');
@@ -2155,7 +2198,7 @@ try {
 
       window.__setRoute('/workbuddy/status', origStatus);
       window.__setRoute('/workbuddy/requests', origRequests);
-      return { login: waiting ? 'ok' : 'no-link', loginType, cancelled, cancelCalls, exact, multi, staleText, fallback, oldStaleBefore, oldStaleAfter, costReadFailed, costNotFound, costFree };
+      return { login: waiting ? 'ok' : 'no-link', loginType, cancelled, cancelCalls, exact, multi, v4, staleText, fallback, oldStaleBefore, oldStaleAfter, costReadFailed, costNotFound, costFree };
     })()`);
     if (chatBits.login !== 'ok') problems.push('空会话「连接 WorkBuddy」没有进入等待授权/没给授权链接');
     if (chatBits.login === 'ok' && chatBits.loginType !== 'button') {
@@ -2176,6 +2219,11 @@ try {
       if (!/0\.05/.test(chatBits.multi.text)) problems.push(`多请求回合没有取账本合计：${chatBits.multi.text}`);
       if (chatBits.multi.exact !== '1') problems.push('多请求回合没有标记为账本核对结果');
       if (!/2 次请求/.test(chatBits.multi.title)) problems.push(`多请求回合 title 没说明请求数：${chatBits.multi.title}`);
+    }
+    if (!chatBits.v4) problems.push('DSH 0.4（无 legacy.turnTimings、TurnLocation 作 turn）每轮积分没有渲染');
+    else {
+      if (!/0\.05/.test(chatBits.v4.text)) problems.push(`DSH 0.4 回合时间窗没生效（多请求合计不对）：${chatBits.v4.text}`);
+      if (chatBits.v4.exact !== '1') problems.push('DSH 0.4 多请求回合没有标记为账本核对结果');
     }
     if (chatBits.staleText) problems.push(`非最后一轮仍在显示每轮积分：${chatBits.staleText}`);
     if (!chatBits.fallback) problems.push('旧宿主（没有 useChat）下每轮积分不显示');

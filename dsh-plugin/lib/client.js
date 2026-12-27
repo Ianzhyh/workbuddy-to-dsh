@@ -12119,10 +12119,25 @@ const probeOne = async (id) => {
       });
       const isLast = canAskHost ? tailNode !== null : true;
       const turnUsage = tailNode && tailNode !== LAST_TURN_ONLY ? (tailNode.data?.tokenUsage || null) : null;
-      const timing = selectChat((snapshot) => {
+      /*
+       * 回合起止时间（给账本对账的时间窗用）：
+       *   - 旧宿主：legacy.turnTimings（ISO 字符串）；
+       *   - DSH 0.4：ChatSnapshot 不再带 legacy.turnTimings，改从 timeline.turns 的
+       *     TurnLocation 取（start/end 是 turn/start、turn/end 事件，time 为毫秒）。
+       *     缺了它 pickTurnCost 只能按「最近 10 分钟」兜底，多请求回合（工具调用）
+       *     的合计就对不上了。选择器返回原对象引用，避免每次快照都生成新对象。
+       */
+      const legacyTiming = selectChat((snapshot) => {
         if (!canAskHost) return null;
         try { return snapshot?.legacy?.turnTimings?.get?.(turnId) || null; } catch (e) { return null; }
       });
+      const turnLoc = selectChat((snapshot) => {
+        if (!canAskHost) return null;
+        try { return snapshot?.timeline?.turns?.get?.(turnId) || null; } catch (e) { return null; }
+      });
+      const timing = legacyTiming || (turnLoc && (turnLoc.start?.time || turnLoc.end?.time)
+        ? { startTime: turnLoc.start?.time, endTime: turnLoc.end?.time }
+        : null);
       // 对象每次 snapshot 更新可能是同一引用；用标量 key 做 effect 依赖更稳。
       // routes 也要进 key：多请求合计依赖它，晚到的 routes 必须触发重新匹配。
       const routeKey = turnUsage && Array.isArray(turnUsage.routes)
