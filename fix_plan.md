@@ -586,3 +586,8 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - 工具校验探针（DSH 0.4 `assertSupportedJsonSchema` + `projectToolSchema`）：11/11 通过。
   - 测试：`test:lib` 434/434、`test:plugin` 497 pass / 0 fail / 1 skipped、`test:bridge` 487/487；`vendor:check`、`check:pack`、`check:types`、`lint` 通过。
 - **发版**：版本 1.30.0（5 处版本号 + CHANGELOG + README tgz 名），`npm run release:check` 全绿后 `pack:plugin`、tag、`gh release create`、`verify:release`，并在 GitHub Discussions 回复。
+- **发布与线上验证（2026-12-27）**：
+  - 推送 `main`（4 个提交：b400582、98355d2、59cdd90、cc3d1e8）与 tag `v1.30.0`。
+  - GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.30.0 （附 `dsh-plugin-workbuddy-1.30.0.tgz` 1,767,550 字节与 `.sha256`）。
+  - `npm run verify:release` 全绿：产物与本地逐字节一致、sidecar SHA256 一致（f19a3e29aeb7f0e33184b9ee0f7bb4814f0947410662185f9f0752152f8f57c1）、包内 119 项文件、17 项关键文件与 14 项逐文件比对通过。
+  - 已在 Discussion #50（对于 DeepSeek Harness 0.4.0-rc.1 版本适配）回帖说明适配内容与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20795682
