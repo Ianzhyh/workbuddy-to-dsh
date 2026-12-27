@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { LOG_MAX_BYTES as BRIDGE_LOG_MAX_BYTES, rotateLogIfNeeded } from '../vendor/lib/log-rotate.mjs';
+import { resolveStableNode } from '../vendor/lib/node-runtime.mjs';
 
 /** 默认的桥脚本相对项目根的位置。 */
 export const BRIDGE_SCRIPT_REL = join('bridge', 'workbuddy-bridge.mjs');
@@ -464,7 +465,9 @@ export class BridgeSupervisor {
     /** 自动签到开关（undefined = 用桥自己的默认值）。 */
     this.autoCheckin = options.autoCheckin;
     this.autoStart = options.autoStart;
-    this.nodePath = options.nodePath || process.execPath;
+    // 不能用 process.execPath：在 DSH Desktop 里它是宿主 exe，detached 的桥会锁死它、
+    // 让桌面自更新装不进去。resolveStableNode 在 Electron 宿主下会换用真正的 Node。
+    this.nodePath = options.nodePath || resolveStableNode();
     this.env = options.env || {};
     this.onLog = options.onLog || (() => {});
 

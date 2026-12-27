@@ -7,7 +7,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=18",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
@@ -94,6 +94,7 @@
     "dsh-plugin/vendor/lib/failover.mjs",
     "dsh-plugin/vendor/lib/limits.mjs",
     "dsh-plugin/vendor/lib/log-rotate.mjs",
+    "dsh-plugin/vendor/lib/node-runtime.mjs",
     "dsh-plugin/scripts",
     "dsh-plugin/cordis.patch.yml",
     "dsh-plugin/README.md",

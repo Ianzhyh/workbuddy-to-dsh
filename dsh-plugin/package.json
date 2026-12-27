@@ -24,7 +24,7 @@
   ],
   "engines": {
     "node": ">=18",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "keywords": [
     "deepseek-harness",
@@ -35,7 +35,7 @@
     "llm-provider"
   ],
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.4"
+    "@deepseek-ai/cordis": ">=4.0.4 <5.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

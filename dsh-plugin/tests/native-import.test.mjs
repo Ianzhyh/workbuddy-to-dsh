@@ -241,6 +241,87 @@ test('工作区注册表不可用时回退 workspace.json：挂到已存在项�
   }
 });
 
+test('DSH 0.4 workspace 存储域 v3：按默认环境主目录挂载，新建时写 environments 表而不是 record.path', async () => {
+  const fx = fixture();
+  try {
+    fx.writeSession('s1', { cwd: 'E:\\Demo' });
+    const storeFile = join(fx.dshHome, 'storages', 'workspace.json');
+    mkdirSync(dirname(storeFile), { recursive: true });
+    writeFileSync(storeFile, JSON.stringify({
+      unit: { name: 'workspace', version: 3 },
+      global: { initialized: true, workspaceIds: ['w-existing'], archivedSessionIds: [], pinnedSessionIds: [] },
+      tables: {
+        workspaces: {
+          'w-existing': {
+            title: 'Demo', defaultEnvironmentId: 'env-existing', sessionIds: [], createdAt: 'x', updatedAt: 'x',
+          },
+        },
+        environments: {
+          'env-existing': {
+            resources: [{ kind: 'dir', path: 'E:\\Demo' }], createdAt: 'x', updatedAt: 'x',
+          },
+        },
+      },
+    }, null, 2));
+
+    const persistence = fakePersistence();
+    const { ctx } = fakeCtx({ persistence, workspace: false });
+    const res = await native.runNativeImportRequest(ctx, { keys: ['workbuddy:s1'] }, {
+      sources: fx.sources, sessionsDir: fx.sessionsDir, backupDir: fx.backupDir, dshHome: fx.dshHome,
+    });
+    assert.equal(res.imported, 1, JSON.stringify(res.items));
+    assert.equal(res.items[0].attached, true);
+    assert.equal(res.items[0].workspacePath, 'E:\\Demo');
+    const store = JSON.parse(readFileSync(storeFile, 'utf8'));
+    assert.deepEqual(store.tables.workspaces['w-existing'].sessionIds, ['session-s1']);
+    assert.deepEqual(store.global.workspaceIds, ['w-existing'], '命中已有环境主目录不应新建工作区');
+
+    /* 没有对应目录的 cwd → 新建 v3 工作区 + 环境记录，且不再写 v2 的 path 字段 */
+    fx.writeSession('s2', { cwd: 'D:\\其它 项目' });
+    const res2 = await native.runNativeImportRequest(ctx, { keys: ['workbuddy:s2'] }, {
+      sources: fx.sources, sessionsDir: fx.sessionsDir, backupDir: fx.backupDir, dshHome: fx.dshHome,
+    });
+    assert.equal(res2.imported, 1, JSON.stringify(res2.items));
+    assert.equal(res2.items[0].attached, true);
+    const store2 = JSON.parse(readFileSync(storeFile, 'utf8'));
+    const createdId = store2.global.workspaceIds.find((id) => id !== 'w-existing');
+    assert.ok(createdId, '应把新建工作区登记进 global.workspaceIds');
+    const created = store2.tables.workspaces[createdId];
+    assert.equal('path' in created, false, 'v3 工作区记录不应再带 path');
+    assert.ok(created.defaultEnvironmentId, '应指向默认环境');
+    const env = store2.tables.environments[created.defaultEnvironmentId];
+    assert.ok(env, '应写入 environments 表');
+    assert.deepEqual(env.resources[0], { kind: 'dir', path: 'D:\\其它 项目' });
+    assert.deepEqual(created.sessionIds, ['session-s2']);
+
+    /* 0.4 单归属：会话已记在另一个工作区名下时，不能再写进第二个工作区 */
+    fx.writeSession('s3', { cwd: 'E:\\Demo' });
+    const pre = JSON.parse(readFileSync(storeFile, 'utf8'));
+    pre.tables.environments['env-other'] = {
+      resources: [{ kind: 'dir', path: 'D:\\Other' }], createdAt: 'x', updatedAt: 'x',
+    };
+    pre.tables.workspaces['w-other'] = {
+      title: 'Other', defaultEnvironmentId: 'env-other', sessionIds: ['session-s3'], createdAt: 'x', updatedAt: 'x',
+    };
+    pre.global.workspaceIds.push('w-other');
+    writeFileSync(storeFile, JSON.stringify(pre, null, 2));
+    const res3 = await native.runNativeImportRequest(ctx, { keys: ['workbuddy:s3'] }, {
+      sources: fx.sources, sessionsDir: fx.sessionsDir, backupDir: fx.backupDir, dshHome: fx.dshHome,
+    });
+    assert.equal(res3.imported, 1, JSON.stringify(res3.items));
+    assert.equal(res3.items[0].attached, true);
+    assert.equal(res3.items[0].workspacePath, 'D:\\Other');
+    const after = JSON.parse(readFileSync(storeFile, 'utf8'));
+    const owners = Object.entries(after.tables.workspaces)
+      .filter(([, w]) => Array.isArray(w.sessionIds) && w.sessionIds.includes('session-s3'))
+      .map(([id]) => id);
+    assert.deepEqual(owners, ['w-other'], '同一会话只能属于一个工作区，不得双写');
+    assert.equal(after.tables.workspaces['w-existing'].sessionIds.includes('session-s3'), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test('没有 sessionPersistence 服务时回退手写 zstd 文件（旧宿主/CLI 行为）', async () => {
   const fx = fixture();
   try {

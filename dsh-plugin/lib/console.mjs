@@ -16,6 +16,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, closeSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { resolveStableNode } from '../vendor/lib/node-runtime.mjs';
 
 /**
  * 用来确认端口上**是我们自己的控制台**的标记。
@@ -150,7 +151,8 @@ export class ConsoleSupervisor {
     this.port = options.port || 8792;
     this.autoStart = options.autoStart !== false;
     this.idleExitMs = Number(options.idleExitMs) > 0 ? Number(options.idleExitMs) : 0;
-    this.nodePath = options.nodePath || process.execPath;
+    // 同 BridgeSupervisor：Electron 宿主下换真 Node，避免常驻控制台锁死 DSH 的 exe。
+    this.nodePath = options.nodePath || resolveStableNode();
     this.env = options.env || {};
     this.onLog = options.onLog || (() => {});
     /** 只有「本进程亲手拉起的」控制台才由我们停；别人起的（双击 启动.cmd）不动。 */
@@ -358,9 +360,10 @@ export class ConsoleSupervisor {
       return { ok: false, error: 'tray launcher not found' };
     }
     try {
-      const cleanEnv = { ...process.env, ...(process.versions?.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+      const nodeExe = resolveStableNode();
+      const cleanEnv = { ...process.env, ...(process.versions?.electron && nodeExe === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
       delete cleanEnv.NODE_OPTIONS;
-      const child = spawn(process.execPath, [launcher], {
+      const child = spawn(nodeExe, [launcher], {
         cwd: this.projectRoot,
         detached: true,
         windowsHide: true,
