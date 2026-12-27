@@ -8551,3 +8551,48 @@ test('冷目录负缓存：上游目录持续失败时，连发请求不重复�
     await new Promise((r) => upstream.close(r));
   }
 });
+
+test('桥：仅含 tool-addition / tool-removal 内容块时也必须转为 text（不得被早退跳过）', { timeout: 60_000 }, async () => {
+  const stub = await startStubUpstream(['parts-model']);
+  const bridge = await startBridge(
+    { CODEBUDDY_ENDPOINT: stub.base, WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1' },
+    { auth: READABLE_FAKE_AUTH },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'parts-model',
+        stream: false,
+        messages: [
+          { role: 'system', content: 'You are a helpful assistant.' },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'hello' },
+              { type: 'tool-addition', toolName: 'search_web' },
+              { type: 'tool-removal', toolName: 'old_tool' },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    assert.equal(stub.seen.length, 1);
+    const sent = JSON.parse(stub.seen[0].body);
+    const userMsg = sent.messages.find((m) => m.role === 'user');
+    assert.ok(Array.isArray(userMsg.content), 'content 仍应为 parts 数组');
+    assert.deepEqual(userMsg.content, [
+      { type: 'text', text: 'hello' },
+      { type: 'text', text: '[tool added: search_web]' },
+      { type: 'text', text: '[tool removed: old_tool]' },
+    ]);
+  } finally {
+    await bridge.stop();
+    try { await stub.close(); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});

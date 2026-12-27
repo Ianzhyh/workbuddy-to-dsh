@@ -6973,6 +6973,7 @@ function normalizePayload(payload) {
   let rewritten = 0;
   let auditFixedSystem = 0;
   let auditFixedAssistant = 0;
+  let sanitizedParts = 0;
   const repairedMessages = repaired.messages;
   const sanitized = new Array(repairedMessages.length);
   for (let i = 0; i < repairedMessages.length; i += 1) {
@@ -7004,6 +7005,47 @@ function normalizePayload(payload) {
         else auditFixedAssistant += 1;
       }
     }
+    // DSH injects developer/system messages with tool-addition / tool-removal content
+    // blocks when tools hot-register/unregister. Upstream rejects any content part type
+    // other than text/image (e.g. 11133 / 11101 unsupported content type: tool-addition),
+    // which would otherwise poison the session history permanently. Convert them to text.
+    const liveContent = copy ? copy.content : m.content;
+    if (Array.isArray(liveContent)) {
+      let partsChanged = false;
+      const nextParts = [];
+      for (const part of liveContent) {
+        if (typeof part === 'string') {
+          nextParts.push({ type: 'text', text: part });
+          partsChanged = true;
+          continue;
+        }
+        if (!part || typeof part !== 'object') {
+          nextParts.push({ type: 'text', text: String(part ?? '') });
+          partsChanged = true;
+          continue;
+        }
+        if (part.type === 'text' || part.type === 'image_url' || part.type === 'image' || part.type === 'input_image') {
+          nextParts.push(part);
+          continue;
+        }
+        partsChanged = true;
+        if (part.type === 'tool-addition') {
+          nextParts.push({ type: 'text', text: `[tool added: ${part.toolName || 'unknown'}]` });
+        } else if (part.type === 'tool-removal') {
+          nextParts.push({ type: 'text', text: `[tool removed: ${part.toolName || 'unknown'}]` });
+        } else if (typeof part.text === 'string') {
+          nextParts.push({ type: 'text', text: part.text });
+        } else {
+          let desc = '';
+          try { desc = JSON.stringify(part); } catch { desc = String(part.type || 'part'); }
+          nextParts.push({ type: 'text', text: `[${part.type || 'part'}] ${desc.slice(0, 500)}` });
+        }
+      }
+      if (partsChanged) {
+        sanitizedParts += 1;
+        ensure().content = nextParts;
+      }
+    }
     sanitized[i] = copy || m;
   }
   if (strippedReasoning) {
@@ -7020,9 +7062,10 @@ function normalizePayload(payload) {
   if (rewritten) log(`normalize: rewrote ${rewritten} developer message(s) -> system`);
   if (auditFixedSystem) log(`normalize: rewrote ${auditFixedSystem} audit-template system message(s)`);
   if (auditFixedAssistant) log(`normalize: rewrote ${auditFixedAssistant} audit-template assistant message(s)`);
+  if (sanitizedParts) log(`normalize: normalized unsupported content parts in ${sanitizedParts} message(s)`);
   if (prepended) log('normalize: prepended a system message (upstream requires one first)');
   if (!rewritten && !prepended && !auditFixedSystem && !auditFixedAssistant
-    && !repaired.changed && !strippedReasoning) return next;
+    && !repaired.changed && !strippedReasoning && !sanitizedParts) return next;
   return { ...next, messages: sanitized };
 }
 
