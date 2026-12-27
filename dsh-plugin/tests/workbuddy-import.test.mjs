@@ -188,6 +188,38 @@ test('toDshEvents：seq 从 0 连续、turn/step 成对、首事件是 session',
   assert.equal(types['session/title'], 1);
 });
 
+test('toDshEvents：首轮写受保护的 system/message 头（surface 第 0 位），导入后继续对话不再被判损坏', () => {
+  const msgs = [
+    { kind: 'user', text: '第一问', time: 1000 },
+    { kind: 'assistant', text: '第一答', time: 2000 },
+    { kind: 'user', text: '第二问', time: 3000 },
+    { kind: 'assistant', text: '第二答', time: 4000 },
+  ];
+  const events = mod.toDshEvents({ title: 'T', msgs }, 'session-head', 1000);
+  const list = events.slice(1);
+  assert.deepEqual(
+    list.slice(0, 4).map((e) => e.type),
+    ['turn/start', 'step/start', 'system/message', 'user/message'],
+    '系统头必须在首轮 step 内、第一条 user/message 之前',
+  );
+  const heads = list.filter((e) => e.type === 'system/message');
+  assert.equal(heads.length, 1, '只写一个系统头占位');
+  const head = heads[0];
+  assert.equal(head.surfaceOp, 'append');
+  assert.equal(head.data.turn, 1);
+  assert.equal(head.data.step, 1);
+  assert.equal(head.data.message.role, 'system');
+  assert.ok(head.data.message.id, '系统消息必须有非空 id');
+  assert.deepEqual(head.data.message.source, { kind: 'system-prompt' });
+  assert.deepEqual(head.data.message.content, [], '占位头不带内容');
+  const firstSurface = list.find((e) => e.surfaceOp !== undefined);
+  assert.equal(firstSurface, head, '首个 surface 节点必须是 system/message（DSH v4 受保护系统头）');
+  assert.equal(list.find((e) => e.type === 'user/message').surfaceOp, 'append');
+
+  const empty = mod.toDshEvents({ title: '', msgs: [] }, 'session-empty', 1);
+  assert.equal(empty.some((e) => e.type === 'system/message'), false, '空会话不写系统头');
+});
+
 test('toDshEvents：两条用户消息开两个 turn', () => {
   const msgs = [
     { kind: 'user', text: 'Q1', time: 1000 },

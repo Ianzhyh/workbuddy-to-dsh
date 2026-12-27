@@ -191,16 +191,19 @@ npm run import:workbuddy -- --help
 {"type":"session","version":4,"id":"session-…","createdAt":…,"cwd":"E:\\Demo","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}
 {"type":"turn/start","seq":0,"time":…,"data":{"turn":1}}
 {"type":"step/start","seq":1,"time":…,"data":{"turn":1,"step":1}}
-{"type":"user/message","seq":2,"time":…,"data":{"id":"…","role":"user","source":{"kind":"user",…},"content":[{"type":"text","text":"…"}]},"surfaceOp":"append"}
-{"type":"assistant/message","seq":3,"time":…,"data":{"turn":1,"step":1,"stream":[],"message":{"id":"…","role":"assistant","source":{"kind":"model","provider":"workbuddy","model":"workbuddy-imported"},"content":[{"type":"text","text":"…"},{"type":"tool-call","id":"c1","name":"tool","arguments":"{}"}]}},"surfaceOp":"append"}
-{"type":"tool/call","seq":4,"time":…,"data":{"turn":1,"step":1,"callId":"c1","name":"tool","arguments":"{}"}}
-{"type":"tool/result","seq":5,"time":…,"data":{"turn":1,"step":1,"message":{"id":"…","role":"tool","source":{"kind":"tool","callId":"c1"},"toolCallId":"c1","isError":false,"content":[{"type":"text","text":"…"}]}},"surfaceOp":"append","sourceEventSeqs":[4]}
-{"type":"step/end","seq":6,"time":…,"data":{"turn":1,"step":1}}
-{"type":"turn/end","seq":7,"time":…,"data":{"turn":1,"reason":{"kind":"completed"}}}
-{"type":"session/title","seq":8,"time":…,"data":{"title":"…","messageSeqs":[2],"source":{"kind":"fallback"}}}
+{"type":"system/message","seq":2,"time":…,"data":{"turn":1,"step":1,"message":{"id":"import-…-system-head","role":"system","source":{"kind":"system-prompt"},"content":[]}},"surfaceOp":"append"}
+{"type":"user/message","seq":3,"time":…,"data":{"id":"…","role":"user","source":{"kind":"user",…},"content":[{"type":"text","text":"…"}]},"surfaceOp":"append"}
+{"type":"assistant/message","seq":4,"time":…,"data":{"turn":1,"step":1,"stream":[],"message":{"id":"…","role":"assistant","source":{"kind":"model","provider":"workbuddy","model":"workbuddy-imported"},"content":[{"type":"text","text":"…"},{"type":"tool-call","id":"c1","name":"tool","arguments":"{}"}]}},"surfaceOp":"append"}
+{"type":"tool/call","seq":5,"time":…,"data":{"turn":1,"step":1,"callId":"c1","name":"tool","arguments":"{}"}}
+{"type":"tool/result","seq":6,"time":…,"data":{"turn":1,"step":1,"message":{"id":"…","role":"tool","source":{"kind":"tool","callId":"c1"},"toolCallId":"c1","isError":false,"content":[{"type":"text","text":"…"}]}},"surfaceOp":"append","sourceEventSeqs":[5]}
+{"type":"step/end","seq":7,"time":…,"data":{"turn":1,"step":1}}
+{"type":"turn/end","seq":8,"time":…,"data":{"turn":1,"reason":{"kind":"completed"}}}
+{"type":"session/title","seq":9,"time":…,"data":{"title":"…","messageSeqs":[3],"source":{"kind":"fallback"}}}
 ```
 
 这是**导入器产出的示例布局**，不是对所有原生会话可接受写法的穷举。空 `stream: []` 表示没有可重放的模型增量流，历史正文仍保存在 `message.content`，不是一个已结束的真实 provider 流。
+
+**受保护的系统头（2026-12-27，DSH 0.4）**：首轮 step 内、第一条 `user/message` 之前必须写一个空 `system/message` 占住 surface 第 0 位。DSH 0.4 的会话格式校验规定：只要日志后续出现 `system/message`，首个 surface 节点必须是 `system/message`；导入历史从 `user/message` 开始，不占位时用户续聊后 DSH 追加的系统提示词会落在历史之后，重新载入报 `system/message requires a protected first surface head`（实测）。`source` 只写 `{kind:"system-prompt"}`（不带 `sections`），照官方 `dsh-deepseek-chat-import` 的做法：系统提示词投影把它视为需要重建，续聊时用真实系统提示词替换这个占位节点，而不是把提示词追加到历史之后。
 `assistant/message.source` 是历史归属标记，不注册 provider；导入器**不写**待生效的 `model/selection`，由继续对话时的当前模型选项决定实际路由。`provider: "workbuddy"` 是 dsh 路由名，与进程内缓存/对象上的桥服务名 `workbuddy-bridge` 不是同一字段层。
 `assistant/message` 内声明的每个 tool-call 都必须有同 step 的 `tool/call` 与 `tool/result`；旧实现在三处独立发射且没有把 tool-call 放进 assistant 正文，会被工具生命周期校验拒绝。独立 assistant 消息之间共享同 turn/step；工具结果之后的新回答另发一个 `assistant/message`。
 
@@ -298,6 +301,6 @@ step 计数，单轮会话能过，多轮会话原生读回直接报
 - Node.js 18/20 可使用桥与控制台其它功能；**对话导入的 zstd 日志读写需要 Node.js ≥ 22.15**（低版本仅导入时报可读错误，不再启动即崩）
 - 图片只保留 `[图片]` 占位 —— blob 存在 WorkBuddy 自己的 `blobs/` 里，没有一起搬
 - 盘点/解析仍是同步读全量源文件（首次约 10 秒，480 文件 / 1GB；第二次起命中 LRU 摘要缓存约 50ms），超大库的异步化/分片扫描尚未实现
-- 导入的会话在 dsh 里是**只读历史**：可以查看、可以 `@` 引用，但不建议在原会话上继续追加（会和导入时的 seq 冲突）
+- 导入的会话在 dsh 0.4 里可正常查看、`@` 引用并继续对话（首轮已写受保护系统头，续聊后重载不会损坏）；旧版本导入、已在 0.4 续聊过并报「历史加载失败」的会话不会自动改写，需在导入页勾选「覆盖」从原来源重新导入（旧文件会先备份）
 - 导入不写 `model/selection`；`assistant/message.source` 的 `workbuddy-imported` 只代表历史来源，不是当前注册的模型路由
 - 新导入器不自动改写旧版已落盘的坏日志；需先备份，再用修复后的 `--force` 从原来源重新导入，或在隔离副本上迁移并验证；不要直接把原始坏文件改名当作已修复

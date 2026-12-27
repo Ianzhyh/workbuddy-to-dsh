@@ -591,3 +591,30 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   - GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.30.0 （附 `dsh-plugin-workbuddy-1.30.0.tgz` 1,767,550 字节与 `.sha256`）。
   - `npm run verify:release` 全绿：产物与本地逐字节一致、sidecar SHA256 一致（f19a3e29aeb7f0e33184b9ee0f7bb4814f0947410662185f9f0752152f8f57c1）、包内 119 项文件、17 项关键文件与 14 项逐文件比对通过。
   - 已在 Discussion #50（对于 DeepSeek Harness 0.4.0-rc.1 版本适配）回帖说明适配内容与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20795682
+
+## 21. DSH 0.4.0-rc.1 全适配审计（2026-12-27 追加，v1.30.0 之后）
+
+- **背景**：v1.30.0 只修了阻断项（`engines.dsh`、Electron 宿主 Node 运行时、workspace v3、桥的 `tool-addition/removal` 内容块），不是全量适配。本轮按「导入 / 会话格式 / 适配器契约 / 工具与命令 / 路由 / 前端槽位 / 导入面板 / 网页搜索 / 模型显示与默认模型 / 图片附件 / 桥与控制台运行时」逐项在真实 DSH 0.4.0-rc.1 上核对。
+- **审计环境**：npm 安装的 `@deepseek-ai/dsh@0.4.0-rc.1`（`.tmp-dsh-040/inst-rc1`）以隔离 `DSH_HOME` + `USERPROFILE` 起 web host（`--profile web --no-open --port 0`），插件目录 junction 到仓库 `dsh-plugin`；假桥 `fake-bridge.mjs` 提供 `/health`、`/v1/models`、`/v1/chat/completions`（SSE，含工具调用与账本）、`/v1/messages`（搜索）、`/v1/auth/*` 等；headless Chrome 走真实 UI。真实桌面 DSH 0.4（`E:\harness`）只做只读状态核对。
+- **发现并修复 1：导入会话缺受保护系统头 → DSH 0.4 续聊后重载报损坏**
+  - 复现：导入的会话在 DSH 0.4 UI 续聊一轮（触发 `system/message` 追加）后，重启 host 打开该会话报 `历史加载失败：stored session "session-…" is corrupt: SessionFormatError: system/message requires a protected first surface head`。
+  - 根因：DSH 0.4 `dsh-session-format-v3-to-v4` 的 `foldSurface` / `assertReleasedV4Relationships` 规定「只要日志出现 `system/message`，首个 surface 节点必须是 `system/message`」；导入事件流首条 surface 事件是 `user/message`，Agent 续聊时把真实系统提示词作为 `system/message` 追加到历史之后 → 重载校验失败。0.3 时代导入文档已把「续聊」列为已知限制，0.4 起续聊是常规用法，必须修。
+  - 修复：`dsh-plugin/lib/import/events.mjs` 在首轮 `step/start` 之后、第一条 surface 事件之前写一个空 `system/message`（`message.role='system'`、`source:{kind:'system-prompt'}`、`content:[]`、`surfaceOp:'append'`），照官方 `dsh-deepseek-chat-import` 的 `LogBuilder` 做法：不带 `sections` 让 `dsh-system-prompt` 投影把占位头视为「需要重建」，续聊时用真实系统提示词**替换**头节点，而不是追加到历史后；`assertToolLifecycles` 增加同规则自检。
+  - 先红后绿：`dsh-plugin/tests/workbuddy-import.test.mjs` 新增「首轮写受保护 system/message 头」用例（首 surface 是 system/message、字段形状、只在 turn 1 写一次、空会话不写）；全量 `test:plugin` 498 pass / 1 skip / 0 fail。
+  - 真实 0.4 实证：隔离 host 导入 `session-dsh04resume` → UI 续聊「续聊第一句」→ 假桥收到的请求角色序列 `["system","user","assistant","user",…]`（系统提示词在首位，由 `replace startSeq=2 endSeq=2` 替换占位头）→ 重启 host 重开该会话，导入问答与续聊问答全部正常显示，无 `历史加载失败`。`workbuddy-import-flow` 原生后端读回交叉验证在 0.4 包下 12/12 通过。
+  - 旧数据：不自动改写用户会话日志；已在 0.4 续聊损坏的旧导入会话需在导入页勾选「覆盖」重新导入（先备份）。
+- **发现并修复 2：每轮积分在 0.4 取不到 `legacy.turnTimings`，多请求回合退化成估算**
+  - 根因：0.4 的 `ChatSnapshot` 不再提供 `legacy.turnTimings`，回合起止时间在 `timeline.turns` 的 `TurnLocation.start/end`（`turn/start`、`turn/end` 事件的 `time`，毫秒）；同时 `conversation.chat.turnTail` 传入的 `turn` 是 `TurnLocation` 对象。缺时间窗时 `pickTurnCost` 只能按「最近 10 分钟」筛选，工具调用等一轮多请求的合计对不上，退化成「按最近一次请求估算」。
+  - 修复：`dsh-plugin/lib/client.js` 的 `ChatTurnCost` 保留旧 `legacy.turnTimings` 优先，缺失时从 `timeline.turns.get(turnId)` 取 `start?.time`/`end?.time` 组成时间窗；`turnId` 已兼容 `TurnLocation` 对象（`turn.turn`）。
+  - 先红后绿：`dsh-plugin/tests/panel-render.mjs` 新增 DSH 0.4 形状快照用例（无 `legacy`、`timeline.turns` 给 TurnLocation、`turn` 传对象、账本混入 10 分钟内其它轮请求），改前会因时间窗缺失合计对不上而失败；改后通过（主场景「面板渲染验证通过」）。
+  - 真实 0.4 实证：隔离 host 中工具调用回合（2 次请求 0.22+0.11）在 UI 显示「本轮 0.33 积分」（`data-exact=1`，title 含「按本轮 tokens 与本地账本核对」），单请求回合按时间窗核对。
+- **其余核对通过项（均无改动）**：
+  - 插件加载/原生路由/工具/命令：11 个工具出现在发给模型的 tools 列表并通过 0.4 `assertSupportedJsonSchema`+`projectToolSchema`；`workbuddy_status` 工具调用与结果回传闭环；`/workbuddy status` 命令菜单与执行正常。
+  - 适配器契约：0.4 `LlmAdapter` 的 `providerInfo/providerRetryPolicy/imageRequestPricing/imageRequestTarget/listModels/resolveModel/prepareCall/stream` 全部匹配；模型选择器、推理等级（Low/Medium/High/Max，选 High 后桥收到 `reasoning_effort:"high"`）、默认模型读写（`agentDefaultModel.currentSelection/saveSelection`）、`emitAdaptersUpdated` 广播后模型清单即时刷新（隐藏 Stub Free → 选择器只剩 Stub Model；恢复后两者都回来）均实测通过。
+  - 图片附件：0.4 上传路由 `/api/session/uploadFileBinary` 生成附件 → `attachments.readImage(ref)` 返回 `{ref,data}` → 适配器发出 `image_url: data:image/png;base64,…`（32×32 PNG 实测 198 字符），链路通过。
+  - 网页搜索：`/workbuddy/web-search/enable` → 0.4 `web-search-deepseek` 通过 `deepseekAuth` 取 `WORKBUDDY_SEARCH_BRIDGE_KEY` 调桥 `/v1/messages` → `/workbuddy/web-search/verify` 返回 `verified:true, sourceCount:1` → `disable` 恢复官方并清理凭据，全通过。
+  - 路由全集：status/identity/quota/quota-all/checkin/checkin-all/usage/requests/limits/models/model-visibility/default-model/web-search*/auto-switch/pool/log/migrate/login*/console/import/update-status/update-release 在 0.4 host 上全部 200 且业务 `ok:true`（`/workbuddy/tps` 无 `model` 参数按设计返回 400）。
+  - 导入链路：原生写入（`sessionPersistence.create/append/flush/close` + 回读 + `sessionProjectionCache.write` + `workspaceRegistry.attachSession`）成功；设置页「导入」面板扫描、勾选、导入成功提示「已加入侧边栏」，关闭设置后新会话立即出现在侧栏（`sessions.refresh()` 生效）；不存在 cwd 的会话经文件回退写 v3 工作区，重启后工作区与会话均正常显示（展开工作区可见）。
+  - 客户端槽位：设置页 WorkBuddy 分区与图标、右侧栏 WorkBuddy 页（模型/签到/账号/用量）、对话头部积分胶囊（未登录时让位给「连接 WorkBuddy」）、hero 登录入口、turnTail 每轮积分均正常渲染，无 console/page 错误。
+  - 运行时与诊断：真实桌面 0.4 插件桥进程使用 DSH 自带 `node.exe`（不再占用宿主 exe），`readDshStatus()` 显示 runtime `E:\harness\resources\runtime`、packedVersion `0.4.0-rc.1`、10 bundles 全部 installed、`bundlesOk:true`；真实 profile 插件以 junction 指向仓库，`plugin-update` 识别为 `source` 模式。
+- **环境说明**：`node dsh-plugin/tests/panel-render.mjs` 主场景（含新增 0.4 用例）通过；后续场景因本机系统进程 `AcPowerNotification.exe` 占用固定测试端口 8872 无法监听（环境冲突，与本改动无关）。

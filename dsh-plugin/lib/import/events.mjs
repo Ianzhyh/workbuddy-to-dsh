@@ -106,8 +106,20 @@ export function repairToolPairing(msgs) {
  */
 function assertToolLifecycles(events, sid) {
   const tools = new Map();
+  /*
+   * DSH 存储格式要求：只要日志里出现 system/message，首个 surface 节点必须是
+   * system/message（受保护的系统头）。导入器在首轮 step 里写一个空系统头占位；
+   * 这里同步校验，防止以后改事件布局时又把它漏掉。
+   */
+  let hasSurface = false;
+  let protectedHead = false;
   for (const e of events) {
     if (!e || e.type === 'session') continue;
+    if (e.type === 'system/message' && hasSurface && !protectedHead) {
+      throw new Error(`内部校验失败（${sid}）：system/message 前缺少受保护的系统头`);
+    }
+    if (e.type === 'system/message' && !hasSurface && e.surfaceOp === 'append') protectedHead = true;
+    if (e.surfaceOp !== undefined) hasSurface = true;
     if (e.type === 'assistant/message') {
       for (const block of e.data?.message?.content || []) {
         if (block?.type !== 'tool-call') continue;
@@ -268,6 +280,36 @@ function buildDshEvents(
     step += 1;
     push('step/start', t, { turn, step });
     stepOpen = true;
+    /*
+     * 首轮写一个空的 system/message 占住 surface 第 0 位（受保护的系统头）。
+     *
+     * DSH 0.4 的会话格式校验（assertReleasedV4Relationships / foldSurface）规定：
+     * 只要日志后续出现 system/message，首个 surface 节点必须是 system/message。
+     * 导入会话的历史从 user/message 开始；如果这里不占位，用户导入后继续对话时
+     * Agent 追加的系统提示词会落在 user/assistant 之后，DSH 重新载入就会报
+     * `system/message requires a protected first surface head`（实测 2026-12-27）。
+     *
+     * 不写 sections（只写 kind）是照官方导入器 dsh-deepseek-chat-import 的做法：
+     * 系统提示词投影把它视为「需要重建」，下次继续对话时用真实系统提示词替换
+     * 这个占位节点，而不是把系统提示词追加到历史之后。
+     */
+    if (turn === 1) {
+      push(
+        'system/message',
+        t,
+        {
+          turn,
+          step,
+          message: {
+            id: `import-${sid}-system-head`,
+            role: 'system',
+            source: { kind: 'system-prompt' },
+            content: [],
+          },
+        },
+        { surfaceOp: 'append' },
+      );
+    }
   };
   const openStep = (t) => {
     if (!turnOpen) openTurn(t);
