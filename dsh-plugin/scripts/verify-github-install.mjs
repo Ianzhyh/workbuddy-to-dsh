@@ -118,6 +118,12 @@ try {
      * "装在别处的插件包"准备的 —— 两者内容由 `vendor:check` 保证一致。
      */
     'dsh-plugin/vendor/lib/limits.mjs',
+    /*
+     * 后台 Node 解析：桥/控制台 supervisor 静态 import 它（`../vendor/lib/node-runtime.mjs`），
+     * 用来在 Electron 宿主（DSH Desktop）下换用真实 Node，避免常驻进程锁死宿主 exe。
+     * 与 failover/limits 同理，根包形态下只能从同一路径取，必须进根包。
+     */
+    'dsh-plugin/vendor/lib/node-runtime.mjs',
     'dsh-plugin/vendor/LICENSE',
     'dsh-plugin/vendor/NOTICE.md',
     'dsh-plugin/vendor/.env.example',
