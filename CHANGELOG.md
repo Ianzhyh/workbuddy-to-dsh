@@ -17,6 +17,27 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.30.0] - 2026-12-27
+
+### Added
+
+- **适配 DeepSeek Harness 0.4.0-rc.1**：
+  - 根包与子包 `engines.dsh` 增加 `>=0.4.0-alpha.1 <0.5.0-0`（DSH 0.4 在安装与 profile 启动时按 `engines.dsh` 校验，不声明会被跳过）；`@deepseek-ai/cordis` 可选 peer 范围放宽为 `>=4.0.4 <5.0.0`（0.4 内置 cordis 4.3.0）。
+  - 对话导入的 `workspace.json` 文件回退支持 DSH 0.4 的 workspace 存储域 v3（`environments` 表 + `defaultEnvironmentId`，按默认环境主目录匹配；v2 文件仍按旧格式写入以兼容 0.3），并遵守 0.4 的单归属约束：会话已记在其它工作区时不再重复挂载。
+  - 已核对 DSH 0.4 的 LLM 适配器契约、工具定义校验（11 个工具的输出 schema 全部通过 `assertSupportedJsonSchema`）、客户端槽位（`settings.section` / `sidebar.right.pane.tab` / `conversation.*`）与 `useChat` 标准 prop、`webServer.register`、`settings`/`credentials`/`workspaceRegistry` 等服务接口；桌面安装布局与诊断读取（`0.4.0-rc.1` / `packed` / 10 个 bundle 全部已安装）正常。
+
+### Fixed
+
+- **DSH Desktop 自更新被插件桥进程锁死（点「安装并重启」后仍回到旧版本）**：
+  - 根因：插件用 `process.execPath`（即 `DeepSeek Harness.exe`）以 `ELECTRON_RUN_AS_NODE=1` 拉起 detached 的桥/控制台进程；它们活过 DSH 重启并一直占用宿主 exe，NSIS 更新安装器无法覆盖 `DeepSeek Harness.exe`，静默失败后仍是旧版本（实测 0.3.0-rc.4 → 0.4.0-rc.1 更新被 11:27 启动的残留桥进程卡住）。
+  - `lib/node-runtime.mjs` 的 `resolveStableNode` 新增 Electron 宿主识别：按「`WORKBUDDY_NODE_PATH` → DSH 自带 Node（0.4 安装内置 `resources/runtime/primary-runtime/dependencies/node/bin/node.exe`，旧版回退 `~/.dsh/dsh-runtimes/...`）→ PATH/系统 Node → 宿主 exe」顺序解析；`BridgeSupervisor`、`ConsoleSupervisor` 与托盘启动改用解析后的真实 Node，并在根包 `files` 补充 `dsh-plugin/vendor/lib/node-runtime.mjs`。
+  - 实证：升级到 DSH 0.4.0-rc.1 后，插件拉起的桥进程为 `E:\harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe`（不再占用 `DeepSeek Harness.exe`）；DSH 版本与插件诊断均确认 0.4.0-rc.1。
+- **DSH 0.4 工具热注册/注销内容块兼容**：桥规范化消息时把 `tool-addition` / `tool-removal` 等非 text/image 内容块转为 text 占位（此前会被上游以 11133/11101 拒绝并污染会话历史）；新增桥回归用例。
+
+### Tests
+
+- `test:lib` 434/434（含 Electron 宿主解析真实 Node 4 条）；`test:plugin` 497 pass / 0 fail / 1 skipped（含 workspace v3 与单归属用例）；`test:bridge` 487/487（含 tool-addition/removal 用例）；`vendor:check`、`check:pack`、`check:types`、`lint` 通过。
+
 ## [1.29.0] - 2026-12-24
 
 ### Added

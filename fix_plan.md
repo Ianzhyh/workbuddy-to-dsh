@@ -565,3 +565,24 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - 发布：`git push origin main`（57 个本地提交，含此前冻结未推提交）、`git push origin v1.27.0`、`gh release create v1.27.0` 上传 tgz + sha256，Release 非 draft/prerelease：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.27.0
 - 线上验证：`node tools/dev/verify-release.mjs v1.27.0 --refresh` 通过——线上资产可下载、sidecar 与 tgz SHA256 一致、与本地打包逐字节一致、包内 105 文件关键 17 项齐全且 README/client.js/vendor 与仓库一致。
 - 回复：已回复 Discussion #42（https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/42#discussioncomment-20570638），说明定性（非 #515 并发刷新，而是 CN 客户端形态/设备校验）、改动、本地实证（真机 SDK 1274 字符 `v3:` token + 官方 UA）、未用真实 CN 账号发 chat 的诚实边界，并请报告者升级后复测。
+
+## 20. DSH 0.4.0-rc.1 适配与桌面自更新解锁（2026-12-27 追加）
+
+- **问题**：DSH Desktop 提示「新版本 0.4.0-rc.1 已准备就绪」，点「安装并重启」多次后仍是 0.3.0-rc.4；同时插件需适配 0.4.0-rc.1。
+- **根因（实证）**：
+  - 已安装 `E:\harness\resources\app.asar` / 注册表为 0.3.0-rc.4；pending 安装包 sha512 与 update-info.json 一致且签名有效；`%TEMP%\ns*.tmp` 显示安装器在 15:16/15:18 实际运行过，但 `E:\harness` 文件时间未变（仍 12-17）。
+  - 进程表发现残留桥进程 PID 32300（`"E:\harness\DeepSeek Harness.exe" E:\workbuddy-to-dsh\bridge\workbuddy-bridge.mjs`，11:27:49 启动，父进程已退出）持续占用宿主 exe；插件以 `process.execPath` + `ELECTRON_RUN_AS_NODE=1` detached 拉起桥/控制台，活过 DSH 重启，NSIS 安装器无法覆盖 `DeepSeek Harness.exe`。
+  - DSH 0.4 app-boot 强制按 `engines.dsh` 校验（`semver.satisfies(..., { includePrerelease: true })`），原范围 `<0.4.0-0` 会把插件判为不兼容跳过。
+- **改动**：
+  1. `lib/node-runtime.mjs`：`resolveStableNode` 识别 Electron 宿主，优先 DSH 自带真实 Node（`resources/runtime/primary-runtime/dependencies/node/bin/node.exe` / `~/.dsh/dsh-runtimes/...`）→ PATH/系统 Node → 宿主 exe；`dsh-plugin/lib/bridge.mjs`、`console.mjs` 默认 `nodePath` 与 `launchTray` 改用之；根包 `files` 补 `dsh-plugin/vendor/lib/node-runtime.mjs`。
+  2. `package.json` / `dsh-plugin/package.json`：`engines.dsh` 增加 `>=0.4.0-alpha.1 <0.5.0-0`；cordis peer 放宽 `>=4.0.4 <5.0.0`。
+  3. `dsh-plugin/lib/import/workspace.mjs`：文件回退支持 workspace 存储域 v3（`environments` + `defaultEnvironmentId`、主目录匹配、单归属保护；v2 文件保持旧格式）。
+  4. 桥 `normalizePayload` 把 `tool-addition` / `tool-removal` 等非 text/image 内容块转 text（commit b400582）。
+  5. 新增/更新测试：`lib/node-runtime.test.mjs`（Electron 宿主解析 4 条）、`dsh-plugin/tests/native-import.test.mjs`（workspace v3 + 单归属）、`bridge/bridge.test.mjs`（tool-addition/removal）。
+- **实证**：
+  - 停止残留桥 PID 32300、关闭 DSH 后运行 pending 安装器（`--updated /S --force-run`，exit 0）：注册表 `DisplayVersion=0.4.0-rc.1`，`E:\harness\resources\app.asar` 内 `@deepseek-ai/dsh-desktop-runtime` 0.4.0-rc.1；DSH 重新启动（PID 35948，`--updated`）。
+  - DSH 0.4 启动后插件正常加载：桥进程 PID 4528 为 `E:\harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe E:\workbuddy-to-dsh\bridge\workbuddy-bridge.mjs`（不再占用宿主 exe），监听 0.0.0.0:8790；bridge.log 显示设备令牌就绪、目录/积分正常（quota 610.94）。
+  - 插件诊断（`readDshStatus()` + `find-dsh`）：runtime `E:\harness\resources\runtime`、packedVersion `0.4.0-rc.1`、layout `packed`、10 个 bundle 全部 installed、`bundlesOk:true`、`nativeRoute:true`。
+  - 工具校验探针（DSH 0.4 `assertSupportedJsonSchema` + `projectToolSchema`）：11/11 通过。
+  - 测试：`test:lib` 434/434、`test:plugin` 497 pass / 0 fail / 1 skipped、`test:bridge` 487/487；`vendor:check`、`check:pack`、`check:types`、`lint` 通过。
+- **发版**：版本 1.30.0（5 处版本号 + CHANGELOG + README tgz 名），`npm run release:check` 全绿后 `pack:plugin`、tag、`gh release create`、`verify:release`，并在 GitHub Discussions 回复。
