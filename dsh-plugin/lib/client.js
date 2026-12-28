@@ -350,6 +350,22 @@ body.dark .wb-root,
 @keyframes wb-quota-blink{0%,100%{opacity:1}50%{opacity:.25}}
 .wb-chat-quota.busy .wb-chat-quota-dot{animation:wb-quota-blink 1s ease-in-out infinite}
 @media (prefers-reduced-motion: reduce){.wb-chat-quota.busy .wb-chat-quota-dot{animation:none}}
+/* 账号池（多号协同）：胶囊左侧用分号色条替代圆点，颜色与设置页协同池一致；悬停某段显示该号积分 */
+.wb-chat-quota-host{display:inline-flex;align-items:center}
+.wb-chat-quota-poolbar{display:inline-flex;align-items:stretch;gap:1px;width:34px;height:7px;padding:1px;border-radius:999px;box-sizing:border-box;overflow:hidden;flex:none;background:var(--dsw-alias-interactive-bg-active,light-dark(#2631481a,#ffffff24))}
+.wb-chat-quota-poolseg{display:block;flex:1 1 0;min-width:2px;height:100%;border-radius:999px;transition:opacity .14s ease,filter .14s ease}
+.wb-chat-quota-poolbar.is-hovering .wb-chat-quota-poolseg{opacity:.32}
+.wb-chat-quota-poolbar.is-hovering .wb-chat-quota-poolseg.is-hovered{opacity:1;filter:brightness(1.08)}
+.wb-chat-quota.warn .wb-chat-quota-poolbar{box-shadow:0 0 0 1px #d29922}
+.wb-chat-quota.bad .wb-chat-quota-poolbar{box-shadow:0 0 0 1px #e5534b}
+/* 悬停提示：fixed 脱离文档流 —— 不把胶囊撑宽，也不会被顶部工具区的 overflow 裁掉 */
+.wb-chat-quota-tip{position:fixed;z-index:9999;pointer-events:none;display:inline-flex;flex-direction:column;gap:2px;white-space:nowrap;padding:6px 10px;border-radius:10px;font-size:11px;line-height:16px;text-align:left;color:var(--dsw-alias-label-primary,light-dark(#0f1115,#f9fafb));background:var(--dsw-alias-bg-module-platform,light-dark(#ffffff,#222428));border:1px solid var(--dsw-alias-border-l2,light-dark(#0000001f,#ffffff2e));box-shadow:0 10px 28px light-dark(rgba(16,24,40,.16),rgba(0,0,0,.55))}
+.wb-chat-quota-tip-head{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.wb-chat-quota-tip-dot{width:6px;height:6px;border-radius:50%;flex:none}
+.wb-chat-quota-tip-rank{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8))}
+.wb-chat-quota-tip-name{font-weight:600;max-width:180px;overflow:hidden;text-overflow:ellipsis}
+.wb-chat-quota-tip-meta{color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion: reduce){.wb-chat-quota-poolseg{transition:none}}
 .wb-turn-cost{font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary,light-dark(#61666b,#cfd3d6));margin-right:8px;white-space:nowrap}
 /* 读不到本轮扣费：用虚线底边标"这不是一个确切数字"，不占有语义色的红（那表示失败）。 */
 .wb-turn-cost-unknown{color:var(--dsw-alias-label-tertiary,light-dark(#81858c,#adb2b8));border-bottom:1px dashed currentColor;cursor:help}
@@ -7139,6 +7155,8 @@ body.dark .wb-root,
       { hex: '#f43f5e', soft: 'rgba(244,63,94,.14)', border: 'rgba(244,63,94,.42)' },
       { hex: '#f59e0b', soft: 'rgba(245,158,11,.15)', border: 'rgba(245,158,11,.44)' },
     ];
+    /** 协同池超过 queuePreview（最多 8 个号）时的「其余账号」合并色：中性灰，不与账号色混淆。 */
+    const WB_POOL_OTHER_COLOR = { hex: '#9ca3af', soft: 'rgba(156,163,175,.14)', border: 'rgba(156,163,175,.42)' };
     function poolFmtNum(v) {
       const n = Number(v);
       if (!Number.isFinite(n)) return '0';
@@ -11799,12 +11817,200 @@ const probeOne = async (id) => {
       }, [fn]);
     }
 
+    /**
+     * 把 `/workbuddy/pool/config` 压成对话页积分胶囊用的账号池视图。
+     *
+     * 只有「多号协同」（mode=dispatch）才把多号积分合起来花：胶囊显示可用总池并画分号色条；
+     * off / 仅异常换号仍按当前账号显示（原口径）。每号取 allocatable（扣掉手动留底后可花的
+     * 积分），与设置页「可用总池」/ 各号余量条同口径；颜色按 queuePreview 顺序取
+     * WB_POOL_PALETTE，与设置页 PoolControls 同色同序。
+     *
+     * queuePreview 最多 8 个号：超出部分并成一段灰色「其余 N 个账号」，
+     * 宽度按剩余额度算，避免色条之和与显示的总池对不上。
+     */
+    function buildChatPoolView(poolData) {
+      const pool = poolData && poolData.pool && typeof poolData.pool === 'object' ? poolData.pool : null;
+      if (!pool) return null;
+      if (String(poolData.mode || pool.mode || '').toLowerCase() !== 'dispatch') return null;
+      const queue = Array.isArray(pool.queuePreview) ? pool.queuePreview : [];
+      const unlimited = pool.unlimited === true;
+      const pooledCount = Number(pool.pooledCount) || 0;
+      const rawTotal = Number(pool.pooledAllocatable);
+      const total = unlimited
+        ? -1
+        : (Number.isFinite(rawTotal)
+          ? rawTotal
+          : queue.reduce((s, e) => s + Math.max(0, Number(e?.allocatable) || 0), 0));
+      if (!unlimited && !(total > 0)) return null;
+      const segments = [];
+      let shownAlloc = 0;
+      let shownAccounts = 0;
+      queue.forEach((e, i) => {
+        if (!e || typeof e !== 'object') return;
+        const uid = String(e.uid || ('idx-' + i));
+        const alloc = Math.max(0, Number(e.allocatable) || 0);
+        if (!unlimited && alloc <= 0) return;
+        if (!unlimited) shownAlloc += alloc;
+        shownAccounts += 1;
+        segments.push({
+          uid,
+          rest: false,
+          count: 0,
+          rank: e.rank ?? (i + 1),
+          label: String(e.label || uid.slice(0, 8)),
+          allocatable: unlimited ? -1 : alloc,
+          remain: unlimited ? -1 : Math.max(0, Number(e.remain) || 0),
+          reserve: Math.max(0, Number(e.reserve) || 0),
+          expiringRemain: Math.max(0, Number(e.expiringRemain) || 0),
+          weight: unlimited ? 1 : alloc,
+          color: WB_POOL_PALETTE[i % WB_POOL_PALETTE.length],
+        });
+      });
+      const restCount = Math.max(0, (pooledCount || queue.length) - shownAccounts);
+      if (!unlimited && restCount > 0) {
+        const restAlloc = Math.max(0, Math.round((total - shownAlloc) * 100) / 100);
+        if (restAlloc > 0) {
+          segments.push({
+            uid: '__rest',
+            rest: true,
+            count: restCount,
+            rank: null,
+            label: '',
+            allocatable: restAlloc,
+            remain: restAlloc,
+            reserve: 0,
+            expiringRemain: 0,
+            weight: restAlloc,
+            color: WB_POOL_OTHER_COLOR,
+          });
+        }
+      }
+      if (!segments.length) return null;
+      const pctRaw = Number(pool.allocatablePct ?? pool.pooledPct);
+      const expiringItems = Array.isArray(pool.expiringItems) ? pool.expiringItems : [];
+      const firstDays = expiringItems.length ? Number(expiringItems[0]?.daysLeft) : NaN;
+      return {
+        total,
+        unlimited,
+        segments,
+        pooledCount: pooledCount || shownAccounts,
+        reserved: Math.max(0, Number(pool.pooledReserved) || 0),
+        expiringTotal: Math.max(0, Number(pool.expiringTotal) || 0),
+        expiringDays: Number.isFinite(firstDays) ? firstDays : null,
+        allocatablePct: Number.isFinite(pctRaw) ? pctRaw : null,
+      };
+    }
+
     function ChatQuotaPill({ useChat } = {}) {
+      const en = useLang() === 'en';
       const { data, reload, loading } = useJson('/workbuddy/quota', { interval: 60000 });
       const { data: requestData, reload: reloadRequests } = useJson('/workbuddy/requests?limit=1', { interval: 15000 });
       const { data: usageData, reload: reloadUsage } = useJson('/workbuddy/usage?days=1', { interval: 120000 });
+      /*
+       * 账号池（多号协同）时胶囊改显全池积分：/workbuddy/pool/config 是设置页与
+       * dsh-go 共用的账号池数据源（各号余额由桥 /v1/quota/all 汇总，桥侧 60 秒缓存）。
+       * 与积分同频轮询（60 秒）；?brief=1 让非协同模式不拉各号余额（不产生上游请求）。
+       * 某次刷新失败时沿用上一次有效的池快照，避免胶囊在「账号池」和「当前单号」
+       * 两种口径之间来回跳。
+       */
+      const { data: poolData, reload: reloadPool } = useJson('/workbuddy/pool/config?brief=1', { interval: 60000, timeoutMs: 25000 });
       const [busy, setBusy] = useState(false);
       const [refreshError, setRefreshError] = useState('');
+      const lastGoodPool = useRef(null);
+      useEffect(() => {
+        if (poolData && poolData.ok !== false && poolData.pool) lastGoodPool.current = poolData;
+      }, [poolData]);
+      const livePool = (poolData && poolData.ok !== false && poolData.pool) ? poolData : lastGoodPool.current;
+      const poolView = useMemo(() => buildChatPoolView(livePool), [livePool]);
+      const poolError = poolData && poolData.ok === false ? String(poolData.error || '') : '';
+      const [poolHover, setPoolHover] = useState(null);
+      const poolHoverSeg = poolView && poolHover
+        ? (poolView.segments.find((s) => s.uid === poolHover.uid) || null)
+        : null;
+      const clearPoolHover = useCallback(() => { setPoolHover(null); }, []);
+      const hoverPoolSeg = (seg, el) => {
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        setPoolHover({ uid: seg.uid, cx, top: rect.top, bottom: rect.bottom });
+      };
+      /*
+       * 悬停提示直接挂到 document.body（fixed 定位）：宿主顶部工具区可能有
+       * overflow 裁剪或自己的层叠上下文，挂在胶囊里会被裁掉或盖住；也不改胶囊
+       * 自身宽度（顶部改字宽会顶着邻居抖）。账号名用 textContent 写入，不拼 HTML。
+       * 屏幕上方放不下时翻到胶囊下方；离开/滚动/失焦/卸载都会移除它。
+       */
+      useEffect(() => {
+        if (!poolHoverSeg || !poolHover || typeof document === 'undefined') return undefined;
+        const tip = document.createElement('div');
+        tip.className = 'wb-chat-quota-tip';
+        tip.setAttribute('aria-hidden', 'true');
+        tip.style.visibility = 'hidden';
+        tip.style.borderColor = poolHoverSeg.color.border;
+        const head = document.createElement('span');
+        head.className = 'wb-chat-quota-tip-head';
+        const dot = document.createElement('span');
+        dot.className = 'wb-chat-quota-tip-dot';
+        dot.style.background = poolHoverSeg.color.hex;
+        head.appendChild(dot);
+        if (!poolHoverSeg.rest) {
+          const rank = document.createElement('span');
+          rank.className = 'wb-chat-quota-tip-rank';
+          rank.textContent = '#' + poolHoverSeg.rank;
+          head.appendChild(rank);
+        }
+        const name = document.createElement('span');
+        name.className = 'wb-chat-quota-tip-name';
+        name.textContent = poolHoverSeg.rest
+          ? (en ? `Other ${poolHoverSeg.count} accounts` : `其余 ${poolHoverSeg.count} 个账号`)
+          : poolHoverSeg.label;
+        head.appendChild(name);
+        const meta = document.createElement('span');
+        meta.className = 'wb-chat-quota-tip-meta';
+        const extras = [];
+        if (poolHoverSeg.reserve > 0) extras.push(en ? `res ${fmtInt(poolHoverSeg.reserve)}` : `留底 ${fmtInt(poolHoverSeg.reserve)}`);
+        if (poolHoverSeg.expiringRemain > 0) extras.push(en ? `exp ${fmtInt(poolHoverSeg.expiringRemain)}` : `临期 ${fmtInt(poolHoverSeg.expiringRemain)}`);
+        meta.textContent = (poolView.unlimited
+          ? (en ? '∞ (unlimited)' : '∞（不限量）')
+          : (en ? fmtInt(poolHoverSeg.allocatable) + ' credits' : fmtInt(poolHoverSeg.allocatable) + ' 积分'))
+          + (extras.length ? ' · ' + extras.join(' · ') : '');
+        tip.appendChild(head);
+        tip.appendChild(meta);
+        document.body.appendChild(tip);
+        const place = () => {
+          const tw = tip.offsetWidth || 180;
+          const th = tip.offsetHeight || 44;
+          const gap = 8;
+          const vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
+          const vh = (typeof window !== 'undefined' && window.innerHeight) || 768;
+          const left = Math.max(8, Math.min(poolHover.cx - tw / 2, vw - tw - 8));
+          let top = poolHover.top - th - gap;
+          if (top < 8) top = Math.min(vh - th - 8, poolHover.bottom + gap);
+          tip.style.left = left + 'px';
+          tip.style.top = top + 'px';
+          tip.style.visibility = 'visible';
+        };
+        place();
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(place) : 0;
+        return () => {
+          if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+          try { tip.remove(); } catch { /* 宿主环境不支持 remove 时忽略 */ }
+        };
+      }, [poolHoverSeg, poolHover, en]);
+      useEffect(() => {
+        if (!poolHover) return undefined;
+        const dismiss = () => clearPoolHover();
+        window.addEventListener('scroll', dismiss, true);
+        window.addEventListener('resize', dismiss);
+        window.addEventListener('blur', dismiss);
+        return () => {
+          window.removeEventListener('scroll', dismiss, true);
+          window.removeEventListener('resize', dismiss);
+          window.removeEventListener('blur', dismiss);
+        };
+      }, [poolHover, clearPoolHover]);
+      // 池状态换了（关闭协同 / 数据刷新）就收起提示，别让旧色块的提示挂在新色条上。
+      useEffect(() => { clearPoolHover(); }, [poolView, clearPoolHover]);
       /*
        * 积分读失败时不能把胶囊整个抽走 —— 用户正在对话，胶囊突然消失比
        * 显示一份"上次读到的数 + 错误提示"更像故障。只在拿到过一次有效数后
@@ -11844,19 +12050,27 @@ const probeOne = async (id) => {
       const needsLogin = bridgeState === 'unauthenticated' || bridgeState === 'degraded';
       const reloadAll = useCallback(() => {
         reload(); reloadRequests(); reloadUsage();
-      }, [reload, reloadRequests, reloadUsage]);
+        // 登录/换号后账号池的余额与成员也可能变：一并重取，不必等 60 秒轮询。
+        if (reloadPool) reloadPool();
+      }, [reload, reloadRequests, reloadUsage, reloadPool]);
       useAuthChanged(reloadAll);
       // 换号过渡态：缓存积分属于上一个账号时立刻重读，别让红色数字挂一分钟。
       useEffect(() => {
         if (accountMismatch) reload();
       }, [accountMismatch, reload]);
-      const en = useLang() === 'en';
       const refresh = async () => {
         if (busy) return;
         setBusy(true);
         setRefreshError('');
         try {
-          const res = await postJson('/workbuddy/quota', {});
+          // 账号池模式下同时强制刷新各号余额（?refresh=1 会绕过桥的 60 秒缓存）；
+          // 非协同模式只做一次轻量的模式核对，不拉全号余额。
+          const [res] = await Promise.all([
+            postJson('/workbuddy/quota', {}),
+            reloadPool(poolView
+              ? '/workbuddy/pool/config?refresh=1&brief=1'
+              : '/workbuddy/pool/config?brief=1'),
+          ]);
           if (!res.data?.ok) {
             setRefreshError(String(res.data?.quotaError || res.data?.error || ('HTTP ' + res.status)));
           }
@@ -11871,7 +12085,7 @@ const probeOne = async (id) => {
       };
       // 未登录/凭据异常：已有对话时把胶囊位让给登录入口；空会话交给 hero 的按钮。
       if (needsLogin) return hasMessages ? h(ChatLoginButton) : null;
-      if (total === null) {
+      if (!poolView && total === null) {
         // 首帧还在读：别先闪一个"登录/读取失败"，等结果回来再决定。
         if (loading) return null;
         /*
@@ -11935,55 +12149,122 @@ const probeOne = async (id) => {
         : (usageBuckets
           ? (todayBucket && typeof todayBucket.credit === 'number' ? todayBucket.credit : 0)
           : (typeof usageFlat?.total?.credit === 'number' ? usageFlat.total.credit : null));
-      // 读取/刷新失败、最近一次请求失败或积分仍属上一个账号 → 红点；其余按套餐余量分级。
-      const tone = (error || lastFailed || accountMismatch)
+      // 账号池按池的可分配占比 / 临期额度分级；单号仍按套餐余量与到期日。
+      const poolTone = poolView
+        ? (poolView.allocatablePct !== null && poolView.allocatablePct <= 10 ? 'bad'
+          : (poolView.allocatablePct !== null && poolView.allocatablePct <= 30 ? 'warn'
+            : (poolView.expiringTotal > 0
+              ? (poolView.expiringDays !== null && poolView.expiringDays <= 1 ? 'bad' : 'warn')
+              : '')))
+        : '';
+      // 读取/刷新失败、最近一次请求失败或积分仍属上一个账号 → 红；其余按余量分级。
+      const tone = (error || poolError || lastFailed || accountMismatch)
         ? 'bad'
-        : (ratioTone === 'bad' || expiryTone === 'bad' ? 'bad' : (ratioTone || expiryTone));
-      const titleLines = [
-        (en ? 'WorkBuddy credits: ' : 'WorkBuddy 积分余额：')
+        : (poolView
+          ? poolTone
+          : (ratioTone === 'bad' || expiryTone === 'bad' ? 'bad' : (ratioTone || expiryTone)));
+      const titleLines = [];
+      if (poolView) {
+        titleLines.push(
+          (en ? 'WorkBuddy account pool: ' : 'WorkBuddy 账号池：')
+          + (poolView.unlimited
+            ? (en ? '∞ (unlimited)' : '∞（不限量）')
+            : fmtInt(poolView.total) + (en ? '' : ' 积分'))
+          + ' · ' + poolView.pooledCount
+          + (en ? (poolView.pooledCount === 1 ? ' account' : ' accounts') : ' 个账号'));
+        for (const seg of poolView.segments) {
+          if (seg.rest) {
+            titleLines.push(en
+              ? `Other ${seg.count} accounts · ${fmtInt(seg.allocatable)} credits`
+              : `其余 ${seg.count} 个账号 · ${fmtInt(seg.allocatable)} 积分`);
+            continue;
+          }
+          const parts = [
+            `#${seg.rank} ${seg.label} · ${poolView.unlimited ? '∞' : fmtInt(seg.allocatable) + (en ? ' credits' : ' 积分')}`,
+          ];
+          if (seg.reserve > 0) parts.push(en ? `res ${fmtInt(seg.reserve)}` : `留底 ${fmtInt(seg.reserve)}`);
+          if (seg.expiringRemain > 0) parts.push(en ? `exp ${fmtInt(seg.expiringRemain)}` : `临期 ${fmtInt(seg.expiringRemain)}`);
+          titleLines.push(parts.join(' · '));
+        }
+        if (poolView.reserved > 0) {
+          titleLines.push(en
+            ? `Protected reserve: ${fmtInt(poolView.reserved)} credits`
+            : `已留底：${fmtInt(poolView.reserved)} 积分`);
+        }
+        if (poolView.expiringTotal > 0) {
+          titleLines.push(en
+            ? `Expiring soon: ${fmtInt(poolView.expiringTotal)} credits`
+            : `临期先花：${fmtInt(poolView.expiringTotal)} 积分`);
+        }
+        if (poolError) titleLines.push((en ? 'Pool refresh failed: ' : '协同池刷新失败：') + poolError);
+      } else {
+        titleLines.push(
+          (en ? 'WorkBuddy credits: ' : 'WorkBuddy 积分余额：')
           + (unlimited ? (en ? '∞ (unlimited)' : '∞（不限量）') : fmtInt(total))
-          + (stale && !error ? (en ? ' (cached)' : '（缓存）') : ''),
-        accountMismatch
-          ? (en ? 'These credits still belong to the previous account; refreshing…' : '积分还是上一个账号的，正在自动重读…')
-          : '',
-        ratio !== null ? (en ? 'Package remaining: ' : '套餐余量：') + Math.round(ratio * 100) + '%' : '',
-        quotaExpiry
-          ? (en
+          + (stale && !error ? (en ? ' (cached)' : '（缓存）') : ''));
+        if (accountMismatch) {
+          titleLines.push(en ? 'These credits still belong to the previous account; refreshing…' : '积分还是上一个账号的，正在自动重读…');
+        }
+        if (ratio !== null) titleLines.push((en ? 'Package remaining: ' : '套餐余量：') + Math.round(ratio * 100) + '%');
+        if (quotaExpiry) {
+          titleLines.push(en
             ? `Expiring: ${quotaQty(quotaExpiry.remain)} credits ${fmtQuotaRelative(quotaExpiry.days, true)} (${fmtQuotaDate(quotaExpiry.ms)})`
-            : `到期提醒：${quotaQty(quotaExpiry.remain)} 积分${quotaExpiry.days <= 1 ? fmtQuotaRelative(quotaExpiry.days, false) + '到期' : '将在 ' + fmtQuotaRelative(quotaExpiry.days, false) + '到期'}（${fmtQuotaDate(quotaExpiry.ms)}）`)
-          : '',
-        today !== null
-          ? (en
+            : `到期提醒：${quotaQty(quotaExpiry.remain)} 积分${quotaExpiry.days <= 1 ? fmtQuotaRelative(quotaExpiry.days, false) + '到期' : '将在 ' + fmtQuotaRelative(quotaExpiry.days, false) + '到期'}（${fmtQuotaDate(quotaExpiry.ms)}）`);
+        }
+      }
+      if (today !== null) {
+        titleLines.push(
+          (en
             ? (usageBuckets ? 'Used today: ' : 'Used in the last 24h: ')
             : (usageBuckets ? '今日已用：' : '最近24小时已用：'))
-            + fmtCreditShort(today) + (en ? ' credits' : ' 积分')
-          : '',
-        lastFailed
-          ? (en ? 'Last request failed: ' : '最近一次请求失败：')
-            + 'HTTP ' + (last.status || '—') + (last.error ? ' · ' + String(last.error).slice(0, 120) : '')
-          : lastCredit !== null
-            ? (en ? 'Last call: ' : '最近一次：') + (lastAt ? fmtClock(lastAt) + ' · ' : '')
-              + (last.model || '—') + ' · '
-              + (lastCredit === 0 ? (en ? 'free' : '免费') : fmtCreditShort(lastCredit) + (en ? ' credits' : ' 积分'))
-            : '',
-        error ? (en ? 'Last read failed: ' : '最近一次读取失败：') + error : '',
-        updatedAt ? (en ? 'Updated: ' : '更新于：') + fmtClock(updatedAt) : '',
-        busy ? (en ? 'Refreshing…' : '正在刷新…') : (en ? 'Click to refresh' : '点击刷新'),
-      ].filter(Boolean);
+          + fmtCreditShort(today) + (en ? ' credits' : ' 积分'));
+      }
+      if (lastFailed) {
+        titleLines.push((en ? 'Last request failed: ' : '最近一次请求失败：')
+          + 'HTTP ' + (last.status || '—') + (last.error ? ' · ' + String(last.error).slice(0, 120) : ''));
+      } else if (lastCredit !== null) {
+        titleLines.push((en ? 'Last call: ' : '最近一次：') + (lastAt ? fmtClock(lastAt) + ' · ' : '')
+          + (last.model || '—') + ' · '
+          + (lastCredit === 0 ? (en ? 'free' : '免费') : fmtCreditShort(lastCredit) + (en ? ' credits' : ' 积分')));
+      }
+      if (error) titleLines.push((en ? 'Last read failed: ' : '最近一次读取失败：') + error);
+      if (updatedAt) titleLines.push((en ? 'Updated: ' : '更新于：') + fmtClock(updatedAt));
+      titleLines.push(busy ? (en ? 'Refreshing…' : '正在刷新…') : (en ? 'Click to refresh' : '点击刷新'));
       const title = titleLines.join('\n');
-      return h('button', {
-        type: 'button',
-        className: 'wb-chat-quota' + (tone ? ' ' + tone : '') + (busy ? ' busy' : ''),
-        title,
-        'aria-label': title,
-        'aria-busy': busy ? 'true' : 'false',
-        'data-workbuddy-quota': String(total),
-        'data-workbuddy-quota-expiring': quotaExpiry ? '1' : undefined,
-        disabled: busy,
-        onClick: refresh,
-      },
-      h('span', { className: 'wb-chat-quota-dot', 'aria-hidden': 'true' }),
-      (en ? 'Credits ' : '积分 ') + (unlimited ? '∞' : fmtInt(total)));
+      const displayTotal = poolView ? poolView.total : total;
+      const pillLabel = (en ? (poolView ? 'Pool ' : 'Credits ') : '积分 ')
+        + (poolView
+          ? (poolView.unlimited ? '∞' : fmtInt(poolView.total))
+          : (unlimited ? '∞' : fmtInt(total)));
+      return h('span', { className: 'wb-chat-quota-host' },
+        h('button', {
+          type: 'button',
+          className: 'wb-chat-quota' + (tone ? ' ' + tone : '') + (busy ? ' busy' : ''),
+          // 悬停色块时收起原生 title，避免和自绘提示同时出现两个浮层。
+          title: poolHoverSeg ? undefined : title,
+          'aria-label': title,
+          'aria-busy': busy ? 'true' : 'false',
+          'data-workbuddy-quota': String(displayTotal),
+          'data-workbuddy-quota-expiring': (quotaExpiry || (poolView && poolView.expiringTotal > 0)) ? '1' : undefined,
+          'data-workbuddy-quota-pool': poolView ? '1' : undefined,
+          'data-workbuddy-quota-accounts': poolView ? String(poolView.pooledCount) : undefined,
+          disabled: busy,
+          onClick: refresh,
+          onMouseLeave: poolView ? clearPoolHover : undefined,
+        },
+        poolView
+          ? h('span', {
+            className: 'wb-chat-quota-poolbar' + (poolHoverSeg ? ' is-hovering' : ''),
+            'aria-hidden': 'true',
+          },
+          poolView.segments.map((seg) => h('span', {
+            key: seg.uid,
+            className: 'wb-chat-quota-poolseg' + (poolHoverSeg && poolHoverSeg.uid === seg.uid ? ' is-hovered' : ''),
+            style: { flexGrow: seg.weight, backgroundColor: seg.color.hex },
+            onMouseEnter: (e) => hoverPoolSeg(seg, e.currentTarget),
+          })))
+          : h('span', { className: 'wb-chat-quota-dot', 'aria-hidden': 'true' }),
+        pillLabel));
     }
 
     /**

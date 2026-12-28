@@ -677,7 +677,12 @@ export function createRouteTable(deps) {
         if (req.method === 'GET') {
           if (readOnly(req, res)) return;
           try {
-            const data = await getPoolConfig();
+            // ?refresh=1：强制重读各号余额（对话页胶囊点击刷新时用），默认走桥缓存；
+            // ?brief=1：非多号协同时不拉各号余额（常驻轮询用）
+            const url = new URL(req.url, 'http://127.0.0.1');
+            const refresh = url.searchParams.get('refresh') === '1';
+            const brief = url.searchParams.get('brief') === '1';
+            const data = await getPoolConfig({ refresh, brief });
             return sendJson(res, 200, { ok: true, ...data });
           } catch (error) {
             log('panel pool-config read failed', error);

@@ -3154,7 +3154,10 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // 多号协同池读写：路由层与 dsh-go 原生面板共用同一份实现。
-  const getPoolConfig = async () => {
+  // - refresh=true：强制重读各号余额（`?refresh=1`，用户点击手动刷新时用）；默认走桥的 60s 缓存。
+  // - brief=true：给常驻轮询的轻量消费方（对话页积分胶囊）用 —— 非多号协同时不拉各号余额
+  //   （否则常驻轮询会让桥每分钟对所有账号打一轮上游），直接返回 pool:null；协同模式照常汇总。
+  const getPoolConfig = async ({ refresh = false, brief = false } = {}) => {
     const validModes = new Set(['off', 'failover', 'dispatch']);
     const validStrategies = new Set(['smart', 'manual']);
     const readDiskState = () => {
@@ -3203,12 +3206,35 @@ export function apply(ctx, rawConfig = {}) {
         }
       } catch { /* fallback to disk + bridge */ }
     }
-    const [health, bridgePool, quotaAll] = await Promise.all([
+    // 非 brief 保持原来的并行（余额与健康/桥配置一起取）；brief 先看模式，非协同就跳过余额。
+    const quotaAllPromise = brief
+      ? null
+      : client.quotaAll({ refresh, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const [health, bridgePool] = await Promise.all([
       client.health(AbortSignal.timeout(3500)).catch(() => null),
       client.poolConfig(AbortSignal.timeout(3500)).catch(() => null),
-      client.quotaAll({ signal: AbortSignal.timeout(15_000) }).catch(() => null),
     ]);
     if (source === 'local' && bridgePool?.ok) source = 'bridge';
+    const effectiveMode = (bridgePool?.ok && validModes.has(String(bridgePool.mode || ''))) ? String(bridgePool.mode) : cfg.mode;
+    const effectiveStrategy = (bridgePool?.ok && validStrategies.has(String(bridgePool.strategy || ''))) ? String(bridgePool.strategy) : cfg.strategy;
+    const effectiveRules = (bridgePool?.ok && bridgePool.rules && typeof bridgePool.rules === 'object') ? bridgePool.rules : cfg.rules;
+    const effectiveExcluded = (bridgePool?.ok && Array.isArray(bridgePool.excludedUids)) ? bridgePool.excludedUids.map(String).filter(Boolean) : cfg.excludedUids;
+    if (brief && effectiveMode !== 'dispatch') {
+      return {
+        source,
+        after: cfg.after,
+        mode: effectiveMode,
+        strategy: effectiveStrategy,
+        rules: effectiveRules,
+        excludedUids: effectiveExcluded,
+        envKey: 'WORKBUDDY_ACCOUNT_FAILOVER_AFTER',
+        pool: null,
+        brief: true,
+      };
+    }
+    const quotaAll = quotaAllPromise
+      ? await quotaAllPromise
+      : await client.quotaAll({ refresh, signal: AbortSignal.timeout(15_000) }).catch(() => null);
     const rows = Array.isArray(quotaAll?.accounts) ? quotaAll.accounts : [];
     const primaryUid = String(health?.auth?.userId || '').trim();
     const activeRow = primaryUid ? rows.find((r) => r && String(r.uid || r.userId || '') === primaryUid) : null;
@@ -3217,10 +3243,6 @@ export function apply(ctx, rawConfig = {}) {
     const aliases = (disk.accountAliases && typeof disk.accountAliases === 'object' && !Array.isArray(disk.accountAliases))
       ? disk.accountAliases
       : {};
-    const effectiveMode = (bridgePool?.ok && validModes.has(String(bridgePool.mode || ''))) ? String(bridgePool.mode) : cfg.mode;
-    const effectiveStrategy = (bridgePool?.ok && validStrategies.has(String(bridgePool.strategy || ''))) ? String(bridgePool.strategy) : cfg.strategy;
-    const effectiveRules = (bridgePool?.ok && bridgePool.rules && typeof bridgePool.rules === 'object') ? bridgePool.rules : cfg.rules;
-    const effectiveExcluded = (bridgePool?.ok && Array.isArray(bridgePool.excludedUids)) ? bridgePool.excludedUids.map(String).filter(Boolean) : cfg.excludedUids;
     const plan = describePoolPlan(rows, {
       activeRegion,
       primaryUid,

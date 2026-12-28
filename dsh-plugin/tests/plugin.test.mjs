@@ -61,6 +61,7 @@ test('数据面的方法 / 权限矩阵：只读路由拒绝写方法，写路�
       apiKeyRef: 'WORKBUDDY_SEARCH_BRIDGE_KEY',
     }),
     verifyWebSearch: async () => ({ verified: true, sourceCount: 2 }),
+    getPoolConfig: async (opts) => ({ ok: true, mode: 'off', pool: null, opts: opts || null }),
     revertWebSearch: async () => ({ reverted: true, summary: { baseURL: 'https://api.deepseek.com/v1' } }),
     disableWebSearch: async ({ confirmExternal } = {}) => ({
       switched: true,
@@ -106,6 +107,22 @@ test('数据面的方法 / 权限矩阵：只读路由拒绝写方法，写路�
     assert.equal(quota.body.bridgeState, 'running');
     assert.equal(quota.body.quotaAccount, null);
     assert.equal(quota.body.bridgeAccount, null);
+  }
+  // 账号池配置：?refresh=1 透传成 refresh:true（胶囊点击刷新强制重读各号余额），
+  // ?brief=1 透传成 brief:true（胶囊常驻轮询：非协同模式不拉各号余额）
+  {
+    const byDefault = await run('/workbuddy/pool/config', 'GET');
+    assert.equal(byDefault.status, 200);
+    assert.deepEqual(byDefault.body.opts, { refresh: false, brief: false });
+    const forced = await run('/workbuddy/pool/config?refresh=1', 'GET');
+    assert.equal(forced.status, 200);
+    assert.deepEqual(forced.body.opts, { refresh: true, brief: false });
+    const briefPoll = await run('/workbuddy/pool/config?brief=1', 'GET');
+    assert.equal(briefPoll.status, 200);
+    assert.deepEqual(briefPoll.body.opts, { refresh: false, brief: true });
+    const briefForced = await run('/workbuddy/pool/config?refresh=1&brief=1', 'GET');
+    assert.equal(briefForced.status, 200);
+    assert.deepEqual(briefForced.body.opts, { refresh: true, brief: true });
   }
 
   /*
@@ -779,6 +796,73 @@ test('apply() 装配：注册 llm 路由、10 个工具、命令、HTTP 路由',
     assert.equal(result.consoleSupervisor.url, 'http://127.0.0.1:8792');
     assert.equal(result.consoleSupervisor.idleExitMs, 600_000, '闲置退出默认值应传给控制台管理器');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('账号池配置 brief 模式：非协同不拉各号余额，多号协同才汇总（refresh 透传）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-pool-brief-'));
+  const prevStateFile = process.env.WORKBUDDY_STATE_FILE;
+  process.env.WORKBUDDY_STATE_FILE = join(dir, 'state.json');
+  try {
+    const { ctx, calls } = fakeCtx();
+    const result = apply(ctx, {
+      projectRoot: dir, bridgePort: pickBridgePort(), autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false,
+    });
+    result.consoleSupervisor.probe = async () => ({ state: 'stopped' });
+    let quotaAllCalls = 0;
+    const quotaAllOpts = [];
+    result.client.quotaAll = async (opts) => {
+      quotaAllCalls += 1;
+      quotaAllOpts.push(opts || null);
+      return {
+        ok: true,
+        accounts: [
+          { uid: 'u1', region: 'cn', total: 500, packageList: [{ name: 'p', remain: 500, size: 500 }] },
+          { uid: 'u2', region: 'cn', total: 200, packageList: [{ name: 'p', remain: 200, size: 200 }] },
+        ],
+      };
+    };
+    result.client.health = async () => ({ ok: true, auth: { userId: 'u1', region: 'cn' } });
+    result.client.poolConfig = async () => ({ ok: true, mode: 'off', strategy: 'smart', rules: {}, excludedUids: [] });
+    const route = calls.routes.find((r) => r.path === '/workbuddy/pool/config');
+    assert.ok(route, '应注册 /workbuddy/pool/config 路由');
+    const call = async (url) => {
+      let raw = '';
+      const res = { writeHead() {}, end(b) { raw += b || ''; } };
+      await route.handler({ url, method: 'GET', headers: {} }, res);
+      return JSON.parse(raw);
+    };
+
+    // 胶囊常驻轮询（?brief=1）：非协同模式不碰各号余额（否则每分钟对所有账号打一轮上游）
+    const off = await call('/workbuddy/pool/config?brief=1');
+    assert.equal(off.ok, true);
+    assert.equal(off.mode, 'off');
+    assert.equal(off.pool, null);
+    assert.equal(quotaAllCalls, 0, '非协同模式的 brief 轮询不能拉各号余额');
+
+    // 多号协同：照常汇总各号余额，refresh 透传给桥的 quota-all
+    result.client.poolConfig = async () => ({ ok: true, mode: 'dispatch', strategy: 'smart', rules: {}, excludedUids: [] });
+    const dispatch = await call('/workbuddy/pool/config?brief=1&refresh=1');
+    assert.equal(dispatch.ok, true);
+    assert.equal(dispatch.mode, 'dispatch');
+    assert.equal(dispatch.pool.pooledCount, 2);
+    assert.equal(dispatch.pool.pooledAllocatable, 700);
+    assert.equal(dispatch.pool.queuePreview.length, 2);
+    assert.equal(quotaAllCalls, 1);
+    assert.equal(quotaAllOpts[0].refresh, true, '?refresh=1 要透传给桥的 quota-all');
+
+    // 普通请求（设置页/账号栏）：非协同也照旧返回各号汇总，行为不变
+    result.client.poolConfig = async () => ({ ok: true, mode: 'off', strategy: 'smart', rules: {}, excludedUids: [] });
+    const full = await call('/workbuddy/pool/config');
+    assert.equal(full.mode, 'off');
+    assert.equal(full.pool.pooledCount, 2);
+    assert.equal(quotaAllCalls, 2);
+    assert.equal(quotaAllOpts[1].refresh, false);
+  } finally {
+    if (prevStateFile === undefined) delete process.env.WORKBUDDY_STATE_FILE;
+    else process.env.WORKBUDDY_STATE_FILE = prevStateFile;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('apply() 遇到 DUPLICATE_ADAPTER 时退回兜底 provider', async () => {

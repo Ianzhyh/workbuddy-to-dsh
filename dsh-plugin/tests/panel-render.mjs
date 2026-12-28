@@ -1957,6 +1957,236 @@ try {
     console.log(`顶部登录入口：已有对话=${headerLogin.withMessages.login ? '有' : '无'}，空会话=${headerLogin.empty.login ? '有' : '无'}`);
   }
 
+  // 账号池（多号协同）下的对话页积分胶囊：显示全池可用积分 + 分号色条（不同颜色代表不同账号），
+  // 悬停某个色块显示该账号的积分；点击刷新同时强制刷新各号余额（?refresh=1）；
+  // 不限量显示 ∞；账号数超过 queuePreview 上限时用灰色「其余 N 个账号」补齐；
+  // 非协同模式（仅异常换号/关闭）保持原单号口径。
+  {
+    const poolPill = await page.cdp.evaluate(`(async () => {
+      const origQuota = window.__routes['/workbuddy/quota'];
+      const origPool = window.__routes['/workbuddy/pool/config'];
+      window.__setRoute('/workbuddy/quota', {
+        ok: true,
+        quota: { total: 500, packages: [] },
+        quotaError: '', at: new Date().toISOString(), bridgeState: 'running',
+        quotaAccount: 'uid-a', bridgeAccount: 'uid-a',
+      });
+      const basePool = (over) => Object.assign({
+        enabled: true, mode: 'dispatch', unlimited: false,
+        strategy: 'smart', rules: {}, excludedUids: [],
+        pooledCount: 2, pooledRemain: 700, pooledAllocatable: 660, pooledCapacity: 1500,
+        pooledReserved: 40, allocatablePct: 44, pooledPct: 47, reservedPct: 0,
+        expiringTotal: 0, expiringItems: [],
+        queuePreview: [
+          { uid: 'uid-a', label: 'Acct A', rank: 1, remain: 500, allocatable: 460, capacity: 1000, capPct: 70, sharePct: 50, weight: 1, reserve: 40, tier: 'auto', expiringRemain: 0 },
+          { uid: 'uid-b', label: 'Acct B', rank: 2, remain: 200, allocatable: 200, capacity: 500, capPct: 30, sharePct: 50, weight: 1, reserve: 0, tier: 'auto', expiringRemain: 0 },
+        ],
+      }, over || {});
+      const setPool = (mode, pool) => window.__setRoute('/workbuddy/pool/config', {
+        ok: true, source: 'local', after: 0, mode, strategy: 'smart', rules: {}, excludedUids: [], pool,
+      });
+      const mount = async () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const root = ReactDOM.createRoot(host);
+        const hitsBefore = window.__hits['/workbuddy/pool/config'] || 0;
+        root.render(React.createElement(window.__module.ChatQuotaPill));
+        for (let i = 0; i < 50; i += 1) {
+          await new Promise((r) => setTimeout(r, 100));
+          if (host.querySelector('[data-workbuddy-quota]') && (window.__hits['/workbuddy/pool/config'] || 0) > hitsBefore) break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+        return { host, root };
+      };
+      const unmount = (m) => { m.root.unmount(); m.host.remove(); };
+      const out = {};
+
+      // ① 多号协同：色条 + 全池可用积分 660（= 460 + 200）
+      setPool('dispatch', basePool());
+      const m1 = await mount();
+      const btn = m1.host.querySelector('[data-workbuddy-quota]');
+      if (!btn) {
+        const diag = {
+          errors: (window.__errors || []).slice(-5),
+          calls: (window.__calls || []).slice(-12),
+          urls: (window.__urls || []).slice(-12),
+          html: m1.host.innerHTML.slice(0, 400),
+        };
+        unmount(m1);
+        window.__setRoute('/workbuddy/quota', origQuota);
+        window.__setRoute('/workbuddy/pool/config', origPool);
+        return { found: false, diag };
+      }
+      out.found = true;
+      const segs = [...btn.querySelectorAll('.wb-chat-quota-poolseg')];
+      out.main = {
+        poolAttr: btn.getAttribute('data-workbuddy-quota-pool'),
+        accounts: btn.getAttribute('data-workbuddy-quota-accounts'),
+        quotaAttr: btn.getAttribute('data-workbuddy-quota'),
+        text: btn.textContent,
+        title: btn.getAttribute('title') || '',
+        className: btn.className,
+        segCount: segs.length,
+        colors: segs.map((s) => s.style.backgroundColor),
+        grows: segs.map((s) => s.style.flexGrow),
+      };
+      // ② 悬停第 2 个色块 → 自绘提示显示该账号（Acct B · 200 积分），固定定位不撑开胶囊
+      segs[1].dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+      await new Promise((r) => setTimeout(r, 200));
+      const tip = document.querySelector('.wb-chat-quota-tip');
+      out.hoverB = tip ? {
+        text: tip.textContent,
+        visibility: tip.style.visibility,
+        position: getComputedStyle(tip).position,
+        inHost: !!m1.host.querySelector('.wb-chat-quota-tip'),
+        hovered: segs.map((s) => s.className),
+        barClass: (btn.querySelector('.wb-chat-quota-poolbar') || {}).className || '',
+        titleWhileHover: btn.getAttribute('title'),
+      } : null;
+      // ③ 悬停第 1 个色块 → 显示 Acct A 的 460 积分与留底 40（真实鼠标从第 2 段移入第 1 段：先 out 再 over）
+      segs[1].dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: segs[0] }));
+      segs[0].dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: segs[1] }));
+      await new Promise((r) => setTimeout(r, 200));
+      const tipA = document.querySelector('.wb-chat-quota-tip');
+      out.hoverA = tipA ? { text: tipA.textContent, visibility: tipA.style.visibility } : null;
+      // 鼠标离开胶囊 → 提示收起
+      segs[0].dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+      await new Promise((r) => setTimeout(r, 150));
+      out.tipAfterLeave = !!document.querySelector('.wb-chat-quota-tip');
+      // ④ 点击胶囊：POST /workbuddy/quota + GET /workbuddy/pool/config?refresh=1
+      const postsBefore = window.__calls.filter((c) => c[0] === '/workbuddy/quota' && c[1] === 'POST').length;
+      const urlsBefore = window.__urls.length;
+      btn.click();
+      await new Promise((r) => setTimeout(r, 700));
+      out.refresh = {
+        posts: window.__calls.filter((c) => c[0] === '/workbuddy/quota' && c[1] === 'POST').length - postsBefore,
+        urls: window.__urls.slice(urlsBefore),
+      };
+      // ⑤ 池刷新失败：沿用上一次有效池数据显示，标红并在 title 说明
+      window.__setRoute('/workbuddy/pool/config', { ok: false, error: 'pool boom' });
+      const btnFail = m1.host.querySelector('[data-workbuddy-quota]');
+      if (btnFail) btnFail.click();
+      await new Promise((r) => setTimeout(r, 700));
+      const btnAfterFail = m1.host.querySelector('[data-workbuddy-quota]');
+      out.poolFail = btnAfterFail ? {
+        stillPool: btnAfterFail.getAttribute('data-workbuddy-quota-pool'),
+        text: btnAfterFail.textContent,
+        className: btnAfterFail.className,
+        title: btnAfterFail.getAttribute('title') || '',
+      } : null;
+      unmount(m1);
+
+      // ⑥ 不限量池：显示 ∞
+      setPool('dispatch', basePool({
+        unlimited: true, pooledCount: 1, pooledRemain: -1, pooledAllocatable: -1, pooledCapacity: -1,
+        pooledReserved: 0, allocatablePct: 100, pooledPct: 100,
+        queuePreview: [
+          { uid: 'uid-u', label: 'Unl', rank: 1, remain: -1, allocatable: -1, capacity: -1, capPct: 100, sharePct: 100, weight: 1, reserve: 0, tier: 'auto', expiringRemain: 0 },
+        ],
+      }));
+      const m2 = await mount();
+      const btn2 = m2.host.querySelector('[data-workbuddy-quota]');
+      out.unlimited = btn2 ? { text: btn2.textContent, segs: btn2.querySelectorAll('.wb-chat-quota-poolseg').length } : null;
+      unmount(m2);
+
+      // ⑦ 超过 queuePreview 上限（12 个号只回 2 个）：第 3 段灰色「其余 10 个账号」
+      setPool('dispatch', basePool({ pooledCount: 12, pooledRemain: 940, pooledAllocatable: 900 }));
+      const m3 = await mount();
+      const btn3 = m3.host.querySelector('[data-workbuddy-quota]');
+      const segs3 = btn3 ? [...btn3.querySelectorAll('.wb-chat-quota-poolseg')] : [];
+      if (segs3.length >= 3) {
+        segs3[2].dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const tipRest = document.querySelector('.wb-chat-quota-tip');
+      out.rest = {
+        segCount: segs3.length,
+        colors: segs3.map((s) => s.style.backgroundColor),
+        text: btn3 ? btn3.textContent : '',
+        tip: tipRest ? tipRest.textContent : '',
+      };
+      unmount(m3);
+      out.rest.tipAfterUnmount = !!document.querySelector('.wb-chat-quota-tip');
+
+      // ⑧ 仅异常换号（非协同）：仍按当前账号显示，不画账号池色条
+      setPool('failover', basePool());
+      const m4 = await mount();
+      const btn4 = m4.host.querySelector('[data-workbuddy-quota]');
+      out.failover = btn4 ? {
+        poolAttr: btn4.getAttribute('data-workbuddy-quota-pool'),
+        text: btn4.textContent,
+        segs: btn4.querySelectorAll('.wb-chat-quota-poolseg').length,
+      } : null;
+      unmount(m4);
+
+      window.__setRoute('/workbuddy/quota', origQuota);
+      window.__setRoute('/workbuddy/pool/config', origPool);
+      return out;
+    })()`);
+    if (!poolPill.found) {
+      problems.push(`账号池胶囊没有渲染出来：${JSON.stringify(poolPill.diag || null)}`);
+    }
+    else {
+      const main = poolPill.main;
+      if (main.poolAttr !== '1') problems.push(`账号池模式没有标记 data-workbuddy-quota-pool（实际 ${JSON.stringify(main.poolAttr)}）`);
+      if (main.accounts !== '2') problems.push(`账号池胶囊的账号数不对：${JSON.stringify(main.accounts)}`);
+      if (main.quotaAttr !== '660') problems.push(`账号池胶囊没有显示可用总池 660：${JSON.stringify(main.quotaAttr)}`);
+      if (!/积分 660/.test(main.text)) problems.push(`账号池胶囊文案不对：${JSON.stringify(main.text)}`);
+      if (main.segCount !== 2) problems.push(`账号池色条应有 2 段，实际 ${main.segCount}`);
+      if (main.colors[0] === main.colors[1] || !main.colors[0]) problems.push(`不同账号没有用不同颜色：${JSON.stringify(main.colors)}`);
+      if (String(main.grows[0]) !== '460' || String(main.grows[1]) !== '200') {
+        problems.push(`色条宽度比例没有按各号可用积分分配：${JSON.stringify(main.grows)}`);
+      }
+      if (!/WorkBuddy 账号池：660 积分 · 2 个账号/.test(main.title)) problems.push(`账号池胶囊 title 缺少总览：${main.title}`);
+      if (!/#1 Acct A · 460 积分 · 留底 40/.test(main.title) || !/#2 Acct B · 200 积分/.test(main.title)) {
+        problems.push(`账号池胶囊 title 缺少各号积分明细：${main.title}`);
+      }
+      if (poolPill.hoverB) {
+        if (!/Acct B/.test(poolPill.hoverB.text) || !/200 积分/.test(poolPill.hoverB.text)) {
+          problems.push(`悬停色块没有显示该账号积分：${poolPill.hoverB.text}`);
+        }
+        if (/Acct A|460/.test(poolPill.hoverB.text)) problems.push(`悬停提示混入了别的账号：${poolPill.hoverB.text}`);
+        if (poolPill.hoverB.visibility !== 'visible') problems.push(`悬停提示没有显示：${poolPill.hoverB.visibility}`);
+        if (poolPill.hoverB.position !== 'fixed') problems.push(`悬停提示应为 fixed 定位（不被裁、不撑宽）：${poolPill.hoverB.position}`);
+        if (poolPill.hoverB.inHost) problems.push('悬停提示挂在胶囊内部（会被宿主顶部工具区 overflow/层叠上下文裁住，应挂到 body）');
+        if (!/is-hovered/.test(poolPill.hoverB.hovered[1])) problems.push(`悬停的色块没有高亮：${JSON.stringify(poolPill.hoverB.hovered)}`);
+        if (!/is-hovering/.test(poolPill.hoverB.barClass)) problems.push(`悬停时色条没有进入 is-hovering 态：${poolPill.hoverB.barClass}`);
+        if (poolPill.hoverB.titleWhileHover) problems.push('悬停色块时原生 title 未收起（会与自绘提示叠两个浮层）');
+      } else problems.push('悬停色块后没有出现悬停提示');
+      if (!poolPill.hoverA || !/Acct A/.test(poolPill.hoverA.text) || !/460 积分/.test(poolPill.hoverA.text)) {
+        problems.push(`悬停第 1 个色块应显示 Acct A 460 积分：${poolPill.hoverA ? poolPill.hoverA.text : 'null'}`);
+      } else if (poolPill.hoverA.visibility !== 'visible') {
+        problems.push(`切换悬停色块后提示没有重新显示：${poolPill.hoverA.visibility}`);
+      }
+      if (poolPill.tipAfterLeave) problems.push('鼠标移出胶囊后悬停提示没有收起');
+      if (poolPill.refresh.posts < 1) problems.push('账号池模式下点击胶囊没有强制刷新积分');
+      if (!poolPill.refresh.urls.some((u) => /\/workbuddy\/pool\/config\?[^#]*refresh=1/.test(String(u)))) {
+        problems.push(`账号池模式下点击胶囊没有强制刷新各号余额：${JSON.stringify(poolPill.refresh.urls)}`);
+      }
+      if (!poolPill.poolFail) problems.push('账号池刷新失败后胶囊消失了');
+      else {
+        if (poolPill.poolFail.stillPool !== '1') problems.push('账号池刷新失败后胶囊被打回单账号口径（应沿用上次池数据）');
+        if (!/660/.test(poolPill.poolFail.text)) problems.push(`账号池刷新失败后丢了上次池余额：${poolPill.poolFail.text}`);
+        if (!/bad/.test(poolPill.poolFail.className)) problems.push('账号池刷新失败后胶囊没有标红');
+        if (!/协同池刷新失败：pool boom/.test(poolPill.poolFail.title)) problems.push(`账号池刷新失败原因没写进 title：${poolPill.poolFail.title}`);
+      }
+      if (!poolPill.unlimited || !/∞/.test(poolPill.unlimited.text) || poolPill.unlimited.segs !== 1) {
+        problems.push(`不限量账号池胶囊没有显示 ∞：${JSON.stringify(poolPill.unlimited)}`);
+      }
+      if (poolPill.rest.segCount !== 3) problems.push(`超过 8 个账号时应补一段灰色「其余账号」，实际 ${poolPill.rest.segCount} 段`);
+      if (poolPill.rest.colors[0] === poolPill.rest.colors[2]) problems.push('其余账号合并段颜色与账号色混在一起');
+      if (!/其余 10 个账号/.test(poolPill.rest.tip) || !/240 积分/.test(poolPill.rest.tip)) {
+        problems.push(`其余账号段的悬停提示不对：${poolPill.rest.tip}`);
+      }
+      if (!/积分 900/.test(poolPill.rest.text)) problems.push(`补齐其余账号后总池应仍为 900：${poolPill.rest.text}`);
+      if (poolPill.rest.tipAfterUnmount) problems.push('组件卸载后悬停提示仍留在 body 上（泄漏）');
+      if (!poolPill.failover || poolPill.failover.poolAttr !== null || poolPill.failover.segs !== 0 || !/积分 500/.test(poolPill.failover.text)) {
+        problems.push(`仅异常换号模式应维持单账号口径：${JSON.stringify(poolPill.failover)}`);
+      }
+      console.log(`账号池胶囊：${main.segCount} 色段 / 总池 ${main.quotaAttr} / 悬停=${JSON.stringify(poolPill.hoverB ? poolPill.hoverB.text : '')}`);
+    }
+  }
+
   // 空会话登录入口 + 每轮积分：直接挂载两个聊天页组件验证（不依赖宿主 DOM）
   {
     const chatBits = await page.cdp.evaluate(`(async () => {
