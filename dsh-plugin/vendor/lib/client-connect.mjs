@@ -109,6 +109,17 @@ function opencodeGlobalDir() {
 }
 
 /**
+ * Pi coding agent 的配置目录。
+ *
+ * 官方通过 `PI_CODING_AGENT_DIR` 重定位（`--agent-dir` 也是在启动时设它），
+ * 未设置时默认 `~/.pi/agent`。
+ */
+function piAgentDir() {
+  const env = process.env.PI_CODING_AGENT_DIR;
+  return env && env.trim() ? env.trim() : join(homeDir(), '.pi', 'agent');
+}
+
+/**
  * 支持的客户端。`format` 决定用哪套合并逻辑；`e2e` 是**本机真实跑通**的标注：
  *   `true`  —— 在本机装了、写过、验过往返（Codex）
  *   `false` —— 按官方 schema 实现，并有临时目录往返单测，但本机没装该客户端，
@@ -185,6 +196,20 @@ export const CONNECT_CLIENTS = [
       }
       return join(dir, 'opencode.json');
     },
+    e2e: false,
+  },
+  {
+    /**
+     * Pi coding agent：只写 `$PI_CODING_AGENT_DIR/models.json` 里的
+     * `providers.workbuddy`，不碰 `settings.json`（保留用户已有的默认 provider、
+     * 扩展与 compaction 等偏好；在 Pi 里通过 `/model` 或 `--model workbuddy/<id>` 选择）。
+     */
+    id: 'pi',
+    label: 'Pi',
+    format: 'json',
+    overrideEnv: 'WORKBUDDY_PI_MODELS',
+    clientEnv: 'PI_CODING_AGENT_DIR',
+    defaultPath: () => join(piAgentDir(), 'models.json'),
     e2e: false,
   },
   {
@@ -910,6 +935,76 @@ function mergeOpencode(text, ctx) {
   return merged;
 }
 
+const PI_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function piThinkingLevelMap(m) {
+  if (!Array.isArray(m.efforts)) return null;
+  const allowed = new Set(m.efforts.filter((e) => PI_EFFORT_ORDER.includes(e)));
+  if (!allowed.size) return null;
+  const tmap = {};
+  if (m.canDisableThinking === true) tmap.off = 'off';
+  else if (m.onlyReasoning === true) tmap.off = null;
+  for (const lvl of ['minimal', 'low', 'medium', 'high']) {
+    tmap[lvl] = allowed.has(lvl) ? lvl : null;
+  }
+  for (const lvl of ['xhigh', 'max']) {
+    if (allowed.has(lvl)) tmap[lvl] = lvl;
+  }
+  return tmap;
+}
+
+/** 段落合并：Pi 的 `models.json`。仅管理 `providers.workbuddy`，不动 `settings.json`。 */
+function mergePi(text, ctx) {
+  const parsed = jsonParseSmart(text ?? '{}', 'models.json');
+  const providersValue = parsed.ok && parsed.value && typeof parsed.value === 'object'
+    ? parsed.value.providers
+    : undefined;
+  const providersBlocked = providersValue !== undefined
+    && (providersValue === null || typeof providersValue !== 'object' || Array.isArray(providersValue));
+
+  const rawModels = Array.isArray(ctx.models) ? [...ctx.models] : [];
+  if (ctx.model && !rawModels.some((m) => m && m.id === ctx.model)) {
+    rawModels.push({ id: ctx.model, name: ctx.model, context: 128000, maxOutput: 8192 });
+  }
+  const models = [];
+  const seen = new Set();
+  for (const m of rawModels) {
+    if (!m || !m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    const tmap = piThinkingLevelMap(m);
+    const reasoning = m.reasoning === true || Boolean(tmap);
+    const entry = {
+      id: m.id,
+      name: m.name || m.id,
+      reasoning,
+      input: m.images === true ? ['text', 'image'] : ['text'],
+      contextWindow: m.context || 128000,
+      maxTokens: m.maxOutput || 8192,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    if (tmap) entry.thinkingLevelMap = tmap;
+    models.push(entry);
+  }
+
+  const patch = providersBlocked
+    ? {}
+    : {
+      'providers.workbuddy': {
+        name: 'WorkBuddy (local bridge)',
+        baseUrl: ctx.baseUrlOpenAI,
+        api: 'openai-completions',
+        apiKey: ctx.token,
+        compat: { supportsStore: false, supportsDeveloperRole: false },
+        models,
+      },
+    };
+  const merged = mergeByPaths(text, patch);
+  if (providersBlocked && Array.isArray(merged.skipped)) {
+    merged.skipped.push('providers.workbuddy');
+  }
+  return merged;
+}
+
 /**
  * 通用 JSON 合并：给一组键路径 → 值，改完重新序列化。
  *
@@ -1518,6 +1613,7 @@ function planMerge(client, text, ctx) {
   if (client.format === 'toml') return mergeCodex(text, ctx);
   if (client.id === 'claude') return mergeClaude(text, ctx);
   if (client.id === 'opencode') return mergeOpencode(text, ctx);
+  if (client.id === 'pi') return mergePi(text, ctx);
   return { error: `未知客户端格式：${client.id}` };
 }
 
@@ -1767,6 +1863,9 @@ export async function buildConnectBase() {
        */
       efforts: Array.isArray(m.reasoning_efforts) ? m.reasoning_efforts : null,
       onlyReasoning: m.only_reasoning === true,
+      canDisableThinking: m.can_disable_thinking === true,
+      reasoning: m.supports_reasoning === true || m.capabilities?.reasoning === true,
+      images: m.supports_images === true || m.capabilities?.vision === true,
     });
   }
   const models = all
@@ -2446,11 +2545,17 @@ export function verifyWritten(client, ctx) {
       ...(ctx.outputWindow > 0 ? [['env.CLAUDE_CODE_MAX_OUTPUT_TOKENS', String(ctx.outputWindow)]] : []),
       ...(ctx.anthropicFastModel ? [['env.ANTHROPIC_DEFAULT_HAIKU_MODEL', ctx.anthropicFastModel]] : []),
     ]
-    : [
-      ['provider.workbuddy.options.baseURL', ctx.baseUrlOpenAI],
-      ['provider.workbuddy.options.apiKey', ctx.token],
-      ['model', `workbuddy/${ctx.model}`],
-    ];
+    : client.id === 'pi'
+      ? [
+        ['providers.workbuddy.baseUrl', ctx.baseUrlOpenAI],
+        ['providers.workbuddy.api', 'openai-completions'],
+        ['providers.workbuddy.apiKey', ctx.token],
+      ]
+      : [
+        ['provider.workbuddy.options.baseURL', ctx.baseUrlOpenAI],
+        ['provider.workbuddy.options.apiKey', ctx.token],
+        ['model', `workbuddy/${ctx.model}`],
+      ];
   const bad = need.filter(([p, v]) => getPath(root, p) !== v).map(([p]) => p);
 
   // 多模型：声明的模型一个都不能少（少一个 = TUI/选择器里选不到它）
@@ -2460,6 +2565,10 @@ export function verifyWritten(client, ctx) {
       const missing = ids.filter((i) => !listed.has(i));
       if (missing.length) bad.push(`modelPicker 里的 ${missing.join(' / ')}`);
     }
+  } else if (client.id === 'pi') {
+    const declared = new Set((getPath(root, 'providers.workbuddy.models') || []).map((m) => m?.id).filter(Boolean));
+    const missing = ids.filter((i) => !declared.has(i));
+    if (missing.length) bad.push(`providers.workbuddy.models 里的 ${missing.join(' / ')}`);
   } else {
     const declared = new Set(Object.keys(getPath(root, 'provider.workbuddy.models') || {}));
     const missing = ids.filter((i) => !declared.has(i));
@@ -2577,6 +2686,10 @@ function readModelFromConfig(client) {
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return '';
   if (client.id === 'claude') return String(getPath(parsed.value, 'env.ANTHROPIC_MODEL') || '');
+  if (client.id === 'pi') {
+    const list = getPath(parsed.value, 'providers.workbuddy.models');
+    return Array.isArray(list) && list[0]?.id ? String(list[0].id) : '';
+  }
   return String(getPath(parsed.value, 'model') || '').replace(/^workbuddy\//, '');
 }
 
@@ -2591,9 +2704,9 @@ function readTokenFromConfig(client) {
   }
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return null;
-  return client.id === 'claude'
-    ? getPath(parsed.value, 'env.ANTHROPIC_API_KEY') || null
-    : getPath(parsed.value, 'provider.workbuddy.options.apiKey') || null;
+  if (client.id === 'claude') return getPath(parsed.value, 'env.ANTHROPIC_API_KEY') || null;
+  if (client.id === 'pi') return getPath(parsed.value, 'providers.workbuddy.apiKey') || null;
+  return getPath(parsed.value, 'provider.workbuddy.options.apiKey') || null;
 }
 
 /**
@@ -2670,6 +2783,9 @@ export function clientMode(client) {
       return 'native';
     }
   }
+  if (client.id === 'pi') {
+    return getPath(root, 'providers.workbuddy') ? 'bridge' : 'native';
+  }
   return getPath(root, 'provider.workbuddy') ? 'bridge' : 'native';
 }
 
@@ -2697,6 +2813,10 @@ export function currentModelFor(client) {
   }
   const parsed = jsonParseSmart(text, clientPath(client));
   if (!parsed.ok) return null;
+  if (client.id === 'pi') {
+    // models.json 不保存全局默认模型，默认选择留在 settings.json 里由用户掌控
+    return null;
+  }
   const raw = client.id === 'claude'
     ? getPath(parsed.value, 'env.ANTHROPIC_MODEL')
     : getPath(parsed.value, 'model');
@@ -2751,6 +2871,9 @@ export function currentModelsFor(client, base) {
     if (client.id === 'claude') {
       ids = (getPath(root, 'modelPicker.options') || []).map((o) => o?.model).filter(Boolean);
       if (!ids.length && getPath(root, 'env.ANTHROPIC_MODEL')) ids = [getPath(root, 'env.ANTHROPIC_MODEL')];
+    } else if (client.id === 'pi') {
+      const list = getPath(root, 'providers.workbuddy.models');
+      ids = Array.isArray(list) ? list.map((m) => m?.id).filter(Boolean) : [];
     } else {
       ids = Object.keys(getPath(root, 'provider.workbuddy.models') || {});
       if (!ids.length && getPath(root, 'model')) ids = [String(getPath(root, 'model')).replace(/^workbuddy\//, '')];
