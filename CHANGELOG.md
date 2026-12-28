@@ -17,6 +17,28 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.31.0] - 2026-12-28
+
+### Added
+
+- **客户端一键接入支持 Pi coding agent（PR #51）**：
+  - 新增 `pi` 客户端（默认 `~/.pi/agent/models.json`，跟随 `PI_CODING_AGENT_DIR`，可用 `WORKBUDDY_PI_MODELS` 显式覆盖）；只管理 `providers.workbuddy`，不碰用户的 `settings.json`，保留其它 provider 与既有偏好。
+  - 写入 `baseUrl` / `api: "openai-completions"` / `apiKey` / `compat` 与模型条目（`id`、`name`、`reasoning`、`input`、`contextWindow`、`maxTokens`、`cost`、按实测档位生成的 `thinkingLevelMap`）；复用现有备份、幂等、验证、模式切换与撤销逻辑。
+  - 控制台客户端接入页签与 `npm run connect`（`apply / verify / undo / native / bridge`）自动覆盖 Pi；文档补充 Pi 接入说明与兼容性标注（`e2e: false`，未在真实 Pi 内实跑）。
+
+### Fixed
+
+- **非 desktop profile 诊断误报（issue #52）**：
+  - 根因：`config.dsh.profileDir` 写死 `<DSH_HOME>/profiles/desktop`，插件装在 `web` / `acp` 等 profile 时 `readDshStatus()` 读错 profile，导致 `dsh 模型路由` / `凭据引用` 误报失败、`profile bundles` 统计错位。
+  - `config.dsh.profileDir` 现支持 `DSH_PROFILE_DIR` > `DSH_PROFILE` > 自动探测（优先声明了 `dsh-plugin-workbuddy` / `workbuddy-to-dsh` 的 profile，desktop 优先，多命中按名称排序；无命中回退 desktop → 唯一 profile → desktop），新增 `config.dsh.profile`；保持 getter 惰性求值。
+  - 插件端 `resolveDshPaths()` 与 `config.mjs` 共用 `lib/find-dsh.mjs` 的 `detectDshProfile()`，避免旧路由清理指向错误 profile；`readDshStatus()` 返回 `profile` / `profileDir` 并补全缓存指纹。
+  - `shortAuthDir()` 改用平台路径分隔符，修正 macOS/Linux 上显示为 `.workbuddy\auth` 的问题。
+  - `tools/doctor.mjs` 打印当前选中的 dsh profile 与目录（`--bundle` 同步带上）。
+
+### Tests
+
+- 新增 `lib/config.test.mjs` profile 选择/覆盖/惰性 5 组、`lib/dsh.test.mjs` web profile 原生路由识别、`dsh-plugin/tests/plugin.test.mjs` 插件端 profile 自动探测用例；`lib/client-connect.test.mjs` 含 4 组 Pi 用例；`npm run release:check` 全绿。
+
 ## [1.30.1] - 2026-12-27
 
 ### Fixed
