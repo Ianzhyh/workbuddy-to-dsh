@@ -17,6 +17,21 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.31.1] - 2026-12-28
+
+### Fixed
+
+- **官方 npm 直装装到旧版 1.29.0（不支持 DSH 0.4）**：
+  - 根因：1.30.0 / 1.30.1 / 1.31.0 只发了 GitHub Release，没有同步发布到 npm；npm 上仍是 1.29.0，其 `engines.dsh` 不含 0.4，DSH 0.4 的官方安装会判定不兼容。
+  - 本版本同步发布到 npm 官方源，`dsh plugin --profile desktop add workbuddy-to-dsh` 现在直接安装 1.31.1（`engines.dsh` 覆盖 0.4），无需再手动指定 GitHub 地址或 tgz。
+
+### Changed
+
+- **图片附件改由 DSH 原生缩放/转码（DSH 0.4 自定义路由预算）**：
+  - `imageRequestTarget` 不再原样透传：按 DSH 0.4 给自定义 OpenAI 兼容路由的默认预算（总像素 2048×2048、单边 2000、单图 786432 字节）返回等比缩小后的宽高，小图不放大。
+  - 插件读取图片改为调用 `attachments.readImageRequest(ref, target)`，由 DSH 统一缩放、转码并复用请求图片缓存（旧版 DSH 无此方法时仍退回 `readImage(ref)`）；媒体类型跟随转码结果，长截图不再原图直发上游网关。
+  - 测试：`dsh-plugin/tests/adapter.test.mjs` 新增长截图/大图/竖图缩放用例；`dsh-plugin/tests/plugin.test.mjs` 新增 `readImageRequest` 链路用例。
+
 ## [1.31.0] - 2026-12-28
 
 ### Added

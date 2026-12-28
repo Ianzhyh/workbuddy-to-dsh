@@ -123,7 +123,7 @@ workbuddy-to-dsh
 也可以走命令行（安装路线、验收清单与故障排查见 [docs/INSTALL.md](docs/INSTALL.md)）：
 
 ```sh
-# 推荐：npm 直装（国内镜像 registry.npmmirror.com 已同步）
+# 推荐：npm 直装（1.31.1 起支持 dsh 0.4，官方源已发布）
 dsh plugin --profile desktop add workbuddy-to-dsh
 
 # 备用：GitHub 直装（无需经过 npm）
@@ -216,7 +216,7 @@ dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 
 # 方式二：release 附件（tgz 安装包，无构建、无需 allowBuilds 授权）
 #   从 GitHub Releases 下载 dsh-plugin-workbuddy-<版本>.tgz 后：
-dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.31.0.tgz
+dsh plugin --profile desktop add ./dsh-plugin-workbuddy-1.31.1.tgz
 
 # 方式三：从源码（插件在 dsh-plugin/ 子目录，接第 1 步的 git clone）
 dsh plugin --profile desktop add workbuddy-to-dsh/dsh-plugin

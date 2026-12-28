@@ -89,10 +89,9 @@ dsh plugin --profile desktop add github:Ianzhyh/workbuddy-to-dsh
 > import 的 `vendor/lib/failover.mjs`（共享的限流切号判定）会随根包带上。
 > 完整 vendor 只用于路线 A / B 的单文件夹分发。
 
-### 路线 D：npm 包名（发布后可用）
+### 路线 D：npm 包名（已发布，推荐）
 
-根包 `workbuddy-to-dsh` 已按可发布形态准备好（`private: false` + `publishConfig`）。
-维护者发布一次后，对方在「添加插件」里直接填 `workbuddy-to-dsh`，或：
+根包 `workbuddy-to-dsh` 已发布到 npm（1.31.1 起 `engines.dsh` 覆盖 0.4；旧版 1.29.0 不支持 0.4，DSH 0.4 会判不兼容）。在「添加插件」里直接填 `workbuddy-to-dsh`，或：
 
 ```sh
 dsh plugin --profile desktop add workbuddy-to-dsh
