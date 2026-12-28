@@ -647,3 +647,12 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   2. 插件状态快照补 `dsh.profile`；`tools/doctor.mjs` 打印当前 profile 与目录（`--bundle` 同步带上）。
   3. 补齐 Pi 接入文档：README / README.en / docs/CONFIGURATION（一键接入清单、多模型表、环境变量覆盖 `PI_CODING_AGENT_DIR` / `WORKBUDDY_PI_MODELS`、兼容性如实标注 `e2e:false`）、`tools/connect.mjs` 用法注释。
   4. 新增插件端 profile 自动探测用例（`dsh-plugin/tests/plugin.test.mjs`）；验证：`lib/config.test.mjs` + `lib/dsh.test.mjs` + `lib/find-dsh.test.mjs` 54/54、`plugin.test.mjs` 59/59、`check:types`/`lint`/`vendor:check` 通过。
+
+## 25. v1.31.0 发布与线上验证记录（2026-12-28 追加）
+
+- 版本：`1.31.0`（5 处版本号 + CHANGELOG `[1.31.0] - 2026-12-28` + README tgz 名）；提交：`015cb01`（#52 修复）、`14a8164`（合并 PR #51）、`e162d1d`（profile 探测共享 / Pi 文档 / doctor）、`e8ad076`（release）、`f7647c1`（根包允许共享 find-dsh）。
+- 门禁：`npm run release:check` 全绿（vendor:check / check:pack / check:types / lint / test:lib 444 / test:bridge 487 / test:plugin 499 pass + 1 skip / verify:standalone / verify:github / release:drill）；`verify:github` 增加 `dsh-plugin/vendor/lib/find-dsh.mjs` 白名单（插件宿主静态 import，根包形态必需）。
+- 打包：`npm run pack:plugin` → `dsh-plugin/dsh-plugin-workbuddy-1.31.0.tgz`（1,771,299 字节，119 个文件），sidecar sha256 `bff51203b0f8ad4ff0601f561409ee34eb6236523b27f4f2a59da03083b4f0e6`。
+- 发布：推送 `main`（edd92aa..f7647c1）与 tag `v1.31.0`；GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.31.0 ；PR #51 状态 MERGED（mergeCommit 14a8164），issue #52 已评论并关闭（comment 8135437936）。
+- 线上验证：`npm run verify:release` 通过——线上产物与本地逐字节一致、sidecar 与 tgz SHA256 一致、包内 119 项文件、17 项关键文件齐全、14 项逐文件比对通过。
+- 回复：已在 Discussion #50 回帖说明 #52 修复、PR #51（Pi 接入）、文档补齐与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20814835
