@@ -227,3 +227,127 @@ test('switchAccount：目标拥有健康插件凭据时直接免重启热切（�
     /环境变量锁定为 desktop/,
   );
 });
+
+/**
+ * 切到「只有桌面登录文件」的账号时，来源还停在 plugin 的场景。
+ *
+ * 模拟真实桥：重启后按当前来源挑凭据。来源是 plugin 时，目标账号没有插件凭据，
+ * 桥仍会选中旧的插件账号（u1），与目标桌面账号（u2）不一致 → 切换被回滚。
+ */
+function makeSourceSwitchHarness({ configured = 'plugin', envPinned = false } = {}) {
+  const calls = [];
+  let source = configured;
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'desktop-uid' }),
+    bridgeHealth: async () => ({ running: true, ok: true, body: { auth: { source } } }),
+    bridgeAuthCredentials: async () => ({
+      credentials: [
+        { uid: 'u1', region: 'cn', nickname: 'OldPlugin', expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+      ],
+    }),
+    bridgeAuthSource: async () => ({ configured: source, envPinned }),
+    bridgeAuthActive: async (uid) => { calls.push(`active:${uid}`); return { ok: true }; },
+    bridgeSetAuthSource: async (next) => {
+      calls.push(`source:${next}`);
+      if (envPinned) return { ok: false, error: `credential source is pinned by WORKBUDDY_CREDENTIAL_SOURCE=${configured}` };
+      source = next;
+      return { ok: true, configured: next };
+    },
+    clearProbeResults: () => { calls.push('clearProbe'); },
+    invalidateQuotaCache: () => { calls.push('invalidateQuota'); },
+    switchDesktopAccount: async (file) => {
+      calls.push(`desktop:${file}`);
+      if (source === 'plugin') {
+        return {
+          switched: false,
+          restarted: false,
+          rolledBack: true,
+          error: '桥登录的账号与目标不一致（目标 u2，实际 u1）；已恢复原账号',
+        };
+      }
+      return { switched: true, restarted: true, account: { name: file }, source };
+    },
+  };
+  const stepCalls = () => calls.filter((c) => c.startsWith('source:') || c.startsWith('desktop:'));
+  return { deps, calls, stepCalls, source: () => source };
+}
+
+test('switchAccount：来源停在 plugin 时切到纯桌面账号，先改来源再重启桥（回归）', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin' });
+  const out = await switchAccount('b.info', {}, h.deps);
+  assert.equal(out.switched, true, out.error);
+  assert.equal(out.restarted, true);
+  assert.deepEqual(h.stepCalls(), ['source:auto', 'desktop:b.info'], '必须先解除 plugin 来源，再按目标文件重启桥');
+  assert.equal(h.source(), 'auto');
+});
+
+test('switchAccount：forceDesktop 且来源为 plugin 时先切到 desktop 再重启桥', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin' });
+  const out = await switchAccount('b.info', { forceDesktop: true }, h.deps);
+  assert.equal(out.switched, true, out.error);
+  assert.deepEqual(h.stepCalls(), ['source:desktop', 'desktop:b.info']);
+  assert.equal(h.source(), 'desktop');
+});
+
+test('switchAccount：切桌面失败时把来源恢复为 plugin，不留在半切换状态', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin' });
+  h.deps.switchDesktopAccount = async (file) => {
+    h.calls.push(`desktop:${file}`);
+    return { switched: false, restarted: false, rolledBack: true, error: '新进程启动失败：EADDRINUSE' };
+  };
+  const out = await switchAccount('b.info', {}, h.deps);
+  assert.equal(out.switched, false);
+  assert.match(out.error, /EADDRINUSE/);
+  assert.deepEqual(h.stepCalls(), ['source:auto', 'desktop:b.info', 'source:plugin']);
+  assert.equal(h.source(), 'plugin');
+});
+
+test('switchAccount：switchDesktopAccount 抛错时也恢复来源并保留原错误', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin' });
+  h.deps.switchDesktopAccount = async (file) => {
+    h.calls.push(`desktop:${file}`);
+    throw new Error('该账号登录已过期（b.info），请先在 WorkBuddy 客户端重新登录该账号后再切换');
+  };
+  await assert.rejects(() => switchAccount('b.info', {}, h.deps), /登录已过期/);
+  assert.deepEqual(h.stepCalls(), ['source:auto', 'desktop:b.info', 'source:plugin']);
+  assert.equal(h.source(), 'plugin');
+});
+
+test('switchAccount：来源为 auto / desktop 时不前置改来源；forceDesktop 成功后仍按原行为钉到 desktop', async () => {
+  const autoH = makeSourceSwitchHarness({ configured: 'auto' });
+  const out1 = await switchAccount('b.info', {}, autoH.deps);
+  assert.equal(out1.switched, true, out1.error);
+  assert.deepEqual(autoH.stepCalls(), ['desktop:b.info'], 'auto 来源不该被前置改写');
+
+  const autoForceH = makeSourceSwitchHarness({ configured: 'auto' });
+  const out2 = await switchAccount('b.info', { forceDesktop: true }, autoForceH.deps);
+  assert.equal(out2.switched, true, out2.error);
+  assert.deepEqual(autoForceH.stepCalls(), ['desktop:b.info', 'source:desktop'], 'forceDesktop 成功后保持原有的来源同步');
+
+  const desktopH = makeSourceSwitchHarness({ configured: 'desktop' });
+  const out3 = await switchAccount('b.info', {}, desktopH.deps);
+  assert.equal(out3.switched, true, out3.error);
+  assert.deepEqual(desktopH.stepCalls(), ['desktop:b.info']);
+});
+
+test('switchAccount：前置改来源失败时直接返回失败，不停桥、不重启', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin' });
+  h.deps.bridgeSetAuthSource = async (next) => {
+    h.calls.push(`source:${next}`);
+    throw new Error('HTTP 500 upstream exploded');
+  };
+  const out = await switchAccount('b.info', {}, h.deps);
+  assert.equal(out.switched, false);
+  assert.match(out.error, /切换凭据来源到 auto 失败.*HTTP 500/);
+  assert.deepEqual(h.stepCalls(), ['source:auto']);
+  assert.ok(!h.calls.some((c) => c.startsWith('desktop:')), '来源没改成就不该动桌面登录文件与桥');
+});
+
+test('switchAccount：来源被环境变量锁定为 plugin 时切桌面账号直接拒绝，不动桥', async () => {
+  const h = makeSourceSwitchHarness({ configured: 'plugin', envPinned: true });
+  const out = await switchAccount('b.info', {}, h.deps);
+  assert.equal(out.switched, false);
+  assert.match(out.error, /环境变量锁定为 plugin/);
+  assert.deepEqual(h.stepCalls(), [], '已知被锁定时不该尝试停桥/重启');
+  assert.equal(h.source(), 'plugin');
+});

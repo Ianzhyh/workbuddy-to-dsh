@@ -1627,15 +1627,86 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
     throw new Error(`无法切换到插件账号：${target}`);
   }
 
-  const res = await api.switchDesktopAccount(target);
-  if (res?.switched) {
-    // 之前若是 plugin 来源，切到桌面账号后把来源同步回 desktop/auto，确保本次切换真正生效。
+  /*
+   * 纯桌面账号：来源还停在 plugin 时，必须在重启桥**之前**解除。
+   *
+   * switchDesktopAccount 会停桥、用目标登录文件重新起桥；桥启动时按当前来源
+   * 挑凭据。来源仍是 plugin 而目标账号没有插件凭据（只有桌面 .info）时，桥仍会
+   * 选中旧的插件账号，账号核对不一致 → 回滚。之前把来源同步放在 switched===true
+   * 之后，而成功的前提正是来源已不是 plugin，永远走不到。
+   */
+  let sourceBefore = null;
+  try {
+    sourceBefore = await api.bridgeAuthSource();
+  } catch { /* 桥未运行 / 读不到来源：下面按非 plugin 处理 */ }
+  const sourceWasPlugin = String(sourceBefore?.configured || '') === 'plugin';
+  const desiredSource = forceDesktop ? 'desktop' : 'auto';
+  let sourceChanged = false;
+  if (sourceWasPlugin) {
+    if (sourceBefore?.envPinned === true) {
+      return {
+        switched: false,
+        restarted: false,
+        error: `当前凭据来源被环境变量锁定为 plugin，无法切换到桌面账号；请取消 WORKBUDDY_CREDENTIAL_SOURCE=plugin 后重试`,
+      };
+    }
+    let src = null;
     try {
-      const srcRes = await api.bridgeAuthSource().catch(() => null);
-      if (srcRes && srcRes.envPinned !== true && (forceDesktop || srcRes.configured === 'plugin')) {
-        await api.bridgeSetAuthSource(forceDesktop ? 'desktop' : 'auto');
-      }
-    } catch { /* 来源同步失败不覆盖已成功的切号，由界面提示 */ }
+      src = await api.bridgeSetAuthSource(desiredSource);
+    } catch (error) {
+      return {
+        switched: false,
+        restarted: false,
+        error: `切换凭据来源到 ${desiredSource} 失败：${error?.message || error}`,
+      };
+    }
+    if (src?.ok === false) {
+      return {
+        switched: false,
+        restarted: false,
+        error: src.error || `切换凭据来源到 ${desiredSource} 失败`,
+      };
+    }
+    sourceChanged = true;
+  }
+
+  const rollbackSource = async () => {
+    if (!sourceChanged) return '';
+    try {
+      const restored = await api.bridgeSetAuthSource('plugin');
+      if (restored?.ok === false) return restored.error || '未知原因';
+      return '';
+    } catch (error) {
+      return String(error?.message || error);
+    }
+  };
+
+  let res;
+  try {
+    res = await api.switchDesktopAccount(target);
+  } catch (error) {
+    const restoreError = await rollbackSource();
+    if (restoreError) {
+      error.message = `${error?.message || error}（凭据来源未能恢复为 plugin：${restoreError}）`;
+    }
+    throw error;
+  }
+  if (res?.switched) {
+    /*
+     * forceDesktop 且来源原本是 auto/desktop：成功后仍按原行为把来源钉到 desktop。
+     * 来源是 plugin 时前面已经切到目标来源，不重复写。
+     */
+    if (!sourceChanged && forceDesktop) {
+      try {
+        const srcRes = await api.bridgeAuthSource().catch(() => null);
+        if (srcRes && srcRes.envPinned !== true) await api.bridgeSetAuthSource('desktop');
+      } catch { /* 来源同步失败不覆盖已成功的切号，由界面提示 */ }
+    }
+    return res;
+  }
+  const restoreError = await rollbackSource();
+  if (restoreError && res && typeof res === 'object') {
+    res.error = `${res.error || '切换失败'}（凭据来源未能恢复为 plugin：${restoreError}）`;
   }
   return res;
 }
