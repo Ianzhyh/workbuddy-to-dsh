@@ -124,6 +124,11 @@ try {
      * 与 failover/limits 同理，根包形态下只能从同一路径取，必须进根包。
      */
     'dsh-plugin/vendor/lib/node-runtime.mjs',
+    /*
+     * profile 自动探测：插件宿主入口静态 import 它（`../vendor/lib/find-dsh.mjs`），
+     * 根包形态下只能从同一路径取，必须进根包（issue #52）。
+     */
+    'dsh-plugin/vendor/lib/find-dsh.mjs',
     'dsh-plugin/vendor/LICENSE',
     'dsh-plugin/vendor/NOTICE.md',
     'dsh-plugin/vendor/.env.example',
