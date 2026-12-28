@@ -679,3 +679,10 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   3. `bridge/launch.mjs`：独立启动器轮询桥脚本指纹（大小 + mtime + 内容哈希），检测到 `bridge/workbuddy-bridge.mjs` 更新后自动终止并拉起新进程；`WORKBUDDY_BRIDGE_WATCH_MS` 可调轮询间隔（默认 1500ms）。控制台/托盘的一键更新原本就会自动重启桥和控制台，保持不变。
   4. 测试：`dsh-plugin/tests/plugin-update.test.mjs` 覆盖更新/回滚调用 `onApplied` 与回调失败不推翻更新；手工演练 `bridge/launch.mjs` 检测脚本变化后子进程 PID 变化且日志出现自动重启。
 - **验证**：`node --test dsh-plugin/tests/plugin-update.test.mjs` 30/30；`npm run release:check` 全绿（lib 444、bridge 487、plugin 502 pass + 1 skip，verify:standalone / verify:github / release:drill 通过）。
+
+## 28. v1.31.1 / v1.31.2 发布、npm 修复与 dsh-go-market 投稿（2026-12-28 追加）
+
+- **v1.31.1（npm 修复官方直装）**：npm 上最新长期停留在 1.29.0（`engines.dsh` 不含 0.4），DSH 0.4 官方「添加插件」会判不兼容；1.31.1 同步发布到 npm 官方源，`dsh plugin add workbuddy-to-dsh` 直接装到兼容 0.4 的版本。提交 `853879a`（图片缩放）、`9f179b8`（release）。
+- **v1.31.2（升级后自动重启桥）**：提交 `4b3a28d`（插件 `onApplied` 钩子 + 本地 `bridge/launch.mjs` 脚本变更自动重启）、`30675dc`（release）；npm 已发布 1.31.2，GitHub Release 资产 1,773,368 字节，sidecar SHA256 `5a1134ac6cd190c0b210ea8fb7bd63f08e6b6e83d2f20db2341f03fa47576ba0`。
+- **验证**：`npm run release:check` 全绿（lib 444、bridge 487、plugin 502 pass + 1 skip；verify:standalone / verify:github / release:drill 通过）；`npm run verify:release` 通过（线上产物逐字节一致、sidecar 一致、119 项文件）。
+- **市场投稿**：fork `Ianzhyh/dsh-go-market`，分支 `add-workbuddy-to-dsh` 新增 `plugins/workbuddy-to-dsh.json`（`workbuddy-to-dsh@1.31.2`，category models，tags provider/quota/desktop/import）；本地 `node scripts/check.mjs plugins/workbuddy-to-dsh.json` 通过（无 denials，risk=medium，dshGo adapted native-slots/native-cards，ohos 静态扫描 partial）；PR：https://github.com/ccch1mneyyy/dsh-go-market/pull/985
