@@ -638,3 +638,12 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   4. 测试：`lib/config.test.mjs` 新增 5 组 profile 选择/覆盖/惰性用例；`lib/dsh.test.mjs` 新增 web profile 原生路由识别用例（复现 #52）；`lib/diagnostics.authfiles.test.mjs` 改用 `sep` 断言跨平台一致。
   5. 文档：`docs/CONFIGURATION.md` 补充 `DSH_PROFILE` / `DSH_PROFILE_DIR` 与 `config.dsh.profile`。
 - **验证**：`node --test lib/config.test.mjs lib/dsh.test.mjs lib/diagnostics.authfiles.test.mjs` 51/51 通过。
+
+## 24. 合并 PR #51（Pi 接入）与一轮优化（2026-12-28 追加）
+
+- **合并 PR #51**：在 `feat/connect-pi` 提交（a368415）上验证 `lib/client-connect.test.mjs` 94/94、`vendor:check`、`check:types`、`lint` 通过后，本地 merge 到 main（merge commit `14a8164`），保留线性发布前的合并记录。
+- **优化**：
+  1. 把 dsh profile 自动探测抽到 `lib/find-dsh.mjs` 的 `detectDshProfile()`，`config.mjs` 与插件 `dsh-plugin/lib/index.js` 的 `resolveDshPaths()` 共用；插件端未设 `DSH_PROFILE*` 时也会选中实际装了插件的 profile，避免旧路由清理改错文件（同 issue #52 类问题）。
+  2. 插件状态快照补 `dsh.profile`；`tools/doctor.mjs` 打印当前 profile 与目录（`--bundle` 同步带上）。
+  3. 补齐 Pi 接入文档：README / README.en / docs/CONFIGURATION（一键接入清单、多模型表、环境变量覆盖 `PI_CODING_AGENT_DIR` / `WORKBUDDY_PI_MODELS`、兼容性如实标注 `e2e:false`）、`tools/connect.mjs` 用法注释。
+  4. 新增插件端 profile 自动探测用例（`dsh-plugin/tests/plugin.test.mjs`）；验证：`lib/config.test.mjs` + `lib/dsh.test.mjs` + `lib/find-dsh.test.mjs` 54/54、`plugin.test.mjs` 59/59、`check:types`/`lint`/`vendor:check` 通过。

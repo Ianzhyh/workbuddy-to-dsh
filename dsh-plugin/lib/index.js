@@ -31,7 +31,7 @@ import {
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { BridgeClient, BridgeSupervisor, BRIDGE_SCRIPT_REL } from './bridge.mjs';
@@ -47,6 +47,7 @@ import {
   formatRejectedEnvWarning,
   formatDotenvSensitiveWarning,
 } from '../vendor/lib/env-file.mjs';
+import { detectDshProfile } from '../vendor/lib/find-dsh.mjs';
 export { readProjectEnv };
 /*
  * 用量上限（跨账号）的收集 / 合并 / 恢复时间兜底 —— **与控制台共用一份实现**。
@@ -1110,12 +1111,35 @@ export function collectBridgeExtraEnv(projectEnv = {}, env = process.env) {
   return out;
 }
 
-/** dsh home / profile 目录（旧路由清理要用）。 */
-function resolveDshPaths() {  const home = process.env.DSH_HOME || join(homedir(), '.dsh');
-  const profile = process.env.DSH_PROFILE || 'desktop';
-  const profileDir = process.env.DSH_PROFILE_DIR || join(home, 'profiles', profile);
+/**
+ * dsh home / profile 目录（旧路由清理、面板诊断要用）。
+ *
+ * 优先级与 `config.mjs` 的 `config.dsh.profileDir` 一致：
+ * `DSH_PROFILE_DIR` > `DSH_PROFILE` > 自动探测实际装了本插件的 profile
+ * （见 `detectDshProfile`；未设 env 时若运行在 web / acp profile，写死 desktop
+ * 会让旧路由清理改错文件 —— issue #52）。
+ */
+function resolveDshPaths() {
+  const rawHome = process.env.DSH_HOME;
+  const home = rawHome && rawHome.trim() ? rawHome.trim() : join(homedir(), '.dsh');
+  const rawDir = process.env.DSH_PROFILE_DIR;
+  const rawProfile = process.env.DSH_PROFILE;
+  let profile = '';
+  let profileDir = '';
+  if (rawDir && rawDir.trim()) {
+    profileDir = rawDir.trim();
+    profile = basename(profileDir);
+  } else if (rawProfile && rawProfile.trim()) {
+    profile = rawProfile.trim();
+    profileDir = join(home, 'profiles', profile);
+  } else {
+    const detected = detectDshProfile(home);
+    profile = detected.name;
+    profileDir = detected.dir;
+  }
   return {
     home,
+    profile,
     profileDir,
     settingsPath: join(home, 'settings.yaml'),
     patchPath: join(profileDir, 'cordis.patch.yml'),
@@ -2408,7 +2432,7 @@ export function apply(ctx, rawConfig = {}) {
       checkinAccount: state.checkinCache.account,
       /** 最近 20 条里的失败（概览页待办提醒用；避免客户端为"数几条"再拉一次明细） */
       recentFailed,
-      dsh: { home: dshPaths.home, profileDir: dshPaths.profileDir, settingsPath: dshPaths.settingsPath, patchPath: dshPaths.patchPath },
+      dsh: { home: dshPaths.home, profile: dshPaths.profile, profileDir: dshPaths.profileDir, settingsPath: dshPaths.settingsPath, patchPath: dshPaths.patchPath },
       client: clientGraphSummary(ctx.get('clientModules')),
       runtime: { version: PLUGIN_VERSION, node: process.version, pid: process.pid, pluginDir: PLUGIN_DIR },
       sampleModel: pickDefaultModel(catalog),

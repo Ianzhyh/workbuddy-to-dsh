@@ -133,8 +133,8 @@ copy .env.example .env
 ### 一键接入
 
 「客户端接入」面板的「一键接入」与 `npm run connect` 会**写**客户端的配置文件。
-这三个路径都有默认值（`~/.codex/config.toml`、`~/.claude/settings.json`、
-`~/.config/opencode/opencode.json`），只在客户端装到非常规位置时才需要覆盖。
+这四个路径都有默认值（`~/.codex/config.toml`、`~/.claude/settings.json`、
+`~/.config/opencode/opencode.json`、`~/.pi/agent/models.json`），只在客户端装到非常规位置时才需要覆盖。
 测试也是靠它们把目标挪到临时目录，**不会碰真实配置**。
 
 **它对你的文件做了什么、不做什么**（这几条是踩过坑之后定下来的）：
@@ -161,6 +161,7 @@ copy .env.example .env
 | opencode | `provider.workbuddy.models` 里声明**勾选的每一个**；`model` 指向主模型 | TUI 里直接选 |
 | Claude Code | `modelPicker.options` 列出勾选的模型（**只有一个也写**，`replaceBuiltInOptions: true`）+ `env.ANTHROPIC_MODEL` 指主模型 + `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`（上下文上限；多模型取所选模型的最小值；**目录冷启动、上限未知时不写**）+ `env.ANTHROPIC_DEFAULT_HAIKU_MODEL`（后台任务模型） | `/model` 选择器 |
 | Codex | `model` 指主模型；勾选的模型写进 `model_catalog_json` 指向的**目录文件** | `-m <模型>` 或 Codex 的模型选择器 |
+| Pi coding agent | `models.json` 的 `providers.workbuddy`（`models` 列出勾选的模型，含 `contextWindow` / `maxTokens` / 思考档位 `thinkingLevelMap`）；**不碰 `settings.json`，不替你改默认模型** | `/model` 或 `--model workbuddy/<id>` |
 
 > Codex 的那份目录是**第二个文件**：默认写在 `config.toml` 同目录下的
 > `workbuddy-model-catalog.json`。它**合并**而不是覆盖 —— 如果 `model_catalog_json`
@@ -181,6 +182,7 @@ copy .env.example .env
 | Codex | `CODEX_HOME` | Codex 官方约定（本机用 `codex doctor` 实测：设了它，它自述的 config 路径就变成 `<CODEX_HOME>/config.toml`） |
 | Claude Code | `CLAUDE_CONFIG_DIR` | [官方文档](https://code.claude.com/docs/en/settings)：*To keep the home-directory files somewhere else, set `CLAUDE_CONFIG_DIR`* |
 | opencode | `XDG_CONFIG_HOME` | 全局层固定在 `~/.config/opencode/`（[官方文档](https://opencode.ai/docs/config/)，Windows 也走 `%USERPROFILE%\.config\`）。`OPENCODE_CONFIG` 是**另一层**（指定别的配置文件、优先级更高），不是同一件事，故不冒充 |
+| Pi coding agent | `PI_CODING_AGENT_DIR` | Pi 官方用该变量（及 `--agent-dir`）重定位配置目录，默认 `~/.pi/agent`；只写其中的 `models.json` |
 
 > 路径是怎么定下来的会**显示出来**（面板上标「按客户端的设置写入：CODEX_HOME」、
 > 命令行标「路径来源: 跟随客户端的 CODEX_HOME」）—— 只给一个最终路径，
@@ -191,14 +193,15 @@ copy .env.example .env
 | `WORKBUDDY_CODEX_CONFIG` | `$CODEX_HOME/config.toml`，未设则 `~/.codex/config.toml` | Codex 的配置文件路径（目录文件写在它旁边）。**优先级高于** `CODEX_HOME` |
 | `WORKBUDDY_CLAUDE_SETTINGS` | `$CLAUDE_CONFIG_DIR/settings.json`，未设则 `~/.claude/settings.json` | Claude Code 的设置文件路径。**优先级高于** `CLAUDE_CONFIG_DIR` |
 | `WORKBUDDY_OPENCODE_CONFIG` | `$XDG_CONFIG_HOME/opencode/opencode.json`，未设则 `~/.config/opencode/opencode.json` | opencode 的**全局**配置路径 |
+| `WORKBUDDY_PI_MODELS` | `$PI_CODING_AGENT_DIR/models.json`，未设则 `~/.pi/agent/models.json` | Pi coding agent 的模型配置文件路径。**优先级高于** `PI_CODING_AGENT_DIR` |
 | `WORKBUDDY_CONNECT_BACKUP` | `<仓库>\.backup\client-configs\` | 写入前的备份与撤销记录放哪。仓库只读（如 vendor 分发）时退回 `~/.workbuddy-bridge\client-configs\` |
 
-`WORKBUDDY_*` 三个是**本产品自己的**覆盖（测试、运维、非常规安装用），
+`WORKBUDDY_*` 四个是**本产品自己的**覆盖（测试、运维、非常规安装用），
 优先级最高；没设时才看客户端自己的变量。
 
 ### 路径类配置都是「读取那一刻生效」
 
-`DSH_HOME`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME` 以及本产品的
+`DSH_HOME`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`XDG_CONFIG_HOME`、`PI_CODING_AGENT_DIR` 以及本产品的
 `WORKBUDDY_*` 覆盖变量，全部**在读到它们的那一刻求值**，不是进程启动时就定死。
 所以这几种写法都成立：
 

@@ -2,8 +2,8 @@
 /**
  * 一键接入 —— 命令行版。
  *
- *   node tools/connect.mjs status                        列出三个客户端的状态与将要改动什么
- *   node tools/connect.mjs apply <客户端> [--model <id>]   写入（codex | claude | opencode）
+ *   node tools/connect.mjs status                        列出各客户端的状态与将要改动什么
+ *   node tools/connect.mjs apply <客户端> [--model <id>]   写入（codex | claude | opencode | pi）
  *   node tools/connect.mjs profile <客户端>                写 profile 文件（**不动基础配置**，用 codex -p <name> 启动）
  *   node tools/connect.mjs native <客户端>                 切回客户端自己的模型（记录与目录留着）
  *   node tools/connect.mjs bridge <客户端>                 从原始模型切回桥（沿用记录里那批模型）

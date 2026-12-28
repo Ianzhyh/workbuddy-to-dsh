@@ -21,7 +21,7 @@
 
 Expose WorkBuddy's model capabilities (DeepSeek / GLM / Kimi / MiniMax …) through a
 local bridge as **OpenAI-compatible**, **Anthropic-compatible** and **OpenAI Responses**
-APIs — so **Claude Code**, **Codex**, **opencode**, **Cursor**, **Trae**,
+APIs — so **Claude Code**, **Codex**, **opencode**, **Pi coding agent**, **Cursor**, **Trae**,
 **Cherry Studio**, **NextChat**, **LobeChat**, **Open WebUI** or any client with a
 custom Base URL can use them directly.
 
@@ -255,7 +255,7 @@ instead of the DeepSeek wallet.
   extra routing process to install. Note that `wire_api = "chat"` was **removed
   upstream**; `"responses"` is the only value Codex still accepts.
 - **One-click setup** — the console detects installed clients (Codex / Claude Code /
-  opencode) and writes the Base URL and token straight into their config files:
+  opencode / Pi) and writes the Base URL and token straight into their config files:
   only its own keys are touched, the original file is backed up first, undo is
   one click, and it then verifies end-to-end with the token it just wrote.
   Same thing from the terminal: `npm run connect status | apply <client> | verify <client> | undo <client>`.

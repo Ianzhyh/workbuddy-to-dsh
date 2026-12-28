@@ -24,7 +24,7 @@
 
 把本机 **WorkBuddy** 的模型能力（DeepSeek / GLM / Kimi / MiniMax 等），
 经一个本地桥变成本机的 **OpenAI 兼容**、**Anthropic 兼容**与 **OpenAI Responses**
-三套接口 —— **Claude Code**、**Codex**、**opencode**、**Cursor**、**Trae**、
+三套接口 —— **Claude Code**、**Codex**、**opencode**、**Pi coding agent**、**Cursor**、**Trae**、
 **Cherry Studio**、**NextChat**、**LobeChat**、**Open WebUI** 等任何支持自定义
 Base URL 的客户端都能直连。
 
@@ -49,7 +49,7 @@ Base URL 的客户端都能直连。
 | 你在找什么 | 相关词 |
 |---|---|
 | 把 WorkBuddy 用起来 | WorkBuddy · WorkBuddy 本地 API · WorkBuddy 模型桥 · WorkBuddy 中转 · WorkBuddy 插件 |
-| 接某个客户端 | **WorkBuddy 接入 Claude Code** · **WorkBuddy 接入 Codex** · WorkBuddy OpenAI 兼容 API · WorkBuddy Anthropic Messages 兼容 · WorkBuddy Responses 兼容 · Claude Code 自定义 API · opencode / Cursor / Trae / Cherry Studio / NextChat / LobeChat / ChatBox / Open WebUI 接入 |
+| 接某个客户端 | **WorkBuddy 接入 Claude Code** · **WorkBuddy 接入 Codex** · **WorkBuddy 接入 Pi** · WorkBuddy OpenAI 兼容 API · WorkBuddy Anthropic Messages 兼容 · WorkBuddy Responses 兼容 · Claude Code 自定义 API · opencode / Pi coding agent / Cursor / Trae / Cherry Studio / NextChat / LobeChat / ChatBox / Open WebUI 接入 |
 | 接 DeepSeek Harness | DeepSeek Harness 插件 · **在 DSH 里用 WorkBuddy** · WorkBuddy 接入 dsh · dsh workbuddy · dsh 模型路由 · provider workbuddy |
 | 技术特性 | openai-compatible · anthropic-compatible · llm proxy · local model bridge · 零依赖 Node.js · 仅监听 127.0.0.1 · 本机凭据自用 |
 
@@ -394,13 +394,13 @@ Claude Code、opencode…），它会替你完成判定 → 安装 → 验证，
 > `"responses"` 是现在唯一还能用的值。
 
 **不想手抄配置？控制台面板最上面有「一键接入」**：它检测本机装了哪些客户端
-（Codex / Claude Code / opencode），把 Base URL 与令牌**直接写进**它们的配置文件 ——
+（Codex / Claude Code / opencode / Pi），把 Base URL 与令牌**直接写进**它们的配置文件 ——
 只动它自己的键（cc-switch 写过的节一字不动）、写入前整份备份、支持一键撤销、
 写完拿配置里的令牌真打一次桥验证。不想开控制台也可以用命令行：
 
 ```cmd
-npm run connect status          :: 三个客户端各自的状态与将要改动什么
-npm run connect apply codex     :: 写入（codex / claude / opencode）
+npm run connect status          :: 各客户端的状态与将要改动什么
+npm run connect apply codex     :: 写入（codex / claude / opencode / pi）
 npm run connect apply codex --models glm-5.3,kimi-k3-1   :: 一次接多个模型
 npm run connect verify codex    :: 静态读回 + 端到端验证
 npm run connect undo codex      :: 撤销
@@ -409,13 +409,14 @@ npm run connect undo codex      :: 撤销
 **多模型**：勾选几个就接几个，其中一个作为主模型（客户端打开时用的那个）。
 改完勾选要**点一次「重新写入」**才会进客户端（勾选只改面板状态，不碰你的配置文件）；
 写完之后那行显示的个数会跟着**真正写进去的那批**走，两边不一致时不会互相遮掩。
-三个客户端的机制不同，写进去的形状也不同 —— 但都是客户端**自己认**的写法：
+四个客户端的机制不同，写进去的形状也不同 —— 但都是客户端**自己认**的写法：
 
 | 客户端 | 写什么 | 在客户端里怎么切 |
 |---|---|---|
 | opencode | provider 下的**模型表**（`models`） | TUI 里直接选 |
 | Claude Code | **`modelPicker`** 列出勾选的模型（**只有一个也写**，替换掉内置列表） | `/model` 选择器 |
 | Codex | **模型目录文件**（`model_catalog_json`） | `-m <模型>` 或模型选择器 |
+| Pi coding agent | `models.json` 的 `providers.workbuddy.models`（不动 `settings.json`，不替你改默认模型） | `/model` 或 `--model workbuddy/<id>` |
 
 > Codex 的目录是**合并**的：`model_catalog_json` 已经指向别人的目录时（cc-switch 就是
 > 常见的一种），原条目一条不动，只补桥这边缺的；撤销连那份文件一起还原。
@@ -489,7 +490,7 @@ on top of the base user config*）。因为基础配置没被碰过，这条路*
 > 所以「它是否认这份配置」没法替你保证 —— 其余客户端仍走复制片段。
 
 **指定接入模型**：一键接入默认为每个客户端写入桥对应的默认模型（Codex / Claude Code 用
-`glm-5.3`，opencode 用精选集首个）。控制台面板里每个客户端都带一个「接入模型」下拉，写入前
+`glm-5.3`，opencode / Pi 用精选集首个）。控制台面板里每个客户端都带一个「接入模型」下拉，写入前
 可直接改；命令行用 `--model`：
 
 ```cmd
@@ -497,7 +498,7 @@ node tools\connect.mjs apply codex --model glm-5.3
 ```
 
 所选模型会写进各客户端配置（Codex `config.toml` 的 `model`、opencode 的 `model`、Claude Code 的
-`env.ANTHROPIC_MODEL`），桥收到后精确命中目录即原样使用 —— 选什么就跑什么。写入前会校验该 id
+`env.ANTHROPIC_MODEL`、Pi `models.json` 的 `providers.workbuddy.models` 列表），桥收到后精确命中目录即原样使用 —— 选什么就跑什么。写入前会校验该 id
 在当前目录里，避免写错导致桥静默回退到别的模型。
 
 > **本地令牌从哪来？** 首次启动时随机生成，控制台的「客户端接入」面板里直接显示并
@@ -514,6 +515,7 @@ node tools\connect.mjs apply codex --model glm-5.3
 | opencode | OpenAI | ✅ 已实测 —— 用其底层 AI SDK（`@ai-sdk/openai-compatible`）跑通生成 / 工具调用 / 流式。**接入**那一步：本机装的是桌面版（无头驱动不了），所以配置的**合法性**用官方 schema 验（`npm run check:opencode`，当前 16 个键全过），"桌面版真的读进去并调通"仍需人工点一次 |
 | Claude Code | Anthropic | ✅ 已实测 —— 流式事件序列、`tool_use`、多轮 `tool_result` 往返均正确 |
 | Codex | Responses | ⚪ 未在 Codex 内实跑 —— 但协议层是照 Codex 的**解析器源码**逐条对齐的（SSE 事件顺序、工具名分片重组、usage 三总数），并有单测覆盖 |
+| Pi coding agent | OpenAI | ⚪ 未在 Pi 内实跑 —— `models.json` 按官方 `ModelsConfigSchema` 对齐（含思考档位映射），有临时目录往返单测覆盖；**一键接入**那一步已支持，但"客户端实际读进去"仍需人工确认 |
 | Cursor / Trae | OpenAI | ⚪ 协议兼容，未在客户端内实测（Agent 模式依赖的工具调用桥侧可用） |
 | Cherry Studio / NextChat / LobeChat / ChatBox / Open WebUI | OpenAI | ⚪ 协议兼容，未在客户端内实测 |
 
@@ -657,7 +659,7 @@ dsh plugin --profile desktop add <本仓库路径>/dsh-plugin
 | 环境诊断 | 逐项检查，**按优先级排序**——红色项不解决，模型就不会出现；含客户端安装布局体检（国内版 + 国际版被装进同一目录会被点名并给出修法） |
 | 可用模型 | 面向通用客户端的模型目录工作台：支持按状态筛选、隐藏未列出模型、按倍率排序、配置 **`/v1/models` 客户端默认拉取范围**（精选 / 勾选 / 全部）、批量可用性体检（可选探针体积与积分预估）、单模型手动**测速**（`tok/s` + 首字节延迟）、模型详情弹窗（ⓘ）与 CSV 导出（dsh 侧模型管理请直接在 dsh 插件设置页完成） |
 | 对话测试 | **多轮对话**（带上下文）、按轮次分段、显示本轮 token / 扣分 / 耗时、回答可复制；支持 `max_tokens` / `temperature` / 思考强度采样参数与流式中断；底部可平滑展开桥实时日志抽屉（支持关键字过滤 / 只看错误 / 只看本次启动 / 清空） |
-| 客户端接入 | 上方「一键接入」自动检测 Codex / Claude Code / opencode 并安全写入配置（写入前整份备份、可撤销、可一键切回原生模型）；下方平滑展开「手动接入」提供三套协议地址与本地令牌（点击即复制）、滑动分段客户端配置片段、逐字段表单指引与如实兼容性分档 |
+| 客户端接入 | 上方「一键接入」自动检测 Codex / Claude Code / opencode / Pi 并安全写入配置（写入前整份备份、可撤销、可一键切回原生模型）；下方平滑展开「手动接入」提供三套协议地址与本地令牌（点击即复制）、滑动分段客户端配置片段、逐字段表单指引与如实兼容性分档 |
 
 每个数据面板的表头都显示「数据更新于 HH:MM:SS」，页面上出现的结论都能对得上时间。
 所有图表均为**零依赖内联 SVG**，控制台前端源码位于 [`web/`](web/)（React 19 + TypeScript + Vite 6），编译后直接输出离线双文件到 `dashboard/public/`，**日常运行无需 `npm install`**。

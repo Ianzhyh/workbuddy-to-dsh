@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findWorkBuddyExe } from './lib/find-workbuddy.mjs';
-import { findDshRuntime, readPackedDshVersion } from './lib/find-dsh.mjs';
+import { detectDshProfile, findDshRuntime, readPackedDshVersion } from './lib/find-dsh.mjs';
 import {
   readEnvFile,
   formatRejectedEnvWarning,
@@ -290,58 +290,6 @@ export function resolveAuthFile() {
 }
 
 // ── 配置对象 ────────────────────────────────────────────────────────────
-
-// ── dsh profile 探测 ────────────────────────────────────────────────────
-
-/** 本插件的两种安装包名（与 lib/dsh.mjs 的 NATIVE_PLUGIN_BUNDLES 保持一致）。 */
-const DSH_PLUGIN_BUNDLES = ['dsh-plugin-workbuddy', 'workbuddy-to-dsh'];
-
-/** 读一个 profile 的 package.json 声明的 bundles；读不到或格式不对返回空数组。 */
-function profileBundles(profileDir) {
-  try {
-    const pkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
-    const list = pkg?.dsh?.profile?.bundles;
-    return Array.isArray(list) ? list.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * 未显式指定 profile 时，从 `<DSH_HOME>/profiles/` 里挑实际该看的那个。
- *
- * 判据按证据强弱：
- *   1. `package.json` 的 bundles 里声明了本插件的 profile（desktop 优先，
- *      多个命中时按名称排序取第一个，保证结果确定）；
- *   2. 存在 desktop 目录时用 desktop（历史默认）；
- *   3. 只有一个 profile 目录时用那一个；
- *   4. 都不成立（例如 DSH_HOME 指向尚未初始化的目录）→ desktop。
- *
- * 每次读取都会重新扫描（目录数量很少），因此安装插件/切换 profile 后立即生效。
- *
- * @param {string} home dsh 配置根目录（`<DSH_HOME>`）
- * @returns {{ name: string, dir: string }}
- */
-function detectDshProfile(home) {
-  const profilesRoot = join(home, 'profiles');
-  let names = [];
-  try {
-    names = readdirSync(profilesRoot, { withFileTypes: true })
-      .filter((e) => e.isDirectory() || e.isSymbolicLink())
-      .map((e) => e.name)
-      .sort();
-  } catch {
-    return { name: 'desktop', dir: join(profilesRoot, 'desktop') };
-  }
-  const withPlugin = names.filter((n) => profileBundles(join(profilesRoot, n))
-    .some((b) => DSH_PLUGIN_BUNDLES.includes(b)));
-  let picked = 'desktop';
-  if (withPlugin.includes('desktop')) picked = 'desktop';
-  else if (withPlugin.length) picked = withPlugin[0];
-  else if (names.includes('desktop')) picked = 'desktop';
-  else if (names.length === 1) picked = names[0];
-  return { name: picked, dir: join(profilesRoot, picked) };
-}
 
 /**
  * 本地回环令牌的持久化位置。

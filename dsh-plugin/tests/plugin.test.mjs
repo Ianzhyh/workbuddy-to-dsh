@@ -1903,6 +1903,41 @@ test('apply() 的 migrateLegacy 默认会清理指向的文件（用临时目录
   }
 });
 
+test('resolveDshPaths：未设 DSH_PROFILE* 时自动选中装了插件的 web profile（issue #52）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-dsh-profile-'));
+  const previous = { home: process.env.DSH_HOME, dir: process.env.DSH_PROFILE_DIR, profile: process.env.DSH_PROFILE };
+  try {
+    const home = join(dir, 'dsh');
+    const desktopDir = join(home, 'profiles', 'desktop');
+    mkdirSync(desktopDir, { recursive: true });
+    writeFileSync(join(desktopDir, 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    }));
+    const webDir = join(home, 'profiles', 'web');
+    mkdirSync(webDir, { recursive: true });
+    writeFileSync(join(webDir, 'package.json'), JSON.stringify({
+      dsh: { profile: { bundles: ['dsh-plugin-workbuddy'] } },
+    }));
+    process.env.DSH_HOME = home;
+    delete process.env.DSH_PROFILE;
+    delete process.env.DSH_PROFILE_DIR;
+
+    const { ctx } = fakeCtx();
+    const result = apply(ctx, {
+      projectRoot: join(dir, 'nowhere'), bridgePort: pickBridgePort(),
+      autoStart: false, tools: false, commands: false, routes: false,
+    });
+    assert.equal(result.state.dshPaths.profile, 'web');
+    assert.equal(result.state.dshPaths.profileDir, webDir);
+    assert.equal(result.state.dshPaths.patchPath, join(webDir, 'cordis.patch.yml'));
+  } finally {
+    if (previous.home === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous.home;
+    if (previous.dir === undefined) delete process.env.DSH_PROFILE_DIR; else process.env.DSH_PROFILE_DIR = previous.dir;
+    if (previous.profile === undefined) delete process.env.DSH_PROFILE; else process.env.DSH_PROFILE = previous.profile;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /**
  * 图片必须真的送达上游 —— 用**真实 apply()** 走完整条链路。
  *

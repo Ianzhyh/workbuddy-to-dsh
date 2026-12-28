@@ -109,6 +109,8 @@ if (asBundle) {
       root: redactPath(config.paths.root),
       data: redactPath(config.paths.data),
       authFile: basename(config.workbuddy.authFile || ''),
+      dshProfile: config.dsh.profile,
+      dshProfileDir: redactPath(config.dsh.profileDir),
       vendorBridge: existsSync(join(config.paths.root, 'dsh-plugin', 'vendor', 'bridge', 'workbuddy-bridge.mjs')),
     },
     vendor: {
@@ -181,6 +183,7 @@ console.log(`${paint('登录文件', C.dim)}    ${config.workbuddy.authFile}`);
 console.log(`${paint('WorkBuddy', C.dim)}   ${config.workbuddy.exe || '（未自动定位，见下方诊断）'}`);
 console.log(`${paint('dsh 运行时', C.dim)}  ${config.dsh.runtime || '（未自动定位，可用 DSH_RUNTIME 指定）'}`
   + (config.dsh.desktopVersion ? `  (DSH ${config.dsh.desktopVersion})` : ''));
+console.log(`${paint('dsh profile', C.dim)}  ${config.dsh.profile}  (${config.dsh.profileDir})`);
 console.log('');
 
 for (const item of result.items) {
