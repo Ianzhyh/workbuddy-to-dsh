@@ -742,6 +742,7 @@ export function createPluginUpdater(options = {}) {
   const fetchChecksum = options.fetchChecksum || fetchReleaseChecksum;
   const now = options.now || (() => Date.now());
   const log = options.log || (() => {});
+  const onApplied = typeof options.onApplied === 'function' ? options.onApplied : null;
   const selfUpdateLoader = options.selfUpdateLoader || ((root) => {
     const file = join(root, 'lib', 'self-update.mjs');
     if (!existsSync(file)) throw new Error('源码更新模块不可用（缺少 lib/self-update.mjs）');
@@ -862,6 +863,23 @@ export function createPluginUpdater(options = {}) {
   function finishJob(j, patch) {
     Object.assign(j, patch);
     j.finishedAt = nowIso();
+  }
+
+  /**
+   * 更新/回滚成功后通知宿主（重启桥等）。
+   *
+   * 文件已经落盘，回调失败不能反过来让更新任务失败或触发自动回滚；
+   * 把结果记进 detail.autoRestart，交给下次 ensure 兜底并留痕。
+   */
+  async function notifyApplied(info) {
+    if (!onApplied) return null;
+    try {
+      const result = await onApplied(info);
+      return result === undefined ? { ok: true } : result;
+    } catch (error) {
+      log('plugin-update post-apply hook failed', error);
+      return { ok: false, error: trimErr(error?.message || error) || '自动重启失败' };
+    }
   }
 
   // ── 已安装包（Release tgz / GitHub 源码归档） ─────────────────────────
@@ -1007,9 +1025,15 @@ export function createPluginUpdater(options = {}) {
       });
       pruneBackups();
       layout = detectInstallLayout({ pluginDir });
+      const autoRestart = await notifyApplied({
+        kind: 'update', mode: 'package', fromVersion: runningVersion, toVersion: targetVersion,
+      });
       finishJob(j, {
         status: 'done', stage: 'done', progress: 100,
-        detail: { ...j.detail, backupId: j.id, restartRequired: true },
+        detail: {
+          ...j.detail, backupId: j.id, restartRequired: true,
+          ...(autoRestart ? { autoRestart } : {}),
+        },
       });
     } catch (error) {
       let rolledBack = false;
@@ -1076,9 +1100,15 @@ export function createPluginUpdater(options = {}) {
         fromVersion: runningVersion, toVersion: runningVersion, fromSha, toSha,
         at: j.startedAt, finishedAt: nowIso(),
       });
+      const autoRestart = await notifyApplied({
+        kind: 'update', mode: 'source', fromVersion: runningVersion, toVersion: runningVersion, fromSha, toSha,
+      });
       finishJob(j, {
         status: 'done', stage: 'done', progress: 100,
-        detail: { ...j.detail, fromSha, toSha, restartRequired: true },
+        detail: {
+          ...j.detail, fromSha, toSha, restartRequired: true,
+          ...(autoRestart ? { autoRestart } : {}),
+        },
       });
     } catch (error) {
       pushHistory({
@@ -1137,9 +1167,16 @@ export function createPluginUpdater(options = {}) {
         at: j.startedAt, finishedAt: nowIso(),
       });
       layout = detectInstallLayout({ pluginDir });
+      const toVersion = entry.fromVersion || manifest.fromVersion;
+      const autoRestart = await notifyApplied({
+        kind: 'rollback', mode: 'package', fromVersion: entry.toVersion, toVersion,
+      });
       finishJob(j, {
         status: 'done', stage: 'done', progress: 100,
-        detail: { ...j.detail, toVersion: entry.fromVersion || manifest.fromVersion, restartRequired: true },
+        detail: {
+          ...j.detail, toVersion, restartRequired: true,
+          ...(autoRestart ? { autoRestart } : {}),
+        },
       });
     } catch (error) {
       pushHistory({
@@ -1171,9 +1208,15 @@ export function createPluginUpdater(options = {}) {
         fromSha: entry.toSha || '', toSha: entry.fromSha,
         at: j.startedAt, finishedAt: nowIso(),
       });
+      const autoRestart = await notifyApplied({
+        kind: 'rollback', mode: 'source', fromVersion: runningVersion, toVersion: runningVersion, toSha: entry.fromSha,
+      });
       finishJob(j, {
         status: 'done', stage: 'done', progress: 100,
-        detail: { ...j.detail, toSha: entry.fromSha, restartRequired: true },
+        detail: {
+          ...j.detail, toSha: entry.fromSha, restartRequired: true,
+          ...(autoRestart ? { autoRestart } : {}),
+        },
       });
     } catch (error) {
       pushHistory({

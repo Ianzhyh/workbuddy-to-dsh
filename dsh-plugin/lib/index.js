@@ -3451,6 +3451,29 @@ export function apply(ctx, rawConfig = {}) {
       currentVersion: PLUGIN_VERSION,
       stateDir: join(runtimeDataDir(), 'plugin-updates'),
       log: (msg, error) => log(`${msg}${error ? ': ' + (error?.message || error) : ''}`),
+      /*
+       * 更新/回滚落盘后自动重启桥（以及正在运行的控制台），用户不用再手动
+       * 重启；插件宿主侧的新代码由 dsh 热重启加载。
+       */
+      onApplied: async () => {
+        const out = {};
+        const bridgeProbe = await supervisor.probe().catch(() => null);
+        if (bridgeProbe && (bridgeProbe.state === 'running' || bridgeProbe.state === 'starting')) {
+          const res = await supervisor.ensure({ restart: true, readyTimeoutMs: config.autoStartTimeoutMs });
+          state.bridgeAliveAt = 0;
+          out.bridge = { ok: res.ok === true, restarted: res.ok === true, pid: res.health?.pid || null, error: res.error || '' };
+          if (!res.ok) log(`更新后自动重启桥失败：${res.error || '未知错误'}`);
+        } else {
+          out.bridge = { ok: true, restarted: false, skipped: true };
+        }
+        const consoleProbe = await consoleSupervisor.probe({ cached: true }).catch(() => null);
+        if (consoleProbe?.state === 'running') {
+          const res = await consoleSupervisor.ensure({});
+          out.console = { ok: res.ok === true, restarted: res.restartedForBuild === true, error: res.error || '' };
+          if (!res.ok) log(`更新后自动重启控制台失败：${res.error || '未知错误'}`);
+        }
+        return out;
+      },
     });
     /* 插件卸载时显式停掉下载缓存周期清理定时器（stopCleanup 幂等） */
     if (typeof ctx.effect === 'function') {

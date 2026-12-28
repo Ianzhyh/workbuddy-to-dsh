@@ -370,6 +370,7 @@ test('bundle 安装：用 tag 源码归档按 files 白名单更新安装根，�
   };
   const archive = makeTgz(newFiles, { prefix: 'workbuddy-to-dsh-2.0.0/' });
   let seenUrl = '';
+  const applied = [];
   const updater = createPluginUpdater({
     pluginDir,
     currentVersion: '1.0.0',
@@ -377,10 +378,17 @@ test('bundle 安装：用 tag 源码归档按 files 白名单更新安装根，�
     releaseUpdate: async () => pluginRelease('2.0.0'),
     fetchChecksum: async () => ({ found: false }),
     download: async (url, dest) => { seenUrl = url; writeFileSync(dest, archive); return { bytes: archive.length, total: archive.length }; },
+    onApplied: async (info) => {
+      applied.push(info);
+      return { ok: true, bridge: { ok: true, restarted: true, pid: 1234 } };
+    },
   });
   updater.startUpdate();
   const job = await updater.whenIdle();
   assert.equal(job.status, 'done', `bundle 更新应成功：${job.error}`);
+  assert.deepEqual(applied, [{ kind: 'update', mode: 'package', fromVersion: '1.0.0', toVersion: '2.0.0' }]);
+  assert.equal(job.detail.autoRestart.ok, true);
+  assert.equal(job.detail.autoRestart.bridge.restarted, true);
   assert.match(seenUrl, /archive\/refs\/tags\/v2\.0\.0\.tar\.gz$/);
   assert.equal(readFileSync(join(installRoot, 'bridge/workbuddy-bridge.mjs'), 'utf8'), '// new bridge\n');
   assert.equal(readFileSync(join(pluginDir, 'lib/client.js'), 'utf8'), '// new client\n');
@@ -398,6 +406,46 @@ test('bundle 安装：用 tag 源码归档按 files 白名单更新安装根，�
   assert.equal(readFileSync(join(installRoot, 'bridge/workbuddy-bridge.mjs'), 'utf8'), '// old bridge\n');
   assert.equal(readFileSync(join(pluginDir, 'lib/index.js'), 'utf8'), '// old plugin host\n');
   assert.equal(readFileSync(join(installRoot, '.env'), 'utf8'), 'WORKBUDDY_PORT=9999\n');
+  assert.deepEqual(applied[1], { kind: 'rollback', mode: 'package', fromVersion: '2.0.0', toVersion: '1.0.0' });
+  assert.equal(rb.detail.autoRestart.ok, true);
+});
+
+test('自动重启回调失败不推翻已落盘的更新', async (t) => {
+  const root = tempDir(t, 'bundle-hook-fail');
+  const installRoot = join(root, 'node_modules', 'workbuddy-to-dsh');
+  const pluginDir = join(installRoot, 'dsh-plugin');
+  writePkg(pluginDir, { name: 'dsh-plugin-workbuddy', version: '1.0.0' }, {
+    'lib/index.js': '// old plugin host\n',
+    'lib/client.js': '// old client\n',
+    'cordis.patch.yml': 'plugins: []\n',
+  });
+  writePkg(installRoot, { name: 'workbuddy-to-dsh', version: '1.0.0', files: ['bridge/workbuddy-bridge.mjs', 'dsh-plugin/lib', 'dsh-plugin/cordis.patch.yml', 'dsh-plugin/package.json'] }, {
+    'bridge/workbuddy-bridge.mjs': '// old bridge\n',
+  });
+  const newFiles = {
+    'package.json': JSON.stringify({ name: 'workbuddy-to-dsh', version: '2.0.0', files: ['bridge/workbuddy-bridge.mjs', 'dsh-plugin/lib', 'dsh-plugin/cordis.patch.yml', 'dsh-plugin/package.json'] }),
+    'dsh-plugin/package.json': JSON.stringify({ name: 'dsh-plugin-workbuddy', version: '2.0.0' }),
+    'bridge/workbuddy-bridge.mjs': '// new bridge\n',
+    'dsh-plugin/lib/index.js': '// new plugin host\n',
+    'dsh-plugin/lib/client.js': '// new client\n',
+    'dsh-plugin/cordis.patch.yml': 'plugins: []\n',
+  };
+  const archive = makeTgz(newFiles, { prefix: 'workbuddy-to-dsh-2.0.0/' });
+  const updater = createPluginUpdater({
+    pluginDir,
+    currentVersion: '1.0.0',
+    stateDir: join(root, 'state'),
+    releaseUpdate: async () => pluginRelease('2.0.0'),
+    fetchChecksum: async () => ({ found: false }),
+    download: async (url, dest) => { writeFileSync(dest, archive); return { bytes: archive.length, total: archive.length }; },
+    onApplied: async () => { throw new Error('bridge boom'); },
+  });
+  updater.startUpdate();
+  const job = await updater.whenIdle();
+  assert.equal(job.status, 'done', `回调失败不应让更新失败：${job.error}`);
+  assert.equal(readFileSync(join(installRoot, 'bridge/workbuddy-bridge.mjs'), 'utf8'), '// new bridge\n');
+  assert.equal(job.detail.autoRestart.ok, false);
+  assert.match(job.detail.autoRestart.error, /bridge boom/);
 });
 
 test('source 安装：走 git 快进模块并可回滚到更新前提交', async (t) => {

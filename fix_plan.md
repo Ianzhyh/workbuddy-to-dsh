@@ -669,3 +669,13 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
   3. 测试：`dsh-plugin/tests/adapter.test.mjs` 新增超长截图/大图/竖图缩放断言；`dsh-plugin/tests/plugin.test.mjs` 新增 `readImageRequest` 缩放转码链路用例（PNG→JPEG 媒体类型跟随）。
   4. 文档：`docs/dsh-llm-adapter-contract.md` 更新 `imageRequestTarget` 说明。
 - **验证**：`node --test dsh-plugin/tests/adapter.test.mjs` 36/36、`node --test dsh-plugin/tests/plugin.test.mjs` 60/60 通过。
+
+## 27. 升级后自动重启桥（2026-12-28 追加）
+
+- **问题**：插件一键更新/回滚只写文件，运行中的桥仍是旧进程；本地独立启动的桥在 `git pull` / 覆盖更新后也不会自己重启，用户每次都要手动重启。
+- **改动**：
+  1. `dsh-plugin/lib/plugin-update.mjs`：`createPluginUpdater` 新增 `onApplied` 回调，在包更新/源码更新/回滚成功落盘后调用；回调抛错不让更新失败或触发自动回滚，结果写入 `job.detail.autoRestart`。
+  2. `dsh-plugin/lib/index.js`：注入 `onApplied`，更新/回滚后自动 `supervisor.ensure({ restart: true })` 重启正在运行的桥（并清理 `state.bridgeAliveAt` 缓存），同时让正在运行且构建过期的控制台自动重启；桥原本未运行时不主动拉起。插件宿主侧新代码由 dsh 热重启加载。
+  3. `bridge/launch.mjs`：独立启动器轮询桥脚本指纹（大小 + mtime + 内容哈希），检测到 `bridge/workbuddy-bridge.mjs` 更新后自动终止并拉起新进程；`WORKBUDDY_BRIDGE_WATCH_MS` 可调轮询间隔（默认 1500ms）。控制台/托盘的一键更新原本就会自动重启桥和控制台，保持不变。
+  4. 测试：`dsh-plugin/tests/plugin-update.test.mjs` 覆盖更新/回滚调用 `onApplied` 与回调失败不推翻更新；手工演练 `bridge/launch.mjs` 检测脚本变化后子进程 PID 变化且日志出现自动重启。
+- **验证**：`node --test dsh-plugin/tests/plugin-update.test.mjs` 30/30；`npm run release:check` 全绿（lib 444、bridge 487、plugin 502 pass + 1 skip，verify:standalone / verify:github / release:drill 通过）。
