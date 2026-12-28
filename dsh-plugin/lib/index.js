@@ -66,7 +66,7 @@ import {
   listLimitHistory,
   backfillResetTimes,
 } from '../vendor/lib/limits.mjs';
-import { WorkBuddyAdapter, CODE } from './adapter.mjs';
+import { WorkBuddyAdapter, CODE, imageRequestTargetFor } from './adapter.mjs';
 import { toDirectory, pickDefaultModel } from './models.mjs';
 import { createTools } from './tools.mjs';
 import { createRouteTable, mountRoutes } from './routes.mjs';
@@ -1556,18 +1556,29 @@ export function apply(ctx, rawConfig = {}) {
     }
     let stored;
     try {
-      // ⚠️ 原样传 ref —— 见上面注释，dsh 要用 bytes/width/height 做元数据核对
-      stored = await attachments.readImage(ref);
+      if (typeof attachments.readImageRequest === 'function') {
+        /*
+         * 交给 dsh 统一缩放/转码：超长截图按 `imageRequestTargetFor` 的预算缩小并复用
+         * dsh 的请求图片缓存（与 llm-pi-ai 同一条链路），不再原图直发。
+         * 额外带旧字段 `maxBytes`：0.2.1 时代的 dsh 读它，新 dsh 只读 maxImageBytes。
+         */
+        const target = imageRequestTargetFor(ref);
+        stored = await attachments.readImageRequest(ref, { ...target, maxBytes: target.maxImageBytes });
+      } else {
+        // 旧版 dsh 没有 readImageRequest：保持原样读图，并把完整 ref 交给它核对
+        stored = await attachments.readImage(ref);
+      }
     } catch (error) {
       log('图片附件读取失败', `${error?.code || ''} ${error?.message || error}`.trim());
       return null;
     }
     const bytes = stored?.data ?? stored?.bytes ?? stored?.buffer;
     if (!bytes) {
-      log('图片附件：readImage 返回里没有数据', String(ref.attachmentId).slice(0, 24));
+      log('图片附件：读取结果里没有数据', String(ref.attachmentId).slice(0, 24));
       return null;
     }
-    const mediaType = stored?.ref?.mediaType || ref.mediaType || 'image/png';
+    // readImageRequest 可能把 PNG 转成 JPEG：媒体类型优先取结果自己的
+    const mediaType = stored?.mediaType || stored?.ref?.mediaType || ref.mediaType || 'image/png';
     const base64 = Buffer.from(bytes).toString('base64');
     return `data:${mediaType};base64,${base64}`;
   };

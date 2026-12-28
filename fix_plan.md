@@ -656,3 +656,16 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - 发布：推送 `main`（edd92aa..f7647c1）与 tag `v1.31.0`；GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.31.0 ；PR #51 状态 MERGED（mergeCommit 14a8164），issue #52 已评论并关闭（comment 8135437936）。
 - 线上验证：`npm run verify:release` 通过——线上产物与本地逐字节一致、sidecar 与 tgz SHA256 一致、包内 119 项文件、17 项关键文件齐全、14 项逐文件比对通过。
 - 回复：已在 Discussion #50 回帖说明 #52 修复、PR #51（Pi 接入）、文档补齐与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20814835
+
+## 26. 基于 DSH 0.4 原生图片缩放（2026-12-28 追加）
+
+- **核对结论**：
+  1. 图片缩放可基于 DSH：0.4 的 `attachments.readImageRequest(ref, target)` 已统一负责缩放/转码/缓存；此前适配器 `imageRequestTarget` 原样透传且插件直接 `readImage(ref)`，长截图仍是原图直发，等于没用上 DSH 能力。
+  2. 模型偏好不能全交给 DSH：`agentDefaultModel` 已承接默认模型/推理档位；但自定义适配器的每模型上下文窗口、输出上限、显示过滤仍由 `workbuddy-model-prefs.json` 提供，DSH 0.4 的模型配置只覆盖内置/`llm-pi-ai` provider，删除会丢功能，暂保留。
+  3. 插件更新暂不能交给 DSH：`@deepseek-ai/dsh-plugin-manager` 的更新只支持 registry 包与 git 完整 commit 安装，不支持本项目 GitHub Release tgz + sidecar sha256 形态；自研更新器仍需保留，除非改分发渠道。
+- **改动**：
+  1. `dsh-plugin/lib/adapter.mjs`：新增 `imageRequestTargetFor()`，按 DSH 0.4 `llm-pi-ai` 自定义路由默认预算（maxPixels 2048×2048、单边 2000、单图 786432 字节）等比缩小宽高（不放大），`imageRequestTarget` 调用它。
+  2. `dsh-plugin/lib/index.js`：`resolveImage` 优先 `attachments.readImageRequest(ref, target)`（同时带旧字段 `maxBytes` 兼容 0.2.1），旧版无该方法时退回 `readImage(ref)`；媒体类型优先取转码结果 `stored.mediaType`。
+  3. 测试：`dsh-plugin/tests/adapter.test.mjs` 新增超长截图/大图/竖图缩放断言；`dsh-plugin/tests/plugin.test.mjs` 新增 `readImageRequest` 缩放转码链路用例（PNG→JPEG 媒体类型跟随）。
+  4. 文档：`docs/dsh-llm-adapter-contract.md` 更新 `imageRequestTarget` 说明。
+- **验证**：`node --test dsh-plugin/tests/adapter.test.mjs` 36/36、`node --test dsh-plugin/tests/plugin.test.mjs` 60/60 通过。

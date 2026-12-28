@@ -2062,6 +2062,91 @@ test('图片：插件必须把完整 ref 交给 dsh，否则图会被静默降�
   }
 });
 
+test('图片：dsh 有 readImageRequest 时由 dsh 缩放转码，不再原图直发', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-img-request-'));
+  try {
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const ref = {
+      attachmentId: `sha256:${'b'.repeat(64)}`,
+      mediaType: 'image/png',
+      bytes: png.length,
+      width: 1,
+      height: 1,
+      name: 'dot.png',
+    };
+
+    let requestArgs = null;
+    const attachments = {
+      async readImageRequest(gotRef, target) {
+        requestArgs = { ref: gotRef, target };
+        // 模拟 dsh 把 PNG 转成了 JPEG
+        return {
+          attachment: gotRef,
+          data: new Uint8Array(png),
+          mediaType: 'image/jpeg',
+          bytes: png.length,
+          width: 1,
+          height: 1,
+        };
+      },
+      async readImage() {
+        throw new Error('有 readImageRequest 时不应再走 readImage 原图直读');
+      },
+    };
+
+    const { ctx } = fakeCtx();
+    const baseGet = ctx.get.bind(ctx);
+    ctx.get = (name) => (name === 'attachments' ? attachments : baseGet(name));
+    const baseInject = ctx.inject;
+    ctx.inject = (names, cb) => {
+      for (const n of names) {
+        const s = ctx.get(n);
+        if (s) cb({ [n]: s, get: (x) => ctx.get(x) });
+      }
+      if (typeof baseInject === 'function') baseInject.call(ctx, names, cb);
+    };
+
+    const result = apply(ctx, {
+      projectRoot: 'E:/workbuddy-to-dsh', bridgePort: pickBridgePort(),
+      autoStart: false, consoleAutoStart: false, migrateLegacy: false,
+      tools: false, commands: false, routes: false, panel: false,
+    });
+    const adapter = result.adapter;
+
+    let sent = null;
+    const fakeClient = {
+      chat: async (payload) => {
+        sent = payload;
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
+          + 'data: [DONE]\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      },
+      models: async () => ({ data: [] }),
+    };
+    adapter.ensureReady = async () => fakeClient;
+
+    const message = { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image', attachment: ref }] };
+    for await (const _ of adapter.stream({ model: 'deepseek-v4.1-flash', messages: [message] })) { /* 跑完 */ }
+
+    assert.deepEqual(requestArgs?.ref, ref, 'readImageRequest 必须收到完整 ref');
+    assert.equal(requestArgs?.target.width, 1);
+    assert.equal(requestArgs?.target.height, 1);
+    assert.equal(requestArgs?.target.maxImageBytes, 786432, 'DSH 自定义路由默认单图字节预算');
+    assert.equal(requestArgs?.target.imageTargetBytes, 786432);
+    assert.equal(requestArgs?.target.maxBytes, 786432, '兼容 0.2.1 旧字段');
+    const img = sent?.messages?.[0]?.content?.find((p) => p.type === 'image_url');
+    assert.match(img?.image_url?.url || '', /^data:image\/jpeg;base64,/, '媒体类型必须跟随缩放转码结果');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /*
  * ── 配置同源（1.20.0）───────────────────────────────────────────────────
  *

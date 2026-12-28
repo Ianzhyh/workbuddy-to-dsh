@@ -913,17 +913,23 @@ There is **no dollar-cost surface and no billing record** in the harness. What e
   > (`ImageRequestTarget` declaration in `dsh-llm/lib/typert.host.js`); the 0.2.x key `maxBytes`
   > is gone and consumers reading `maxImageBytes` / `imageTargetBytes` get `undefined` from the
   > old shape. `LlmAdapter`'s base implementation is a pure pass-through of the image's own
-  > `width`/`height`/`bytes`, so a plain-object adapter must re-declare that pass-through or
+  > `width`/`height`/`bytes`, so a plain-object adapter must re-declare that method or
   > image requests throw the same way.
   >
-  > Fix shape (one line each, both synchronous; the 0.3.0-rc.2 minimum):
+  > WorkBuddy 适配器不再原样透传：预算与 DSH 0.4 给自定义 OpenAI 兼容路由（`llm-pi-ai`）
+  > 的默认值一致（总像素 `2048×2048`、单边 `2000`、单图 `786432` 字节），`imageRequestTarget`
+  > 按预算返回等比缩小后的宽高；真正的缩放/转码由 `attachments.readImageRequest(ref, target)`
+  > 完成（旧版 dsh 没有该方法时退回 `readImage(ref)`），不再由桥自己写压缩。
+  >
+  > Fix shape (both synchronous; the 0.3.0-rc.2 minimum):
   > ```js
   > imageRequestPricing() { return undefined }
   > imageRequestTarget(_p, _m, image) {
-  >   return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes }
+  >   return { width: ..., height: ..., maxImageBytes: 786432, imageTargetBytes: 786432 }
   > }
   > ```
-  > Guarded by `dsh-plugin/tests/adapter.test.mjs` → "compact 回归".
+  > Guarded by `dsh-plugin/tests/adapter.test.mjs` → "compact 回归" / "imageRequestTarget"
+  > 与 `dsh-plugin/tests/plugin.test.mjs` → "readImageRequest".
 
 * `contextBreakdown` (`systemTokens`/`toolsTokens`/`messageTokens`) is the fixed 4-chars-per-token
   heuristic, explicitly "approximate composition, not billing or `projectedTokens`"

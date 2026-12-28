@@ -34,6 +34,65 @@ function catalogFind(models, id) {
   return index.get(id);
 }
 
+/*
+ * 图片请求缩放预算 —— 与 DSH 0.4 给自定义 OpenAI 兼容路由（llm-pi-ai）的默认值一致：
+ *   maxPixels 2048×2048、单边 2000、单图 786432 字节（20MB 请求预算 ÷ 20 份，再转原始字节）。
+ *
+ * WorkBuddy 上游经网关转发，和 DSH 的「自定义模型」同样会拒绝超长截图；与其在桥里
+ * 自己写压缩，不如把预算告诉 DSH，由 attachments.readImageRequest() 统一缩放/转码
+ * 并复用它的缓存（见 index.js 的 resolveImage）。
+ */
+const IMAGE_MAX_PIXELS = 2048 * 2048;
+const IMAGE_MAX_DIMENSION = 2000;
+const IMAGE_MAX_BYTES = Math.floor((20 * 1024 * 1024) / 20 / 4) * 3;
+
+/** 按总像素、单边上限等比缩小（不放大）；算法与 DSH `requestImageDimensions` 一致。 */
+function requestImageDimensions(width, height, maxPixels = IMAGE_MAX_PIXELS, maxWidth = IMAGE_MAX_DIMENSION, maxHeight = IMAGE_MAX_DIMENSION) {
+  const scale = Math.min(1, Math.sqrt(maxPixels / (width * height)), maxWidth / width, maxHeight / height);
+  if (scale === 1) return { width, height };
+  if (width >= height) {
+    let projectedWidth = Math.max(1, Math.floor(width * scale));
+    let projectedHeight = Math.max(1, Math.round(projectedWidth * height / width));
+    while (projectedWidth * projectedHeight > maxPixels && projectedWidth > 1) {
+      projectedWidth -= 1;
+      projectedHeight = Math.max(1, Math.round(projectedWidth * height / width));
+    }
+    return { width: projectedWidth, height: projectedHeight };
+  }
+  let projectedHeight = Math.max(1, Math.floor(height * scale));
+  let projectedWidth = Math.max(1, Math.round(projectedHeight * width / height));
+  while (projectedWidth * projectedHeight > maxPixels && projectedHeight > 1) {
+    projectedHeight -= 1;
+    projectedWidth = Math.max(1, Math.round(projectedHeight * width / height));
+  }
+  return { width: projectedWidth, height: projectedHeight };
+}
+
+/**
+ * 给 DSH 的图片请求目标（`ImageRequestTarget`）。
+ *
+ * 小图原样透传（不放大）；超长截图/超大图按预算缩小，再交给
+ * `attachments.readImageRequest(ref, target)` 编码并限制字节数。
+ * 无效尺寸（空对象/缺字段）退回原样透传，保持旧测试与异常输入的安全行为。
+ */
+export function imageRequestTargetFor(image) {
+  const width = Number(image?.width);
+  const height = Number(image?.height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return {
+      width: image?.width,
+      height: image?.height,
+      maxImageBytes: image?.bytes,
+      imageTargetBytes: image?.bytes,
+    };
+  }
+  return {
+    ...requestImageDimensions(width, height),
+    maxImageBytes: IMAGE_MAX_BYTES,
+    imageTargetBytes: IMAGE_MAX_BYTES,
+  };
+}
+
 /**
  * 思考强度的档位显示名（id → name）。
  *
@@ -896,24 +955,16 @@ export class WorkBuddyAdapter {
   }
 
   /**
-   * 图片请求尺寸投影：**也不可省略**，原因同上（dsh 对方法不做判空）。
+   * 图片请求尺寸投影：**不可省略**，原因同上（dsh 对方法不做判空）。
    *
-   * 语义照抄 dsh 基础类 `LlmAdapter.imageRequestTarget` 的默认实现 —— **原样透传**：
-   * 宽高与字节上限都取图片自身的值，表示「不要为我预缩放，按原图发」。
-   * 桥把图片作为 image_url 原样转发给上游，正是这个语义。
+   * 预算与 DSH 0.4 给自定义 OpenAI 兼容路由的默认值一致（见 `imageRequestTargetFor`）；
+   * 真正的缩放/转码由 dsh 的 `attachments.readImageRequest()` 完成，适配器不再原样
+   * 透传长截图，避免上游网关拒绝。
    *
-   * **0.3.0 字段改名**（dsh 0.3.0-rc.2 `ImageRequestTarget`）：
-   *   - `maxBytes` → `maxImageBytes`（硬上限）
-   *   - 新增 `imageTargetBytes`（编码前的目标字节数，透传同值）
-   * 旧形状缺这两个字段，0.3.0 的图片预算/读取方拿到 undefined。
+   * 字段形状（0.3.0-rc.2 起）：`{ width, height, maxImageBytes, imageTargetBytes }`。
    */
   imageRequestTarget(_provider, _model, image) {
-    return {
-      width: image?.width,
-      height: image?.height,
-      maxImageBytes: image?.bytes,
-      imageTargetBytes: image?.bytes,
-    };
+    return imageRequestTargetFor(image);
   }
 
   providerRetryPolicy() {

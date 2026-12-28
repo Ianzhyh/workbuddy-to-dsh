@@ -984,13 +984,36 @@ test('compact 回归：imageRequestPricing / imageRequestTarget 必须存在且�
   const target = callLikeDsh('imageRequestTarget', 'workbuddy', 'glm-5.3', { width: 640, height: 480, bytes: 1234 });
   assert.deepEqual(
     target,
-    { width: 640, height: 480, maxImageBytes: 1234, imageTargetBytes: 1234 },
-    '0.3.0 的 ImageRequestTarget 是 {width,height,maxImageBytes,imageTargetBytes}（旧 maxBytes 已不认）',
+    { width: 640, height: 480, maxImageBytes: 786432, imageTargetBytes: 786432 },
+    '小图不放大，但字节预算按 DSH 自定义 OpenAI 路由默认值（786432 字节）交给 DSH 缩放',
   );
 
   // 契约要求这两个方法同步、无 I/O
   assert.ok(!(adapter.imageRequestPricing('workbuddy', 'x') instanceof Promise), 'imageRequestPricing 必须同步');
   assert.ok(!(adapter.imageRequestTarget('workbuddy', 'x', {}) instanceof Promise), 'imageRequestTarget 必须同步');
+});
+
+test('imageRequestTarget：超长截图按 DSH 预算等比缩小，小图不放大', () => {
+  const adapter = new WorkBuddyAdapter({
+    provider: 'workbuddy',
+    displayName: 'WorkBuddy',
+    client: { models: async () => ({ data: [] }) },
+  });
+  // 1080×10000 长截图：单边 2000 上限生效，宽等比缩到 216
+  assert.deepEqual(
+    adapter.imageRequestTarget('workbuddy', 'glm-5.3', { width: 1080, height: 10000, bytes: 500000 }),
+    { width: 216, height: 2000, maxImageBytes: 786432, imageTargetBytes: 786432 },
+  );
+  // 4000×3000：单边缩到 2000×1500
+  assert.deepEqual(
+    adapter.imageRequestTarget('workbuddy', 'glm-5.3', { width: 4000, height: 3000, bytes: 900000 }),
+    { width: 2000, height: 1500, maxImageBytes: 786432, imageTargetBytes: 786432 },
+  );
+  // 竖图按高度缩放
+  assert.deepEqual(
+    adapter.imageRequestTarget('workbuddy', 'glm-5.3', { width: 1200, height: 4000, bytes: 500000 }),
+    { width: 600, height: 2000, maxImageBytes: 786432, imageTargetBytes: 786432 },
+  );
 });
 
 
