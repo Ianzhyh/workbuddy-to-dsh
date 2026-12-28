@@ -291,6 +291,58 @@ export function resolveAuthFile() {
 
 // ── 配置对象 ────────────────────────────────────────────────────────────
 
+// ── dsh profile 探测 ────────────────────────────────────────────────────
+
+/** 本插件的两种安装包名（与 lib/dsh.mjs 的 NATIVE_PLUGIN_BUNDLES 保持一致）。 */
+const DSH_PLUGIN_BUNDLES = ['dsh-plugin-workbuddy', 'workbuddy-to-dsh'];
+
+/** 读一个 profile 的 package.json 声明的 bundles；读不到或格式不对返回空数组。 */
+function profileBundles(profileDir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'));
+    const list = pkg?.dsh?.profile?.bundles;
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 未显式指定 profile 时，从 `<DSH_HOME>/profiles/` 里挑实际该看的那个。
+ *
+ * 判据按证据强弱：
+ *   1. `package.json` 的 bundles 里声明了本插件的 profile（desktop 优先，
+ *      多个命中时按名称排序取第一个，保证结果确定）；
+ *   2. 存在 desktop 目录时用 desktop（历史默认）；
+ *   3. 只有一个 profile 目录时用那一个；
+ *   4. 都不成立（例如 DSH_HOME 指向尚未初始化的目录）→ desktop。
+ *
+ * 每次读取都会重新扫描（目录数量很少），因此安装插件/切换 profile 后立即生效。
+ *
+ * @param {string} home dsh 配置根目录（`<DSH_HOME>`）
+ * @returns {{ name: string, dir: string }}
+ */
+function detectDshProfile(home) {
+  const profilesRoot = join(home, 'profiles');
+  let names = [];
+  try {
+    names = readdirSync(profilesRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() || e.isSymbolicLink())
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    return { name: 'desktop', dir: join(profilesRoot, 'desktop') };
+  }
+  const withPlugin = names.filter((n) => profileBundles(join(profilesRoot, n))
+    .some((b) => DSH_PLUGIN_BUNDLES.includes(b)));
+  let picked = 'desktop';
+  if (withPlugin.includes('desktop')) picked = 'desktop';
+  else if (withPlugin.length) picked = withPlugin[0];
+  else if (names.includes('desktop')) picked = 'desktop';
+  else if (names.length === 1) picked = names[0];
+  return { name: picked, dir: join(profilesRoot, picked) };
+}
+
 /**
  * 本地回环令牌的持久化位置。
  *
@@ -728,7 +780,30 @@ export const config = {
     get desktopVersion() { return dshDesktopVersion(); },
     get settingsPath() { return join(config.dsh.home, 'settings.yaml'); },
     get credentialsPath() { return join(config.dsh.home, '.credentials.yaml'); },
-    get profileDir() { return join(config.dsh.home, 'profiles', 'desktop'); },
+    /**
+     * 目标 profile 目录。
+     *
+     * 优先级：`DSH_PROFILE_DIR`（直接指定目录）> `DSH_PROFILE`（profile 名）>
+     * 自动探测（见 {@link detectDshProfile}）。用户把插件装在 `web` / `acp` 等
+     * 非 desktop profile 时，写死 desktop 会让诊断误报「模型路由/凭据引用缺失」。
+     */
+    get profileDir() {
+      const explicitDir = env.DSH_PROFILE_DIR;
+      if (typeof explicitDir === 'string' && explicitDir.trim()) return explicitDir.trim();
+      const explicitName = env.DSH_PROFILE;
+      if (typeof explicitName === 'string' && explicitName.trim()) {
+        return join(config.dsh.home, 'profiles', explicitName.trim());
+      }
+      return detectDshProfile(config.dsh.home).dir;
+    },
+    /** 当前选中的 profile 名（展示/诊断用；`DSH_PROFILE_DIR` 时取目录末级名）。 */
+    get profile() {
+      const explicitDir = env.DSH_PROFILE_DIR;
+      if (typeof explicitDir === 'string' && explicitDir.trim()) return basename(explicitDir.trim());
+      const explicitName = env.DSH_PROFILE;
+      if (typeof explicitName === 'string' && explicitName.trim()) return explicitName.trim();
+      return detectDshProfile(config.dsh.home).name;
+    },
   },
   paths: {
     root: ROOT,

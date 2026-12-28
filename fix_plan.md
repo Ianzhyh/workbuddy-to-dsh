@@ -627,3 +627,14 @@ node tools/dev/verify-release.mjs v<X.Y.Z> --refresh
 - 发布：推送 `main`（1b822bc..e6ceef7）与 tag `v1.30.1`；GitHub Release 已发布：https://github.com/Ianzhyh/workbuddy-to-dsh/releases/tag/v1.30.1
 - 线上验证：`npm run verify:release` 通过——线上产物与本地逐字节一致、sidecar 与 tgz SHA256 一致、包内 119 项文件、17 项关键文件齐全、14 项逐文件比对通过。
 - 回复：已在 Discussion #50 回帖说明 v1.30.0 只是阻断项适配、本轮全适配审计发现并修复的两处问题、已验证项与升级方式：https://github.com/Ianzhyh/workbuddy-to-dsh/discussions/50#discussioncomment-20798680
+
+## 23. 诊断误报修复：dsh profile 自动探测 + shortAuthDir 分隔符（issue #52，2026-12-28 追加）
+
+- **问题（issue #52）**：`config.dsh.profileDir` 写死 `<DSH_HOME>/profiles/desktop`，用户把插件装在 `web` / `acp` 等 profile 时 `readDshStatus()` 只读 desktop，诊断误报 `dsh 模型路由` / `凭据引用` 失败、`profile bundles` 只统计 desktop 的 bundle；另 `shortAuthDir()` 写死反斜杠，macOS 显示成 `.workbuddy\auth`。
+- **修复**：
+  1. `config.mjs`：`dsh.profileDir` 支持 `DSH_PROFILE_DIR`（目录）> `DSH_PROFILE`（profile 名）> 自动探测（扫描 `<DSH_HOME>/profiles/*/package.json`，优先声明了 `dsh-plugin-workbuddy` / `workbuddy-to-dsh` 的 profile，desktop 优先、多命中按名称排序；无命中回退 desktop → 唯一 profile → desktop 默认）；新增 `config.dsh.profile` 返回当前选中名；保持 getter 惰性求值，import 后改 env 仍生效。
+  2. `lib/dsh.mjs`：`readDshStatus()` 一次调用内固定 profile/profileDir，新增返回 `profile`、`profileDir` 字段；缓存指纹补 `profiles` 根目录与 DSH_PROFILE/DSH_PROFILE_DIR。
+  3. `lib/diagnostics.mjs`：`shortAuthDir()` 改用 `path.sep` 拼接。
+  4. 测试：`lib/config.test.mjs` 新增 5 组 profile 选择/覆盖/惰性用例；`lib/dsh.test.mjs` 新增 web profile 原生路由识别用例（复现 #52）；`lib/diagnostics.authfiles.test.mjs` 改用 `sep` 断言跨平台一致。
+  5. 文档：`docs/CONFIGURATION.md` 补充 `DSH_PROFILE` / `DSH_PROFILE_DIR` 与 `config.dsh.profile`。
+- **验证**：`node --test lib/config.test.mjs lib/dsh.test.mjs lib/diagnostics.authfiles.test.mjs` 51/51 通过。

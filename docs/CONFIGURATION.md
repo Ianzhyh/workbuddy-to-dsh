@@ -281,6 +281,8 @@ mtime 刷得比新版登录文件还新，那样「刚在新版客户端里登�
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DSH_HOME` | `%USERPROFILE%\.dsh` | dsh 配置根目录 |
+| `DSH_PROFILE` | 自动探测 | 目标 profile 名（如 `desktop` / `web` / `acp`）；未设时自动选择声明了本插件 bundle 的 profile，找不到再回退 `desktop` |
+| `DSH_PROFILE_DIR` | 由 `DSH_PROFILE` 推出 | 直接指定 profile 目录，优先级高于 `DSH_PROFILE` |
 | `DSH_RUNTIME` | 自动探测 | dsh 运行时。优先 DSH Desktop 的 bundled 运行时（`<安装目录>\resources\runtime`），回退到独立安装 `%USERPROFILE%\DeepSeek-Harness\runtime` |
 
 > **本机可能同时存在多套 dsh，版本不同**（实测 0.2.0-rc.2 与 0.1.0-rc.6）。
@@ -304,7 +306,8 @@ config.workbuddy.exe
 config.workbuddy.authFile
 config.dsh.settingsPath       // <DSH_HOME>/settings.yaml
 config.dsh.credentialsPath    // <DSH_HOME>/.credentials.yaml
-config.dsh.profileDir         // <DSH_HOME>/profiles/desktop
+config.dsh.profile            // 当前选中的 profile 名（如 desktop / web）
+config.dsh.profileDir         // <DSH_HOME>/profiles/<profile>（可用 DSH_PROFILE / DSH_PROFILE_DIR 覆盖）
 config.paths.bridgeScript
 config.paths.bridgeLog
 ```
