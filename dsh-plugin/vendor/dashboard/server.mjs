@@ -8,8 +8,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import config, { bridgeEnv, envSafetyReport } from '../config.mjs';
 import { buildSpawnNodeEnv, resolveStableNode } from '../lib/node-runtime.mjs';
@@ -1535,6 +1535,56 @@ export async function switchDesktopAccount(file, deps = {}) {
 export { pickAccountFailoverTarget };
 
 /**
+ * 桥未运行时，凭据来源偏好只存在于 `<凭据目录>/source.json`（桥的 `/v1/auth/source`
+ * 走 HTTP，停了就读不到也改不了）。单桥直接读写这个文件兜底；多桥每个实例的
+ * 凭据目录不同，这里返回空串，保持原有行为，避免写错目录。
+ */
+function localCredentialSourceFile() {
+  try {
+    const reg = readBridgeRegistry({ persist: false });
+    if (Array.isArray(reg?.instances) && reg.instances.length > 1) return '';
+  } catch { /* 没有注册表 = 单桥 */ }
+  return join(config.workbuddy.credentialDir, 'source.json');
+}
+
+function readLocalAuthSource() {
+  const pinned = String(config.workbuddy.credentialSource || '').trim();
+  if (pinned) return { configured: pinned, envPinned: true };
+  const file = localCredentialSourceFile();
+  if (!file) return { configured: 'auto', envPinned: false };
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const configured = ['auto', 'desktop', 'plugin', 'api-key'].includes(parsed?.source) ? parsed.source : 'auto';
+    return {
+      configured,
+      envPinned: false,
+      ...(typeof parsed?.desktopUid === 'string' && parsed.desktopUid ? { desktopUid: parsed.desktopUid } : {}),
+    };
+  } catch {
+    return { configured: 'auto', envPinned: false };
+  }
+}
+
+function writeLocalAuthSource(source, { desktopUid = '' } = {}) {
+  const value = String(source || '').trim().toLowerCase();
+  if (!['auto', 'desktop', 'plugin'].includes(value)) throw new Error('source must be one of auto, desktop, plugin');
+  const pinned = String(config.workbuddy.credentialSource || '').trim();
+  if (pinned) throw new Error(`credential source is pinned by WORKBUDDY_CREDENTIAL_SOURCE=${pinned}`);
+  const file = localCredentialSourceFile();
+  if (!file) throw new Error('多桥模式下无法直接写凭据来源偏好');
+  let prev = {};
+  try { prev = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch { /* 首次写入 */ }
+  const next = { ...prev, source: value, updatedAt: new Date().toISOString() };
+  if (value === 'plugin' && desktopUid) next.desktopUid = desktopUid;
+  if (value !== 'plugin') delete next.desktopUid;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmp, file);
+  return { ok: true, configured: value, envPinned: false };
+}
+
+/**
  * 统一账号切换：支持「插件 OAuth 免重启热切」与「桌面快照重启切换」。
  *
  * 规则：
@@ -1554,6 +1604,8 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
     clearProbeResults,
     invalidateQuotaCache,
     switchDesktopAccount,
+    readLocalAuthSource,
+    writeLocalAuthSource,
     ...deps,
   };
   const target = String(file || '').trim();
@@ -1575,7 +1627,8 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
         api.bridgeAuthCredentials().catch(() => null),
         api.bridgeAuthSource().catch(() => null),
       ]);
-      const envLockedDesktop = srcRes?.envPinned === true && srcRes?.configured === 'desktop';
+      const envPinnedNonPlugin = srcRes?.envPinned === true && srcRes?.configured !== 'plugin';
+      const envLockedDesktop = envPinnedNonPlugin && srcRes?.configured === 'desktop';
       const creds = Array.isArray(credsRes?.credentials) ? credsRes.credentials : [];
       const wantUid = hotUid || String(desktopHit?.userId || '').trim();
       const hitCred = wantUid ? creds.find((c) => String(c?.uid || '') === wantUid) : null;
@@ -1586,17 +1639,30 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
         if (!hitCred) throw new Error(`未知插件账号：${wantUid || target}`);
         if (credExpired) throw new Error(`该插件账号凭据已过期（${hitCred.nickname || wantUid}），请重新通过浏览器授权`);
         if (envLockedDesktop) throw new Error('当前凭据来源被环境变量锁定为 desktop，无法切换到纯插件账号');
+        if (envPinnedNonPlugin) throw new Error(`当前凭据来源被环境变量锁定为 ${srcRes?.configured || '其他来源'}，无法切换到插件账号`);
       }
 
-      if (hitCred && !credExpired && !envLockedDesktop) {
+      if (hitCred && !credExpired && !envPinnedNonPlugin) {
         return runBridgeLifecycle(async () => {
+          const alreadyPlugin = srcRes?.configured === 'plugin';
+          const prevActiveUid = String(credsRes?.activeUid || '');
           const act = await api.bridgeAuthActive(wantUid);
           if (act?.ok === false) {
             return { switched: false, restarted: false, error: act.error || '切换插件 active 失败' };
           }
-          const src = await api.bridgeSetAuthSource('plugin');
-          if (src?.ok === false) {
-            return { switched: false, restarted: false, error: src.error || '切换凭据来源到 plugin 失败' };
+          /*
+           * 来源已经是 plugin（包括被环境变量锁在 plugin）时不再重复写来源：
+           * 桥的 setSourcePreference 对任何 env 锁定都会拒绝，连"写成原值"也报错；
+           * 之前会导致 active 已切成功却返回失败。
+           */
+          if (!alreadyPlugin) {
+            const src = await api.bridgeSetAuthSource('plugin');
+            if (src?.ok === false) {
+              if (prevActiveUid && prevActiveUid !== wantUid) {
+                await api.bridgeAuthActive(prevActiveUid).catch(() => {});
+              }
+              return { switched: false, restarted: false, error: src.error || '切换凭据来源到 plugin 失败' };
+            }
           }
           api.clearProbeResults();
           api.invalidateQuotaCache();
@@ -1636,12 +1702,17 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
    * 之后，而成功的前提正是来源已不是 plugin，永远走不到。
    */
   let sourceBefore = null;
+  let sourceReadableViaBridge = true;
   try {
     sourceBefore = await api.bridgeAuthSource();
-  } catch { /* 桥未运行 / 读不到来源：下面按非 plugin 处理 */ }
+  } catch {
+    sourceReadableViaBridge = false;
+    try { sourceBefore = await api.readLocalAuthSource(); } catch { sourceBefore = null; }
+  }
   const sourceWasPlugin = String(sourceBefore?.configured || '') === 'plugin';
   const desiredSource = forceDesktop ? 'desktop' : 'auto';
   let sourceChanged = false;
+  let sourceChangedLocally = false;
   if (sourceWasPlugin) {
     if (sourceBefore?.envPinned === true) {
       return {
@@ -1652,7 +1723,12 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
     }
     let src = null;
     try {
-      src = await api.bridgeSetAuthSource(desiredSource);
+      if (sourceReadableViaBridge) {
+        src = await api.bridgeSetAuthSource(desiredSource);
+      } else {
+        src = await api.writeLocalAuthSource(desiredSource);
+        sourceChangedLocally = true;
+      }
     } catch (error) {
       return {
         switched: false,
@@ -1673,7 +1749,9 @@ export async function switchAccount(file, { forceDesktop = false } = {}, deps = 
   const rollbackSource = async () => {
     if (!sourceChanged) return '';
     try {
-      const restored = await api.bridgeSetAuthSource('plugin');
+      const restored = sourceChangedLocally
+        ? await api.writeLocalAuthSource('plugin', { desktopUid: sourceBefore?.desktopUid || '' })
+        : await api.bridgeSetAuthSource('plugin');
       if (restored?.ok === false) return restored.error || '未知原因';
       return '';
     } catch (error) {
@@ -4209,7 +4287,20 @@ async function handleConsoleRequest(req, res) {
     if (route === '/api/login/source' && req.method === 'POST') {
       try {
         const body = JSON.parse(await readBody(req));
-        const result = await bridgeSetAuthSource(String(body?.source || 'auto'));
+        const target = String(body?.source || 'auto');
+        /*
+         * 设置成当前已经是同一来源时直接按成功返回：桥的 setSourcePreference
+         * 只要检测到 WORKBUDDY_CREDENTIAL_SOURCE 锁定，连写成原值都会报错；
+         * 面板「切到插件凭据」在锁定为 plugin 时会先改 active 再写来源，
+         * 于是明明已经切过去却显示失败。这里对同值做幂等成功。
+         */
+        const current = await bridgeAuthSource().catch(() => null);
+        if (current && String(current.configured || '') === target) {
+          invalidateQuotaCache();
+          sendJson(res, 200, { ok: true, ...current, unchanged: true });
+          return;
+        }
+        const result = await bridgeSetAuthSource(target);
         invalidateQuotaCache();
         sendJson(res, 200, { ok: true, ...result });
       } catch (err) {

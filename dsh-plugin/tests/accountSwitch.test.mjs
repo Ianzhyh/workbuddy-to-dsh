@@ -228,6 +228,113 @@ test('switchAccount：目标拥有健康插件凭据时直接免重启热切（�
   );
 });
 
+test('switchAccount：来源已锁定为 plugin 时热切插件账号不再重复写来源，也不误报失败', async () => {
+  const calls = [];
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeHealth: async () => ({ running: true, ok: true, body: { auth: { source: 'plugin', userId: 'u2' } } }),
+    bridgeAuthCredentials: async () => ({
+      activeUid: 'u2',
+      credentials: [
+        { uid: 'u2', region: 'cn', expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+        { uid: 'u-only', region: 'global', expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+      ],
+    }),
+    bridgeAuthSource: async () => ({ configured: 'plugin', envPinned: true }),
+    bridgeAuthActive: async (uid) => { calls.push(`active:${uid}`); return { ok: true }; },
+    bridgeSetAuthSource: async (src) => { calls.push(`source:${src}`); return { ok: false, error: 'should not be called' }; },
+    clearProbeResults: () => { calls.push('clearProbe'); },
+    invalidateQuotaCache: () => { calls.push('invalidateQuota'); },
+  };
+  const out = await switchAccount('plugin:u-only', {}, deps);
+  assert.equal(out.switched, true, out.error);
+  assert.equal(out.hotSwitched, true);
+  assert.deepEqual(calls, ['active:u-only', 'clearProbe', 'invalidateQuota']);
+});
+
+test('switchAccount：env 锁定为 auto 时拒绝纯插件热切，且不先改 active', async () => {
+  const calls = [];
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeHealth: async () => ({ running: true, ok: true, body: { auth: { source: 'auto', userId: 'u2' } } }),
+    bridgeAuthCredentials: async () => ({
+      credentials: [{ uid: 'u-only', region: 'global', expiresAt: new Date(Date.now() + 3600_000).toISOString() }],
+    }),
+    bridgeAuthSource: async () => ({ configured: 'auto', envPinned: true }),
+    bridgeAuthActive: async (uid) => { calls.push(`active:${uid}`); return { ok: true }; },
+    bridgeSetAuthSource: async (src) => { calls.push(`source:${src}`); return { ok: true }; },
+  };
+  await assert.rejects(() => switchAccount('plugin:u-only', {}, deps), /环境变量锁定为 auto/);
+  assert.deepEqual(calls, [], '被 env 锁定时必须在改 active 之前拒绝');
+});
+
+test('switchAccount：热切写来源失败时回滚 active，不留下半切换状态', async () => {
+  const calls = [];
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeHealth: async () => ({ running: true, ok: true, body: { auth: { source: 'auto', userId: 'u2' } } }),
+    bridgeAuthCredentials: async () => ({
+      activeUid: 'u2',
+      credentials: [{ uid: 'u-only', region: 'global', expiresAt: new Date(Date.now() + 3600_000).toISOString() }],
+    }),
+    bridgeAuthSource: async () => ({ configured: 'auto', envPinned: false }),
+    bridgeAuthActive: async (uid) => { calls.push(`active:${uid}`); return { ok: true }; },
+    bridgeSetAuthSource: async (src) => { calls.push(`source:${src}`); return { ok: false, error: '磁盘写失败' }; },
+  };
+  const out = await switchAccount('plugin:u-only', {}, deps);
+  assert.equal(out.switched, false);
+  assert.match(out.error, /磁盘写失败/);
+  assert.deepEqual(calls, ['active:u-only', 'source:plugin', 'active:u2']);
+});
+
+test('switchAccount：桥未运行时从本地 source.json 读取 plugin 来源，先改本地来源再切桌面', async () => {
+  const calls = [];
+  let localSource = 'plugin';
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeAuthSource: async () => { throw new Error('ECONNREFUSED'); },
+    readLocalAuthSource: async () => ({ configured: localSource, envPinned: false, desktopUid: 'u1' }),
+    writeLocalAuthSource: async (src, opts) => {
+      calls.push(`local:${src}${opts?.desktopUid ? `:${opts.desktopUid}` : ''}`);
+      localSource = src;
+      return { ok: true, configured: src };
+    },
+    switchDesktopAccount: async (file) => {
+      calls.push(`desktop:${file}:${localSource}`);
+      return localSource === 'plugin'
+        ? { switched: false, restarted: false, error: '桥登录的账号与目标不一致' }
+        : { switched: true, restarted: true };
+    },
+  };
+  const out = await switchAccount('b.info', {}, deps);
+  assert.equal(out.switched, true, out.error);
+  assert.deepEqual(calls, ['local:auto', 'desktop:b.info:auto']);
+});
+
+test('switchAccount：桥未运行时切桌面失败，把本地 source.json 恢复为 plugin 并保留原基线', async () => {
+  const calls = [];
+  let localSource = 'plugin';
+  const deps = {
+    listAccountFiles: async () => ({ accounts: ACCOUNTS.map((a) => ({ ...a })), desktopUid: 'u1' }),
+    bridgeAuthSource: async () => { throw new Error('ECONNREFUSED'); },
+    readLocalAuthSource: async () => ({ configured: localSource, envPinned: false, desktopUid: 'u1' }),
+    writeLocalAuthSource: async (src, opts) => {
+      calls.push(`local:${src}${opts?.desktopUid ? `:${opts.desktopUid}` : ''}`);
+      localSource = src;
+      return { ok: true, configured: src };
+    },
+    switchDesktopAccount: async (file) => {
+      calls.push(`desktop:${file}:${localSource}`);
+      return { switched: false, restarted: false, error: '新进程启动失败' };
+    },
+  };
+  const out = await switchAccount('b.info', {}, deps);
+  assert.equal(out.switched, false);
+  assert.match(out.error, /新进程启动失败/);
+  assert.deepEqual(calls, ['local:auto', 'desktop:b.info:auto', 'local:plugin:u1']);
+  assert.equal(localSource, 'plugin');
+});
+
 /**
  * 切到「只有桌面登录文件」的账号时，来源还停在 plugin 的场景。
  *
