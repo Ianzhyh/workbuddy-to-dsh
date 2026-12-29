@@ -192,7 +192,9 @@ test('桌面续期：401 后按 X-Refresh-Token / X-Auth-Refresh-Source 刷新�
     assert.equal(upstream.refreshRequests.length, 1, '应只刷新一次');
     const h = upstream.refreshRequests[0].headers;
     assert.equal(h['x-refresh-token'], 'desktop-refresh-1', '桌面续期必须把 refresh token 放进 X-Refresh-Token 头（否则真实网关回 10001 refreshToken is empty）');
-    assert.equal(h['x-auth-refresh-source'], 'workbuddy', '国内版必须声明刷新来源 workbuddy');
+    assert.equal(h['x-auth-refresh-source'], 'plugin', '官方 5.13.2 刷新来源头固定为 plugin');
+    assert.equal(h['x-product'], 'SaaS', '官方刷新请求 X-Product 为 SaaS');
+    assert.notEqual(h.authorization, 'Bearer desktop-refresh-1', '绝不能把 refreshToken 放进 Authorization 头');
     assert.ok(upstream.chatAuths.includes(`Bearer ${newAccess}`), '重试必须带刷新后的新 access token');
     assert.ok(upstream.chatAuths.includes(`Bearer ${oldAccess}`), '最初那次应带旧令牌并被 401');
     // 刷新结果应被缓存（桥自己的加密续期缓存），否则重启桥又拿旧令牌

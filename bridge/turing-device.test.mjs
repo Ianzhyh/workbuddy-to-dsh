@@ -415,3 +415,166 @@ test('provider：stop() 会终止在途 worker 子进程，且 Chromium GUI 缓�
     pGui.stop();
   }
 });
+
+test('worker 与 provider：对齐 5.13.2 参数（win32 3 参 configure / includesOutdatedMessage=false）、区域隔离与 32KB 大令牌', async () => {
+  const recDir = mkdtempSync(join(tmpdir(), 'wb-turing-5132-'));
+  const callLog = join(recDir, 'calls.json');
+  const sdkDir = join(recDir, 'sdk');
+  mkdirSync(join(sdkDir, 'build', 'Release'), { recursive: true });
+  writeFileSync(join(sdkDir, 'package.json'), JSON.stringify({ name: 'fake-turing-5132', main: 'index.cjs' }));
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing_sdk.node'), '');
+  writeFileSync(join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json'), JSON.stringify({ variant: 'domestic' }));
+  const bigToken = `v3:${'x'.repeat(36 * 1024)}`;
+  writeFileSync(join(sdkDir, 'index.cjs'), `
+    const fs = require('node:fs');
+    const calls = {};
+    module.exports = {
+      isSupported: () => true,
+      getLoadError: () => null,
+      configure: (...args) => { calls.configureArgs = args; },
+      fetchDeviceToken: async (opts) => {
+        calls.fetchOpts = opts;
+        fs.writeFileSync(${JSON.stringify(callLog)}, JSON.stringify(calls));
+        return ${JSON.stringify(bigToken)};
+      },
+    };
+  `);
+  const provider = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_TURING_SDK_DIR: sdkDir, WORKBUDDY_DEVICE_TOKEN: 'on' },
+    refreshIntervalMs: 600_000,
+  });
+  try {
+    const token = await provider.ensure(8000);
+    assert.equal(token.length, bigToken.length, '必须支持 >32KB 的大设备令牌不被 stdout 截断');
+    assert.equal(provider.matchesRegion('cn'), true, 'domestic SDK 匹配国内区');
+    assert.equal(provider.matchesRegion('global'), false, 'domestic SDK 不得错发给国际区');
+    const calls = JSON.parse(readFileSync(callLog, 'utf8'));
+    if (process.platform === 'darwin') {
+      assert.equal(calls.configureArgs.length, 4, 'macOS 需传 4 参 configure');
+    } else {
+      assert.equal(calls.configureArgs.length, 3, 'Windows/非 macOS 对齐官方 5.13.2 传 3 参 configure');
+    }
+    assert.equal(calls.fetchOpts.usingCachedMessage, true);
+    assert.equal(calls.fetchOpts.includesOutdatedMessage, false, '必须传 includesOutdatedMessage=false 避免返回过期离线票');
+    assert.equal(calls.fetchOpts.includesDeviceInfo, true);
+
+    const bigFile = join(recDir, 'big-token.txt');
+    writeFileSync(bigFile, bigToken);
+    assert.equal(readTokenFile(bigFile), bigToken, 'readTokenFile 必须支持 >16KB 的大令牌');
+  } finally {
+    provider.stop();
+    rmSync(recDir, { recursive: true, force: true });
+  }
+});
+
+test('provider：发现同目录官方 WorkBuddy-app.exe 时优先以其搭配 ELECTRON_RUN_AS_NODE=1 拉起 worker（避免密文暴露 node.exe / DSH）', async () => {
+  const { EventEmitter } = await import('node:events');
+  const root = mkdtempSync(join(tmpdir(), 'wb-host-exe-'));
+  try {
+    const { sdkDir } = writeProductFiles(root, { version: '5.13.2' });
+    const expectedExe = join(root, 'versions', '5.13.2', 'WorkBuddy-app.exe');
+    writeFileSync(expectedExe, '');
+    const discovered = discoverTuringSdk({
+      env: { WORKBUDDY_APP_EXECUTABLE: join(root, 'WorkBuddy.exe') },
+      platform: 'win32',
+      skipRegistry: true,
+    });
+    assert.equal(discovered.sdk?.dir, sdkDir);
+    assert.equal(discovered.sdk?.hostExecutable, expectedExe, '必须自动发现同版本目录下的 WorkBuddy-app.exe');
+
+    const spawns = [];
+    const provider = createTuringDeviceTokenProvider({
+      env: { WORKBUDDY_TURING_SDK_DIR: sdkDir, WORKBUDDY_DEVICE_TOKEN: 'on' },
+      platform: 'win32',
+      isElectron: false,
+      spawn: (cmd, args, options) => {
+        spawns.push({ cmd, args, env: options?.env || {} });
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stderr = new EventEmitter();
+        child.stderr.setEncoding = () => {};
+        child.kill = () => {};
+        queueMicrotask(() => {
+          child.stdout.emit('data', `${JSON.stringify({ ok: true, token: 'v3:from-wb-host' })}\n`);
+          child.emit('close', 0);
+        });
+        return child;
+      },
+      refreshIntervalMs: 600_000,
+    });
+    try {
+      assert.equal(await provider.ensure(2000), 'v3:from-wb-host');
+      assert.equal(spawns.length, 1);
+      assert.equal(spawns[0].cmd, expectedExe, '必须用 WorkBuddy-app.exe 而不是 node.exe 拉起 Turing SDK worker');
+      assert.equal(spawns[0].env.ELECTRON_RUN_AS_NODE, '1', '使用 WorkBuddy-app.exe 拉起 worker 时必须强制 ELECTRON_RUN_AS_NODE=1');
+    } finally {
+      provider.stop();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('provider：超过 maxAgeMs 硬过期后绝不继续发送陈旧 v3 令牌（yreidev #47）', async () => {
+  const { EventEmitter } = await import('node:events');
+  let clock = 1_700_000_000_000;
+  let shouldFail = false;
+  const fakeSdk = { dir: '/fake/turing-sdk', channelId: 109144, productName: 'WorkBuddy', productVersion: '5.13.2', variant: 'domestic' };
+  const provider = createTuringDeviceTokenProvider({
+    env: { WORKBUDDY_DEVICE_TOKEN: 'on' },
+    now: () => clock,
+    refreshIntervalMs: 4 * 60_000,
+    maxAgeMs: 5 * 60_000,
+    retryBaseMs: 30_000,
+    discover: () => ({ sdk: fakeSdk, error: '' }),
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stdout.setEncoding = () => {};
+      child.stderr = new EventEmitter();
+      child.stderr.setEncoding = () => {};
+      child.kill = () => {};
+      queueMicrotask(() => {
+        if (shouldFail) {
+          child.stdout.emit('data', `${JSON.stringify({ ok: false, reason: 'fetch-failed', message: 'offline' })}\n`);
+          child.emit('close', 2);
+        } else {
+          child.stdout.emit('data', `${JSON.stringify({ ok: true, token: `v3:tok-${clock}` })}\n`);
+          child.emit('close', 0);
+        }
+      });
+      return child;
+    },
+  });
+  try {
+    const t1 = await provider.ensure(2000);
+    assert.equal(t1, `v3:tok-${clock}`);
+    assert.equal(provider.peek(), t1);
+    assert.equal(provider.status().stale, false);
+
+    // 4m30s（软过期但未超 5m 硬上限）：允许返回当前票并触发后台刷新
+    shouldFail = true;
+    clock += 4 * 60_000 + 30_000;
+    assert.equal(provider.peek(), t1, '未超 5 分钟硬上限时仍可用缓存票');
+
+    // 5m01s（超硬上限且刷新失败）：宁可省略 X-Device-Token 也绝不继续发送已过期的 v3 令牌
+    clock += 31_000;
+    assert.equal(provider.peek(), '', '超过 maxAgeMs 后 peek() 必须返回空串');
+    assert.equal(await provider.ensure(500), '', '超过 maxAgeMs 且刷新失败时 ensure() 必须返回空串');
+    const st = provider.status();
+    assert.equal(st.stale, true);
+    assert.equal(st.available, false);
+    assert.equal(st.tokenLength, 0);
+
+    // SDK 恢复后（过退避期）：重新拿到新令牌并解除 stale
+    shouldFail = false;
+    clock += 60_000;
+    const t2 = await provider.ensure(2000);
+    assert.equal(t2, `v3:tok-${clock}`);
+    assert.equal(provider.status().stale, false);
+    assert.equal(provider.status().available, true);
+  } finally {
+    provider.stop();
+  }
+});

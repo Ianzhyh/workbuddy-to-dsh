@@ -31,7 +31,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WORKER = join(HERE, 'turing-device-worker.cjs');
 
 export const DEFAULT_TURING_CHANNEL_ID = 109144;
-export const DEFAULT_REFRESH_INTERVAL_MS = 5 * 60_000;
+/** 4 分钟主动刷新（早于 Turing v3 令牌 ~5 分钟有效窗），避免贴边发送临期票。 */
+export const DEFAULT_REFRESH_INTERVAL_MS = 4 * 60_000;
+/** 超过 5 分钟硬作废：宁可省略 X-Device-Token 也绝不继续发送已过期的 v3 令牌（yreidev #47）。 */
+export const DEFAULT_MAX_AGE_MS = 5 * 60_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_RETRY_BASE_MS = 30_000;
 export const DEFAULT_RETRY_MAX_MS = 5 * 60_000;
@@ -189,13 +192,34 @@ function sdkCandidatesForRoot(root, { exists, readdir, join: joinFn }) {
   return out;
 }
 
-function buildSdkMeta(sdkDir, { exists, readFile }) {
+function resolveHostExecutable(resourcesDir, { exists, join: joinFn, platform }) {
+  const installDir = dirname(resourcesDir);
+  const candidates = platform === 'darwin'
+    ? [
+      joinFn(installDir, 'MacOS', 'WorkBuddy'),
+      joinFn(installDir, 'MacOS', 'WorkBuddy AI'),
+      joinFn(installDir, 'MacOS', 'Electron'),
+    ]
+    : [
+      joinFn(installDir, 'WorkBuddy-app.exe'),
+      joinFn(installDir, 'WorkBuddy.exe'),
+      joinFn(installDir, 'WorkBuddyAI-app.exe'),
+      joinFn(installDir, 'WorkBuddyAI.exe'),
+    ];
+  for (const exe of candidates) {
+    if (exists(exe)) return exe;
+  }
+  return '';
+}
+
+function buildSdkMeta(sdkDir, { exists, readFile, join: joinFn = join, platform = process.platform }) {
   if (!exists(join(sdkDir, 'index.cjs'))) return null;
   if (!exists(join(sdkDir, 'build', 'Release', 'turing_sdk.node'))) return null;
   const variantRec = readJsonFile(readFile, join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json'));
   const variant = typeof variantRec?.variant === 'string' ? variantRec.variant : '';
   // resources 目录 = .../resources（sdkDir 往上三层）
   const resourcesDir = dirname(dirname(dirname(sdkDir)));
+  const hostExecutable = resolveHostExecutable(resourcesDir, { exists, join: joinFn, platform });
   const product = readJsonFile(readFile, join(resourcesDir, 'app.asar.unpacked', 'cli', 'product.json')) || {};
   const cliPkg = readJsonFile(readFile, join(resourcesDir, 'app.asar.unpacked', 'cli', 'package.json')) || {};
   const manifest = readJsonFile(readFile, join(resourcesDir, 'install-manifest.json')) || {};
@@ -223,6 +247,7 @@ function buildSdkMeta(sdkDir, { exists, readFile }) {
     cliVersion,
     sdkNode: join(sdkDir, 'build', 'Release', 'turing_sdk.node'),
     resourcesDir,
+    hostExecutable,
   };
 }
 
@@ -239,7 +264,7 @@ export function discoverTuringSdk(opts = {}) {
   const readFile = opts.readFile || ((p, enc) => readFileSync(p, enc));
   const readdir = opts.readdir || readdirSync;
   const joinFn = opts.join || join;
-  const helpers = { exists, readFile, readdir, join: joinFn };
+  const helpers = { exists, readFile, readdir, join: joinFn, platform };
 
   const explicitRaw = String(env.WORKBUDDY_TURING_SDK_DIR || '').trim();
   if (explicitRaw) {
@@ -299,7 +324,7 @@ export function readTokenFile(path) {
   }
   if (!token) throw new Error('文件里没有 token 字段');
   if (/\s/.test(token)) throw new Error('token 含有空白字符');
-  if (token.length > 16 * 1024) throw new Error('token 过大');
+  if (token.length > 64 * 1024) throw new Error('token 过大');
   return token;
 }
 
@@ -319,6 +344,12 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     : () => String(opts.defaultProductVersion || '');
   const onSdkDiscovered = typeof opts.onSdkDiscovered === 'function' ? opts.onSdkDiscovered : null;
   const refreshIntervalMs = positiveInt(opts.refreshIntervalMs ?? env.WORKBUDDY_DEVICE_TOKEN_REFRESH_MS, DEFAULT_REFRESH_INTERVAL_MS, 50);
+  const explicitMaxAgeRaw = opts.maxAgeMs ?? env.WORKBUDDY_DEVICE_TOKEN_MAX_AGE_MS;
+  const maxAgeMs = explicitMaxAgeRaw != null && String(explicitMaxAgeRaw).trim() !== ''
+    ? positiveInt(explicitMaxAgeRaw, DEFAULT_MAX_AGE_MS, 50)
+    : (opts.refreshIntervalMs != null
+      ? Math.max(refreshIntervalMs * 5, 5000)
+      : Math.max(DEFAULT_MAX_AGE_MS, refreshIntervalMs + 60_000));
   const requestTimeoutMs = positiveInt(opts.requestTimeoutMs ?? env.WORKBUDDY_TURING_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, 1000);
   const retryBaseMs = positiveInt(opts.retryBaseMs, DEFAULT_RETRY_BASE_MS, 50);
   const retryMaxMs = positiveInt(opts.retryMaxMs, DEFAULT_RETRY_MAX_MS, retryBaseMs);
@@ -395,16 +426,32 @@ export function createTuringDeviceTokenProvider(opts = {}) {
         workerEnv[key] = val;
       }
     }
-    // 宿主本身运行在 Electron 下时，无论父环境是否保留/覆盖了该标志（含不同大小写键），都强制以 Node 模式拉起 worker（issue #45）。
-    if (isElectron) {
+    /*
+     * 宿主可执行文件选择（关键防风控点）：
+     * `TuringShieldSDK.dll` 会调用 `GetModuleFileName` + `GetFileVersionInfo` 读取
+     * 宿主 exe 的 PE ProductName/FileVersion 写入密文字段 13/14。若用 `node.exe` 或
+     * `DeepSeek Harness.exe` 拉起 worker，密文内部会直接暴露 `Node.js&#&WorkBuddy` /
+     * `DeepSeek Harness&#&WorkBuddy`！优先用同版本目录的官方 `WorkBuddy-app.exe` 搭配
+     * `ELECTRON_RUN_AS_NODE=1` 拉起 worker，使密文内宿主 PE 信息与官方客户端完全一致。
+     */
+    const explicitExec = String(env.WORKBUDDY_TURING_EXEC_PATH || '').trim();
+    const useWorkBuddyHost = !opts.execPath
+      && (!explicitExec || !/^(?:self|node)$/i.test(explicitExec))
+      && Boolean(explicitExec || meta.hostExecutable);
+    const workerExecPath = opts.execPath
+      || (explicitExec && !/^(?:self|node)$/i.test(explicitExec) ? explicitExec : '')
+      || meta.hostExecutable
+      || execPath;
+    // 宿主是 Electron 或改用 WorkBuddy 官方 Electron exe 时，必须强制 ELECTRON_RUN_AS_NODE=1（issue #45）。
+    if (isElectron || useWorkBuddyHost) {
       for (const key of Object.keys(workerEnv)) {
         if (key.toLowerCase() === 'electron_run_as_node' && key !== 'ELECTRON_RUN_AS_NODE') delete workerEnv[key];
       }
       workerEnv.ELECTRON_RUN_AS_NODE = '1';
     }
-    const productVersion = meta.productVersion || String(defaultProductVersion() || '') || '5.9.3';
+    const productVersion = meta.productVersion || String(defaultProductVersion() || '') || '5.13.2';
     try {
-      child = spawnImpl(execPath, [workerPath, mode], {
+      child = spawnImpl(workerExecPath, [workerPath, mode], {
         env: {
           ...workerEnv,
           TURING_SDK_DIR: meta.dir,
@@ -439,7 +486,7 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     killTimer.unref?.();
     child.stdout?.setEncoding?.('utf8');
     child.stderr?.setEncoding?.('utf8');
-    child.stdout?.on('data', (chunk) => { if (stdout.length < 32 * 1024) stdout += chunk; });
+    child.stdout?.on('data', (chunk) => { if (stdout.length < 128 * 1024) stdout += chunk; });
     child.stderr?.on('data', (chunk) => { if (stderr.length < 4096) stderr += chunk; });
     child.on('error', (error) => finish({ ok: false, reason: 'spawn-failed', message: String(error?.message || error) }));
     child.on('close', (code) => {
@@ -524,7 +571,8 @@ export function createTuringDeviceTokenProvider(opts = {}) {
       lastError = '';
       failures = 0;
       nextRetryAt = 0;
-      log(`device token ready: length=${token.length} prefix=${token.slice(0, 3)} channel=${meta.channelId} variant=${meta.variant || '?'}`);
+      const hostName = (meta.hostExecutable ? meta.hostExecutable.split(/[\\/]/).pop() : '') || execPath.split(/[\\/]/).pop() || 'node';
+      log(`device token ready: length=${token.length} prefix=${token.slice(0, 3)} channel=${meta.channelId} variant=${meta.variant || '?'} host=${hostName}`);
       scheduleNext();
       return token;
     }
@@ -545,10 +593,13 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     return inflight;
   }
 
+  const isHardExpired = () => Boolean(token) && fetchedAt > 0 && maxAgeMs > 0 && (now() - fetchedAt >= maxAgeMs);
+
   async function ensure(budgetMs = 0) {
     if (disabled || stopped) return '';
-    const current = token;
-    const softExpired = Boolean(current) && fetchedAt > 0 && now() - fetchedAt >= refreshIntervalMs;
+    const expired = isHardExpired();
+    const current = expired ? '' : token;
+    const softExpired = Boolean(token) && fetchedAt > 0 && now() - fetchedAt >= refreshIntervalMs;
     if (current && !softExpired) return current;
     if (!inflight && !(failures > 0 && now() < nextRetryAt)) void startRefresh();
     if (current) return current;
@@ -556,22 +607,41 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     let timerId = null;
     try {
       const out = await Promise.race([
-        inflight.then(() => token),
+        inflight.then(() => (isHardExpired() ? '' : token)),
         new Promise((resolve) => {
-          timerId = setTimeout(() => resolve(token), budgetMs);
+          timerId = setTimeout(() => resolve(isHardExpired() ? '' : token), budgetMs);
           timerId.unref?.();
         }),
       ]);
-      return out || token || '';
+      return out || (isHardExpired() ? '' : token) || '';
     } finally {
       if (timerId) clearTimeout(timerId);
     }
   }
 
+  function matchesRegion(region = 'cn') {
+    if (disabled || stopped) return false;
+    const target = region === 'global' || region === 'intl' ? 'global' : 'cn';
+    const filePath = String(env.WORKBUDDY_DEVICE_TOKEN_FILE || '').trim();
+    if (filePath || source === 'file') {
+      const configured = String(env.WORKBUDDY_DEVICE_TOKEN_REGION || 'cn').trim().toLowerCase();
+      if (configured === 'all' || configured === '*') return true;
+      return configured === 'global' || configured === 'intl' ? target === 'global' : target === 'cn';
+    }
+    const meta = sdkChecked ? sdkMeta : resolveSdk();
+    const variant = String(meta?.variant || meta?.expectedVariant || '').trim().toLowerCase();
+    if (variant === 'overseas') return target === 'global';
+    if (variant === 'domestic') return target === 'cn';
+    // 未声明 variant 时默认只用于国内版，避免把 CN 渠道票错发给国际版网关。
+    return target === 'cn';
+  }
+
   return {
     enabled: !disabled,
-    /** 已有 token 且未到刷新点时同步返回；否则 ''（不触发副作用）。 */
-    peek() { return disabled || stopped ? '' : token; },
+    /** 当前设备令牌源是否匹配目标区域（防止把国内 domestic 票错发给国际版网关）。 */
+    matchesRegion,
+    /** 已有 token 且未超硬过期窗时同步返回；否则 ''（不触发副作用，绝不发送过期 v3 票）。 */
+    peek() { return disabled || stopped || isHardExpired() ? '' : token; },
     /** 取 token：有缓存直接返；没有则触发一次刷新并按 budgetMs 等待（超时返回 ''，刷新继续在后台跑）。 */
     ensure,
     /** 启动预热：立即触发一次后台刷新（不阻塞）。 */
@@ -588,13 +658,17 @@ export function createTuringDeviceTokenProvider(opts = {}) {
     },
     /** 诊断状态（绝不含 token 本身）。 */
     status() {
+      const expired = isHardExpired();
       return {
         enabled: !disabled,
-        available: Boolean(token),
+        available: Boolean(token) && !expired,
+        stale: expired,
         source: source || (String(env.WORKBUDDY_DEVICE_TOKEN_FILE || '').trim() ? 'file' : 'sdk'),
-        tokenLength: token.length,
+        tokenLength: expired ? 0 : token.length,
         fetchedAt: fetchedAt || null,
         expiresAt: fetchedAt ? fetchedAt + refreshIntervalMs : null,
+        hardExpiresAt: fetchedAt && maxAgeMs > 0 ? fetchedAt + maxAgeMs : null,
+        maxAgeMs,
         lastError,
         failures,
         sdk: sdkMeta
@@ -604,6 +678,7 @@ export function createTuringDeviceTokenProvider(opts = {}) {
             channelId: sdkMeta.channelId,
             productName: sdkMeta.productName,
             productVersion: sdkMeta.productVersion,
+            hostExecutable: sdkMeta.hostExecutable || '',
           }
           : null,
         discoveryError,

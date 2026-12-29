@@ -97,20 +97,26 @@ function main() {
 
   const channelId = Number.parseInt(process.env.TURING_CHANNEL_ID || '109144', 10);
   const productName = process.env.TURING_PRODUCT_NAME || 'WorkBuddy';
-  const productVersion = process.env.TURING_PRODUCT_VERSION || '5.9.3';
+  const productVersion = process.env.TURING_PRODUCT_VERSION || '5.13.2';
   const keychainStorageEnabled = /^(?:1|true)$/i.test(String(process.env.TURING_KEYCHAIN_STORAGE || '').trim());
 
   const startedAt = Date.now();
   Promise.resolve()
     .then(() => {
       /*
-       * 第 4 参必须是 boolean（桌面端 macOS / 新版 Windows 副本会校验
-       * `keychainStorageEnabled must be a boolean`）；桥不往系统钥匙串写设备缓存，固定 false。
+       * 对齐官方 WorkBuddy 5.13.2 `main/turing-sdk.js`：
+       *   - macOS 传第 4 参 boolean（`keychainStorageEnabled`，缺失会报类型错误）；
+       *   - Windows 传 3 参 `(channelId, productName, productVersion)`；
+       *   - 后台/正常取票传 `includesOutdatedMessage: false`，避免返回过期/离线降级载荷。
        */
-      sdk.configure(channelId, productName, productVersion, keychainStorageEnabled);
+      if (process.platform === 'darwin') {
+        sdk.configure(channelId, productName, productVersion, keychainStorageEnabled);
+      } else {
+        sdk.configure(channelId, productName, productVersion);
+      }
       return sdk.fetchDeviceToken({
         usingCachedMessage: true,
-        includesOutdatedMessage: true,
+        includesOutdatedMessage: false,
         includesDeviceInfo: true,
         // SDK 自身超时略晚于看门狗：让外层先放弃时错误来自这里而不是更含糊的内部超时。
         timeoutMs: Math.max(1000, timeoutMs - 2000),

@@ -18,6 +18,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { createServer, request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync, utimesSync } from 'node:fs';
@@ -4022,30 +4023,39 @@ test('桥：默认按本机桌面端版本伪装官方客户端（目录/聊天�
     assert.equal(res.status, 200);
     await res.text();
 
+    const expectedPlatform = process.platform === 'win32'
+      ? 'windows'
+      : process.platform === 'darwin'
+        ? 'macos'
+        : process.platform;
     const chatHeaders = stub.seen.at(-1).headers;
     assert.equal(chatHeaders['user-agent'], 'WorkBuddy/7.8.9 WorkBuddy/7.8.9 CLI/1.2.3',
       '聊天通道也应使用官方 5.13.2 的三段式桌面 UA（旧 CLI/… CodeBuddy/… 会被上游判成非官方形态）');
     assert.equal(chatHeaders['x-ide-name'], 'WorkBuddy');
     assert.equal(chatHeaders['x-ide-type'], 'WorkBuddy');
     assert.equal(chatHeaders['x-ide-version'], '7.8.9', '版本应来自 install-manifest.json');
-    assert.equal(chatHeaders['x-product-version'], '7.8.9');
-    assert.equal(chatHeaders['x-product'], 'WorkBuddy', 'Name/Type/Product 必须同值');
+    assert.equal(chatHeaders['x-product-version'], undefined, '官方 5.13.2 对话请求不发 X-Product-Version');
+    assert.equal(chatHeaders['x-product'], 'SaaS', '官方 ProductEndpointHttpInterceptor 固定发 deploymentType=SaaS');
     assert.equal(chatHeaders['x-agent-purpose'], 'conversation');
     assert.equal(chatHeaders['x-agent-intent'], 'craft');
-    assert.equal(chatHeaders['accept-language'], 'zh-CN');
+    assert.equal(chatHeaders['accept-language'], undefined, '官方 5.13.2 对话请求不发 Accept-Language');
     assert.equal(chatHeaders['x-client-version'], '7.8.9');
-    assert.equal(chatHeaders['x-client-platform'], process.platform);
+    assert.equal(chatHeaders['x-client-platform'], expectedPlatform, 'X-Client-Platform 必须按官方映射为 windows/macos/linux');
     assert.equal(chatHeaders['x-client-product'], 'WorkBuddy');
+    assert.equal(chatHeaders['x-env-id'], undefined, '官方 5.13.2 不发 X-Env-ID');
+    assert.equal(chatHeaders['x-codebuddy-request'], undefined, '官方 5.13.2 不发 X-CodeBuddy-Request');
+    assert.equal(chatHeaders['x-stainless-package-version'], '7.39.0');
+    assert.equal(chatHeaders['x-stainless-runtime-version'], 'v22.21.1');
     assert.ok(chatHeaders['x-root-request-id'], '缺 X-Root-Request-ID');
     assert.match(chatHeaders.traceparent || '', /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+    assert.match(chatHeaders.baggage || '', /workbuddy\.client_platform=pc/);
 
     const config = stub.catalogSeen.find((s) => s.path === '/v3/config');
     assert.ok(config, `目录请求必须打到 /v3/config；实际目录请求=${JSON.stringify(stub.catalogSeen.map((s) => s.path))}；桥输出=${bridge.out().slice(-800)}`);
     assert.equal(config.headers['user-agent'], 'WorkBuddy/7.8.9 WorkBuddy/7.8.9 CLI/1.2.3',
       '目录通道应使用官方桌面端的三段式 UA');
-    assert.equal(config.headers['x-ide-name'], 'WorkBuddy');
-    assert.equal(config.headers['x-product'], 'WorkBuddy');
-    assert.equal(config.headers['x-agent-purpose'], 'conversation');
+    assert.equal(config.headers['x-product'], 'SaaS');
+    assert.equal(config.headers['x-client-platform'], expectedPlatform);
   } finally {
     await bridge.stop();
     stub.close();
@@ -4094,7 +4104,7 @@ test('桥：本机 Turing SDK 设备令牌进入聊天请求头，且 /health �
     const h = stub.seen.at(-1).headers;
     assert.equal(h['x-device-token'], FAKE_TOKEN, '聊天请求必须带 Turing SDK 生成的 X-Device-Token');
     assert.equal(h['user-agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0');
-    assert.equal(h['x-product'], 'WorkBuddy');
+    assert.equal(h['x-product'], 'SaaS');
     assert.equal(h['x-agent-purpose'], 'conversation');
     assert.ok(h['x-root-request-id']);
     assert.match(h.traceparent || '', /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
@@ -4161,7 +4171,7 @@ test('桥：未设版本 env 时从 Turing SDK 布局的 product.json 反推桌�
     assert.equal(h['user-agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0',
       '没有显式版本 env 时，也应从 SDK 布局的 product.json / cli/package.json 反推出 5.13.2 / 2.185.0');
     assert.equal(h['x-ide-version'], '5.13.2');
-    assert.equal(h['x-product-version'], '5.13.2');
+    assert.equal(h['x-client-version'], '5.13.2');
   } finally {
     await bridge.stop();
     stub.close();
@@ -4203,7 +4213,9 @@ test('桥：官方 5.13.2 聊天身份头齐全（X-Userinfo / X-Private-Data / 
     assert.equal(h['x-agent-type'], 'main');
     assert.equal(h['x-agent-core'], 'agent-cli');
     assert.equal(h['x-feature-module'], '', '官方无归属功能模块时发空值头，而不是省略');
-    assert.equal(h['x-custom-channel-id'], 'unknown');
+    assert.equal(h['x-custom-channel-id'], undefined, 'X-Custom-Channel-Id 仅用于 /auth/state，不发在聊天请求上');
+    assert.equal(h['x-auth-method'], 'bearer');
+    assert.equal(h['x-product'], 'SaaS');
 
     const traceId = String(h['x-trace-id'] || '');
     assert.match(traceId, /^[0-9a-f]{32}$/, '官方链路头名是 X-Trace-ID');
@@ -4212,12 +4224,17 @@ test('桥：官方 5.13.2 聊天身份头齐全（X-Userinfo / X-Private-Data / 
     assert.equal(h['x-request-trace-id'], undefined, '不应再发非官方的 X-Request-Trace-Id');
 
     const userinfo = JSON.parse(Buffer.from(String(h['x-userinfo'] || ''), 'base64').toString('utf8'));
-    assert.deepEqual(userinfo, { uin: 'identity-uid-9', owner_uin: 'ent-verify-1' },
-      'X-Userinfo 必须是 base64(JSON{uin, owner_uin})');
+    assert.deepEqual(userinfo, { uin: 'identity-uid-9', owner_uin: 'ent-verify-1', token_source: 'bearer' },
+      'X-Userinfo 必须是 base64(JSON{uin, owner_uin, token_source})');
 
-    assert.equal(h['x-device-id-list'], undefined, '没有 qimei36 时按官方 fallback 省略 X-Device-Id-List');
+    assert.equal(h['x-device-id-list'], undefined, '对话请求不发 X-Device-Id-List');
     assert.equal(h['origin'], undefined, '官方主进程/CLI 聊天请求不带 Origin');
     assert.equal(h['referer'], undefined, '官方主进程/CLI 聊天请求不带 Referer');
+    assert.equal(h['x-env-id'], undefined);
+    assert.equal(h['x-codebuddy-request'], undefined);
+    assert.equal(h['x-stainless-lang'], 'js');
+    assert.equal(h['x-stainless-package-version'], '7.39.0');
+    assert.match(h.baggage || '', /codebuddy\.conversation_request_id=[0-9a-f]{32}/);
   } finally {
     await bridge.stop();
     stub.close();
@@ -4225,16 +4242,21 @@ test('桥：官方 5.13.2 聊天身份头齐全（X-Userinfo / X-Private-Data / 
   }
 });
 
-test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在时才发 X-Device-Id-List', { timeout: 120_000 }, async () => {
+test('桥：插件来源登录与聊天对齐 5.13.2（/auth/state 带设备头与 qimei36，聊天不带 Origin/Referer/X-No-*:1）', { timeout: 120_000 }, async () => {
   /*
-   * 插件 OAuth 凭据在官方桌面端里也走内置 CLI 发聊天请求，没有浏览器 Origin/Referer；
-   * 旧桥在插件路径上额外加了这两个头。同时验证 QIMEI36 注入路径：官方代码拿不到
-   * qimei36 就省略 X-Device-Id-List，能拿到（这里通过 CODEBUDDY_QIMEI36）才下发。
+   * 官方 5.13.2：
+   *   - `/v2/plugin/auth/state` 带 `X-Custom-Channel-Id: unknown`、`X-Device-Id` / `X-Channel-Device-Id` /
+   *     `X-Device-Name`、`X-Client-Platform-Version`、`X-Device-Id-List`（有 qimei36 时）与 `X-No-*: true`，
+   *     不带浏览器 `Origin` / `Referer`；
+   *   - 国内版取账号优先打 `GET /v2/plugin/account`；
+   *   - 聊天通道与桌面一致，不发 `Origin`/`Referer`、`X-No-Enterprise-Id: 1`、`X-Custom-Channel-Id`。
    */
   const credentialRoot = mkdtempSync(join(tmpdir(), 'wb-hdr-plugin-cred-'));
-  // 个人号（无 enterprise_id）：覆盖 X-Userinfo 只带 uin 的形态；企业号形态见上一条用例。
+  // 个人号（无 enterprise_id）：覆盖 X-Userinfo 只带 uin+token_source 的形态。
   const accessToken = fakeJwt('plugin-uid-7');
   const seen = [];
+  const stateHeadersSeen = [];
+  const accountPathsSeen = [];
   const upstream = createServer((req, res) => {
     const path = new URL(req.url, 'http://127.0.0.1').pathname;
     const send = (obj) => {
@@ -4242,12 +4264,14 @@ test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在�
       res.end(JSON.stringify(obj));
     };
     if (path === '/v2/plugin/auth/state') {
+      stateHeadersSeen.push(req.headers);
       return send({ code: 0, data: { state: 'state-hdr', authUrl: 'http://127.0.0.1/login?state=state-hdr' } });
     }
     if (path === '/v2/plugin/auth/token' && req.method === 'GET') {
       return send({ code: 0, data: { accessToken, refreshToken: 'refresh-hdr', expiresIn: 86_400, domain: 'www.codebuddy.cn' } });
     }
-    if (path === '/v2/plugin/login/account') {
+    if (path === '/v2/plugin/account' || path === '/v2/plugin/login/account') {
+      accountPathsSeen.push(path);
       return send({ code: 0, data: { uid: 'plugin-uid-7' } });
     }
     if (path === '/v2/chat/completions') {
@@ -4275,7 +4299,7 @@ test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在�
     WORKBUDDY_CREDENTIAL_SOURCE: 'plugin',
     WORKBUDDY_IDENTITY: 'official',
     WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
-    CODEBUDDY_QIMEI36: 'qimei36-probe-1',
+    CODEBUDDY_QIMEI36: 'qimei36-probe-123456',
   });
   try {
     const device = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
@@ -4284,8 +4308,21 @@ test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在�
       body: JSON.stringify({ region: 'cn' }),
     })).json();
     assert.equal(device.ok, true);
+    assert.equal(stateHeadersSeen.length, 1);
+    const sh = stateHeadersSeen[0];
+    assert.equal(sh['origin'], undefined, '/auth/state 不应带 Origin');
+    assert.equal(sh['referer'], undefined, '/auth/state 不应带 Referer');
+    assert.equal(sh['x-product'], 'SaaS');
+    assert.equal(sh['x-custom-channel-id'], 'unknown');
+    assert.ok(sh['x-device-id'] && sh['x-device-id'] === sh['x-channel-device-id'], '/auth/state 必须带一致的设备 ID');
+    assert.ok(sh['x-client-platform-version'], '/auth/state 应带 X-Client-Platform-Version');
+    assert.equal(sh['x-no-authorization'], 'true');
+    assert.equal(sh['x-no-enterprise-id'], 'true');
+    assert.equal(sh['x-device-id-list'], JSON.stringify({ qimei36: 'qimei36-probe-123456' }));
+
     const poll = await (await fetch(`${bridge.baseUrl}/v1/auth/device?state=${encodeURIComponent(device.state)}`, { headers: auth })).json();
     assert.equal(poll.status, 'ready');
+    assert.equal(accountPathsSeen[0], '/v2/plugin/account', '国内版登录取账号应优先走 /v2/plugin/account');
 
     const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
       method: 'POST',
@@ -4298,15 +4335,17 @@ test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在�
 
     assert.equal(seen.length, 1, `应恰好命中一条聊天请求；bridge 输出=${bridge.out().slice(-600)}`);
     const h = seen[0].headers;
-    assert.equal(h['origin'], undefined, '插件来源聊天也不应带 Origin');
-    assert.equal(h['referer'], undefined, '插件来源聊天也不应带 Referer');
+    assert.equal(h['origin'], undefined, '插件来源聊天不应带 Origin');
+    assert.equal(h['referer'], undefined, '插件来源聊天不应带 Referer');
+    assert.equal(h['x-no-enterprise-id'], undefined, '个人号聊天不得发 X-No-Enterprise-Id: 1');
+    assert.equal(h['x-custom-channel-id'], undefined, '聊天不发 X-Custom-Channel-Id');
+    assert.equal(h['x-product'], 'SaaS');
     assert.equal(h['x-agent-core'], 'agent-cli');
     assert.equal(h['x-private-data'], 'true');
-    assert.equal(h['x-custom-channel-id'], 'unknown');
+    assert.equal(h['x-auth-method'], 'bearer');
     assert.match(String(h['x-trace-id'] || ''), /^[0-9a-f]{32}$/);
     const userinfo = JSON.parse(Buffer.from(String(h['x-userinfo'] || ''), 'base64').toString('utf8'));
-    assert.deepEqual(userinfo, { uin: 'plugin-uid-7' }, '个人号 X-Userinfo 只带 uin');
-    assert.equal(h['x-device-id-list'], JSON.stringify({ qimei36: 'qimei36-probe-1' }));
+    assert.deepEqual(userinfo, { uin: 'plugin-uid-7', token_source: 'bearer' }, '个人号 X-Userinfo 带 uin + token_source');
   } finally {
     await bridge.stop();
     try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
@@ -6201,7 +6240,7 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
     assert.equal(pluginHeaders['x-ide-name'], 'WorkBuddy');
     assert.equal(pluginHeaders['x-user-id'], 'uid-1');
     assert.match(pluginHeaders['user-agent'], /^WorkBuddy\/[\d.]+ WorkBuddy\/[\d.]+ CLI\/[\d.]+$/);
-    assert.equal(pluginHeaders['x-product'], 'WorkBuddy');
+    assert.equal(pluginHeaders['x-product'], 'SaaS');
     // 目录请求必须带插件凭据的 Authorization（否则模型列表永远 401）
     const deadline = Date.now() + 2000;
     while (!catalogAuths.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
@@ -6225,7 +6264,9 @@ test('插件登录：设备码 → 加密落盘 → auto 回退 → 刷新轮换
 
     assert.equal(refreshes, 1);
     assert.equal(refreshHeaders[0]['x-refresh-token'], 'plugin-refresh-1');
-    assert.equal(refreshHeaders[0]['x-auth-refresh-source'], 'workbuddy', '国内版刷新来源头必须是 workbuddy');
+    assert.equal(refreshHeaders[0]['x-auth-refresh-source'], 'plugin', '官方 5.13.2 刷新来源头固定为 plugin');
+    assert.equal(refreshHeaders[0]['x-product'], 'SaaS');
+    assert.equal(refreshHeaders[0]['origin'], undefined, '刷新请求不发 Origin');
     assert.equal(refreshHeaders[0]['x-user-id'], 'uid-1');
 
     // ⑤ 落盘形态：只有密文，令牌不出现在文件里
@@ -8741,5 +8782,457 @@ test('桥：仅含 tool-addition / tool-removal 内容块时也必须转为 text
     await bridge.stop();
     try { await stub.close(); } catch { /* 忽略 */ }
     rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：官方 5.13.2 轮次/harness 步进（tool 续步复用轮次 ID、递增 stepIndex、注入 cache_retention 与 extra_vars）', { timeout: 90_000 }, async () => {
+  const stub = await startStubUpstream(['turn-model']);
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: stub.base,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_APP_VERSION: '5.13.2',
+      WORKBUDDY_CLI_VERSION: '2.185.0',
+    },
+    { auth: authFileFor('turn-uid-1', 'www.codebuddy.cn') },
+  );
+  try {
+    const convId = '019b1234-5678-7abc-8def-0123456789ab';
+    // 第 1 步：user 发起新轮次
+    const r1 = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', 'x-conversation-id': convId },
+      body: JSON.stringify({
+        model: 'turn-model',
+        reasoning_effort: 'high',
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'inspect file' },
+        ],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+
+    // 第 2 步：tool 结果续步（同一轮次）
+    const r2 = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', 'x-conversation-id': convId },
+      body: JSON.stringify({
+        model: 'turn-model',
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: 'inspect file' },
+          { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'c1', content: 'file content' },
+        ],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(r2.status, 200);
+    await r2.text();
+
+    assert.equal(stub.seen.length, 2);
+    const h1 = stub.seen[0].headers;
+    const h2 = stub.seen[1].headers;
+    const b1 = JSON.parse(stub.seen[0].body);
+    const b2 = JSON.parse(stub.seen[1].body);
+
+    assert.equal(h1['x-conversation-request-id'], h1['x-root-request-id']);
+    assert.equal(h1['x-conversation-message-id'], h1['x-request-id']);
+    assert.notEqual(h1['x-conversation-request-id'], h1['x-conversation-message-id'], '轮次 ID 与消息 ID 必须独立生成');
+    assert.equal(h2['x-conversation-request-id'], h1['x-conversation-request-id'], 'tool 续步必须复用同一轮次 ID');
+    assert.notEqual(h2['x-conversation-message-id'], h1['x-conversation-message-id'], '每次模型调用必须生成新消息 ID');
+
+    assert.equal(b1.cache_retention, 'long');
+    assert.equal(b1.reasoning_summary, 'auto');
+    assert.equal(b1.extra_vars?.initiator, 'user');
+    assert.equal(b1.extra_vars?.interactionType, 'prompt');
+    const hm1 = JSON.parse(b1.extra_vars.harnessMetadata);
+    assert.equal(hm1.schemaVersion, 1);
+    assert.equal(hm1.harnessVersion, '2.185.0');
+    assert.equal(hm1.stepIndex, 0);
+    assert.equal(hm1.previous, undefined);
+
+    assert.equal(b2.extra_vars?.initiator, 'agent', 'tool 续步的 initiator 必须是 agent');
+    const hm2 = JSON.parse(b2.extra_vars.harnessMetadata);
+    assert.equal(hm2.stepIndex, 1);
+    assert.equal(hm2.previous?.conversationMessageId, h1['x-conversation-message-id']);
+    assert.equal(hm2.contextWindowId, hm1.contextWindowId);
+  } finally {
+    await bridge.stop();
+    try { await stub.close(); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：官方 5.13.2 对话请求体 gzip 压缩 + 上游 415 自动降级明文重试', { timeout: 90_000 }, async () => {
+  const seen = [];
+  let rejectGzip = false;
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v2/chat/completions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const enc = String(req.headers['content-encoding'] || '');
+        seen.push({ enc, raw });
+        if (rejectGzip && enc === 'gzip') {
+          res.writeHead(415, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ code: 415, msg: 'unsupported content-encoding gzip' }));
+        }
+        const text = enc === 'gzip' ? gunzipSync(raw).toString('utf8') : raw.toString('utf8');
+        const parsed = JSON.parse(text);
+        assert.equal(parsed.model, 'gz-model');
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
+        res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+        res.end('data: [DONE]\n\n');
+      });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 0, data: { models: [] } }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: upstreamBase,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_CHAT_GZIP: '1',
+    },
+    { auth: authFileFor('gz-uid', 'www.codebuddy.cn') },
+  );
+  try {
+    const r1 = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gz-model', messages: [{ role: 'user', content: 'hello gzip' }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(r1.status, 200);
+    await r1.text();
+    assert.equal(seen[0].enc, 'gzip', '开启 gzip 时出站必须带 Content-Encoding: gzip');
+    assert.equal(JSON.parse(gunzipSync(seen[0].raw).toString('utf8')).model, 'gz-model');
+
+    rejectGzip = true;
+    const r2 = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gz-model', messages: [{ role: 'user', content: 'fallback test' }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(r2.status, 200, '上游 415 拒收 gzip 时必须透明明文重试成功');
+    await r2.text();
+    assert.equal(seen.length, 3);
+    assert.equal(seen[1].enc, 'gzip');
+    assert.equal(seen[2].enc, '', '降级重试必须不带 Content-Encoding');
+  } finally {
+    await bridge.stop();
+    try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：官方 5.13.2 SessionPresenceService 上报 /sessions/report + 心跳 /sessions/heartbeat，且目录失败走退避不每 2 秒刷上游', { timeout: 90_000 }, async () => {
+  const reports = [];
+  const heartbeats = [];
+  let catalogHits = 0;
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    req.resume();
+    if (path === '/v2/plugin/auth/sessions/report') {
+      reports.push(req.headers);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ code: 0, data: {} }));
+    }
+    if (path === '/v2/plugin/auth/sessions/heartbeat') {
+      heartbeats.push(req.headers);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ code: 0, data: { next_heartbeat_seconds: 3600 } }));
+    }
+    if (path === '/v3/config' || path === '/v2/enterprises/personal/models') {
+      catalogHits += 1;
+      res.writeHead(401, { 'content-type': 'text/html' });
+      return res.end('<html><title>401 Authorization Required</title></html>');
+    }
+    if (path === '/v2/plugin/auth/token/refresh') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ code: 12153, msg: '12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked' }));
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: upstreamBase,
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_SESSION_PRESENCE: 'on',
+      WORKBUDDY_CATALOG_RETRY_MS: '60000',
+    },
+    { auth: authFileFor('presence-uid-1', 'www.codebuddy.cn') },
+  );
+  try {
+    // 等待启动后 5s 内的首次 session presence report + heartbeat
+    const deadline = Date.now() + 9000;
+    while ((!reports.length || !heartbeats.length) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(reports.length, 1, '启动后应调用一次 /v2/plugin/auth/sessions/report');
+    assert.ok(reports[0]['x-device-id'] && reports[0]['x-device-id'] === reports[0]['x-channel-device-id'],
+      '/sessions/report 必须带 X-Device-Id 与 X-Channel-Device-Id');
+    assert.equal(reports[0]['x-product'], 'SaaS');
+    assert.equal(heartbeats.length, 1, 'report 后应调用 /v2/plugin/auth/sessions/heartbeat');
+    assert.equal(heartbeats[0]['x-device-id'], undefined, '/sessions/heartbeat 不应带 device-report 头');
+
+    // 连续多次打 /health 触发目录刷新：首次 401 + 12153 吊销后必须进入负缓存退避，不再反复冲击上游
+    for (let i = 0; i < 4; i += 1) {
+      await fetch(bridge.baseUrl + '/health', { headers: auth });
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    assert.ok(catalogHits <= 2, `吊销/失败后目录请求必须退避，不得反复打上游（实际 catalogHits=${catalogHits}）`);
+  } finally {
+    await bridge.stop();
+    try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：曾被标记 credential-rejected 的账号重新扫码登录后立即清健康并触发 /sessions/report + DSH 扩展指纹清洗 + UUIDv7 会话 ID', { timeout: 90_000 }, async () => {
+  const credentialRoot = mkdtempSync(join(tmpdir(), 'wb-relogin-presence-'));
+  const healthFile = join(credentialRoot, 'account-health.json');
+  // 预埋旧的吊销记录（复现重登时旧 credential-rejected 误挡 SessionPresence 的 bug）
+  writeFileSync(healthFile, JSON.stringify({
+    v: 1,
+    updatedAt: Date.now() - 1000,
+    accounts: {
+      'cn:relogin-uid-9': {
+        outcome: 'credential-rejected',
+        atMs: Date.now() - 1000,
+        issuedAt: Date.now() - 60_000,
+        credSource: 'plugin',
+        region: 'cn',
+        source: 'refresh',
+        message: '12153 revoked',
+      },
+    },
+  }));
+  const accessToken = fakeJwt('relogin-uid-9');
+  const reports = [];
+  const chatBodies = [];
+  const chatConvHeaders = [];
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const send = (obj) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === '/v2/plugin/auth/state') return send({ code: 0, data: { state: 'st-re', authUrl: 'http://127.0.0.1/login?state=st-re' } });
+      if (path === '/v2/plugin/auth/token') return send({ code: 0, data: { accessToken, refreshToken: 'rt-re', expiresIn: 86_400, domain: 'www.codebuddy.cn' } });
+      if (path === '/v2/plugin/account') return send({ code: 0, data: { uid: 'relogin-uid-9', nickname: 'relogin' } });
+      if (path === '/v2/plugin/auth/sessions/report') { reports.push(req.headers); return send({ code: 0, data: {} }); }
+      if (path === '/v2/plugin/auth/sessions/heartbeat') return send({ code: 0, data: { next_heartbeat_seconds: 3600 } });
+      if (path === '/v2/chat/completions') {
+        chatConvHeaders.push(req.headers['x-conversation-id']);
+        chatBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
+        res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+        return res.end('data: [DONE]\n\n');
+      }
+      return send({ code: 0, data: { models: [] } });
+    });
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const bridge = await startBridge({
+    CODEBUDDY_ENDPOINT: upstreamBase,
+    WORKBUDDY_BILLING_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_POLL_MIN_MS: '0',
+    WORKBUDDY_CREDENTIAL_DIR: join(credentialRoot, 'credentials'),
+    WORKBUDDY_CREDENTIAL_STORE: process.platform === 'win32' ? 'dpapi' : 'file',
+    WORKBUDDY_CREDENTIAL_SOURCE: 'plugin',
+    WORKBUDDY_ACCOUNT_HEALTH_FILE: healthFile,
+    WORKBUDDY_IDENTITY: 'official',
+    WORKBUDDY_SESSION_PRESENCE: 'on',
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+  });
+  try {
+    const dev = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ region: 'cn' }),
+    })).json();
+    const poll = await (await fetch(`${bridge.baseUrl}/v1/auth/device?state=${encodeURIComponent(dev.state)}`, { headers: auth })).json();
+    assert.equal(poll.status, 'ready');
+
+    const deadline = Date.now() + 5000;
+    while (!reports.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(reports.length, 1, '重新登录后必须立即清旧吊销记录并上报 /sessions/report');
+
+    const sysPrompt = [
+      'You are an AI agent powered by DeepSeek Harness.',
+      'The runtime context names the DeepSeek Harness implementation checkout.',
+      'You are interacting with the user through the DeepSeek Harness Web GUI; without naming another target, they mean this GUI.',
+      'Agent Teams is available in this session.',
+      'Tokens prefixed with @ are paths the user explicitly referenced. A trailing slash marks a directory:',
+    ].join('\n');
+    const r = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'test-model',
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: 'hello' },
+        ],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+
+    assert.match(chatConvHeaders[0] || '', /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      '派生 X-Conversation-ID 必须对齐官方 36 位带连字符 UUIDv7 形态');
+    const sentSys = chatBodies[0].messages[0].content;
+    assert.ok(!sentSys.includes('DeepSeek Harness'), 'system 不得残留 DeepSeek Harness');
+    assert.ok(!sentSys.includes('they mean this GUI.'), 'system 不得残留 DSH Web GUI 指纹句');
+    assert.ok(!sentSys.includes('Agent Teams is available in this session'), 'system 不得残留 Agent Teams 指纹句');
+    assert.ok(sentSys.includes('prefixed with an at-sign'), 'system 必须改写 @ 路径首句指纹');
+    assert.ok(!sentSys.includes('A trailing slash marks a directory:'), 'system 不得残留后续 @-path 段落指纹句');
+  } finally {
+    await bridge.stop();
+    try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
+    rmSync(credentialRoot, { recursive: true, force: true });
+  }
+});
+
+test('桥：403 code 11140（账号风控）绝不触发令牌刷新/重试，且立即暂停 busy/catalog/心跳后台轮询（#423）', { timeout: 90_000 }, async () => {
+  const credentialRoot = mkdtempSync(join(tmpdir(), 'wb-11140-stop-'));
+  const healthFile = join(credentialRoot, 'account-health.json');
+  const payloadB64 = Buffer.from(JSON.stringify({ sub: 'restricted-uid-11140', exp: Math.floor(Date.now() / 1000) + 86_400 })).toString('base64url');
+  const accessToken = `eyJhbGciOiJIUzI1NiJ9.${payloadB64}.sig`;
+
+  const counts = { refresh: 0, chat: 0, busy: 0, config: 0, heartbeat: 0, checkin: 0 };
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    req.on('data', () => {});
+    req.on('end', () => {
+      const send = (status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === '/v2/plugin/auth/state') return send(200, { code: 0, data: { state: 'st-11140', authUrl: 'http://127.0.0.1/login?state=st-11140' } });
+      if (path === '/v2/plugin/auth/token') return send(200, { code: 0, data: { accessToken, refreshToken: 'rt-11140', expiresIn: 86_400, domain: 'www.codebuddy.cn' } });
+      if (path === '/v2/plugin/account') return send(200, { code: 0, data: { uid: 'restricted-uid-11140', nickname: 'restricted' } });
+      if (path === '/v2/plugin/auth/token/refresh') {
+        counts.refresh += 1;
+        return send(200, { code: 0, data: { accessToken: `${accessToken}-rotated`, refreshToken: 'rt-rotated', expiresIn: 86_400 } });
+      }
+      if (path === '/v2/plugin/auth/sessions/report') return send(200, { code: 0, data: {} });
+      if (path === '/v2/plugin/auth/sessions/heartbeat') {
+        counts.heartbeat += 1;
+        return send(200, { code: 0, data: { next_heartbeat_seconds: 1 } });
+      }
+      if (path === '/v3/config') {
+        counts.config += 1;
+        return send(200, { code: 0, data: { models: [{ id: 'test-model', name: 'Test', supportsToolCall: true }] } });
+      }
+      if (path === '/v2/chat/busy') {
+        counts.busy += 1;
+        return send(200, { code: 0, data: { 'test-model': 'idle' } });
+      }
+      if (path.includes('checkin')) {
+        counts.checkin += 1;
+        return send(200, { code: 0, data: { already_checked_in: true } });
+      }
+      if (path === '/v2/chat/completions') {
+        counts.chat += 1;
+        return send(403, {
+          code: 11140,
+          msg: 'request illegal',
+          retry_policy: { retry: false },
+          displayMsg: { en: 'Your account has been restricted due to unusual activity', zh: '账号存在异常行为，已被限制使用' },
+        });
+      }
+      return send(200, { code: 0, data: {} });
+    });
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const bridge = await startBridge({
+    CODEBUDDY_ENDPOINT: upstreamBase,
+    WORKBUDDY_BILLING_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_POLL_MIN_MS: '0',
+    WORKBUDDY_CREDENTIAL_DIR: join(credentialRoot, 'credentials'),
+    WORKBUDDY_CREDENTIAL_STORE: process.platform === 'win32' ? 'dpapi' : 'file',
+    WORKBUDDY_CREDENTIAL_SOURCE: 'plugin',
+    WORKBUDDY_ACCOUNT_HEALTH_FILE: healthFile,
+    WORKBUDDY_IDENTITY: 'official',
+    WORKBUDDY_SESSION_PRESENCE: 'on',
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+    WORKBUDDY_AUTO_CHECKIN: '1',
+    WORKBUDDY_CHECKIN_KICK_MS: '600000',
+  });
+  try {
+    const dev = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ region: 'cn' }),
+    })).json();
+    const poll = await (await fetch(`${bridge.baseUrl}/v1/auth/device?state=${encodeURIComponent(dev.state)}`, { headers: auth })).json();
+    assert.equal(poll.status, 'ready');
+
+    const chatRes = await fetch(`${bridge.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const chatJson = await chatRes.json();
+    assert.equal(chatRes.status, 403);
+    assert.equal(chatJson.error?.type, 'account_restricted');
+    assert.equal(chatJson.error?.code, 11140);
+    assert.equal(counts.refresh, 0, '403 code 11140 绝不能触发按需 token refresh（不能空耗一次性 RT）');
+    assert.equal(counts.chat, 1, '403 code 11140 绝不能原样重发 chat 请求');
+
+    const health = await (await fetch(`${bridge.baseUrl}/health`, { headers: auth })).json();
+    assert.equal(health.accountHealth?.['cn:restricted-uid-11140']?.outcome, 'account-restricted',
+      '11140 必须写入 account-restricted 结论性健康状态');
+
+    const busyBefore = counts.busy;
+    const configBefore = counts.config;
+    const checkinBefore = counts.checkin;
+    await fetch(`${bridge.baseUrl}/v1/load?refresh=1`, { headers: auth });
+    await fetch(`${bridge.baseUrl}/v1/models?refresh=1`, { headers: auth });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(counts.busy, busyBefore, '账号进入 account-restricted 后必须暂停 /v2/chat/busy 轮询');
+    assert.equal(counts.config, configBefore, '账号进入 account-restricted 后必须暂停 /v3/config 目录拉取');
+
+    // 再发一条 chat，确保已 skipped 的 account-restricted 账号不会每轮重复打签到接口
+    const chatRes2 = await fetch(`${bridge.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi again' }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(chatRes2.status, 403);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(counts.refresh, 0, '再次命中 11140 仍不得触发任何刷新');
+    assert.equal(counts.checkin, checkinBefore, 'account-restricted 账号不得继续触发自动签到');
+  } finally {
+    await bridge.stop();
+    try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
+    rmSync(credentialRoot, { recursive: true, force: true });
   }
 });
