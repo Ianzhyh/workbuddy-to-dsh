@@ -7161,6 +7161,36 @@ function officialChatUserAgent(auth) {
 }
 
 /**
+ * 官方 CLI 的 `X-Userinfo`：base64(JSON{uin, owner_uin?})。
+ *
+ * 来源：官方 5.13.2 `app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs` 的
+ * `runIdentityHeaders()`（`{ uin, owner_uin, id_source, token_source }`）。
+ * 桥只知道 uid 与企业号：个人号发 `{uin}`，企业号补 `owner_uin`；不编造
+ * id_source / token_source。取不到 uid 就不发。
+ */
+function userInfoHeader(auth) {
+  const uid = String(auth?.uid || auth?.userId || '').trim();
+  if (!uid) return null;
+  const payload = { uin: uid };
+  if (auth?.enterpriseId) payload.owner_uin = String(auth.enterpriseId);
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+}
+
+/**
+ * 官方主进程给部分出站请求带的 `X-Device-Id-List`（`{"qimei36":"…"}`）。
+ *
+ * qimei36 来自 WorkBuddy 安装包里的腾讯 QIMEI 原生库，桥没有接这个原生库；
+ * 官方代码本身也是拿不到就省略（只影响活动归因）。这里保留同名环境变量入口
+ * （`CODEBUDDY_QIMEI36`，官方回填用的就是它；另接受 `WORKBUDDY_QIMEI36`），
+ * 由外部提供时才下发，否则不发 —— 与官方 fallback 同口径。
+ */
+function deviceIdListHeader() {
+  const qimei36 = String(process.env.CODEBUDDY_QIMEI36 || process.env.WORKBUDDY_QIMEI36 || '').trim();
+  if (!qimei36) return null;
+  return JSON.stringify({ qimei36 });
+}
+
+/**
  * 出站身份头。`legacy` 逐字恢复旧 VSCode 形状；否则对齐官方桌面端。
  *
  * 官方形状（聊天/目录分开）来自两张实测：
@@ -7168,6 +7198,12 @@ function officialChatUserAgent(auth) {
  *   · `/v3/config` 按 UA 归因产品配置 → 目录用桌面 App 三段式 UA。
  * `X-Agent-Purpose: conversation` / `X-Product: WorkBuddy` 是官方桌面端
  * 的归属头（`SaaS` 是旧版的泛化写法，Name/Type/Product 三处应同值）。
+ *
+ * 5.13.2 官方 CLI 模型请求还有一组内部身份头（2026-12-29 从官方 CLI 包对照）：
+ *   X-Private-Data=true、X-Agent-Runtime=local-agent、X-Agent-Type=main、
+ *   X-Agent-Core=agent-cli、X-Feature-Module（官方无模块时为空串）、
+ *   X-Trace-ID、X-Userinfo，以及主进程出站头的 X-Custom-Channel-Id=unknown。
+ * 这些在官方请求里都存在，桥此前遗漏。
  *
  * @returns {Record<string, string>}
  */
@@ -7184,10 +7220,18 @@ function identityHeaders(auth, flow, legacy) {
     };
   }
   const version = appVersion();
-  return {
+  /** @type {Record<string, string>} */
+  const h = {
     'X-Agent-Purpose': 'conversation',
     'X-Agent-Intent': 'craft',
+    'X-Agent-Runtime': 'local-agent',
+    'X-Agent-Type': 'main',
+    'X-Agent-Core': 'agent-cli',
+    // 官方 CLI：`eh ?? ""`（无归属功能模块时发空值，而不是省略该头）。
+    'X-Feature-Module': '',
     'X-CodeBuddy-Request': '1',
+    'X-Private-Data': 'true',
+    'X-Custom-Channel-Id': 'unknown',
     'Accept-Language': upstreamRegion(auth) === 'cn' ? 'zh-CN' : 'en-US',
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
@@ -7199,6 +7243,11 @@ function identityHeaders(auth, flow, legacy) {
     'X-Client-Version': version,
     'User-Agent': flow === 'chat' ? officialChatUserAgent(auth) : officialAppUserAgent(auth),
   };
+  const userinfo = userInfoHeader(auth);
+  if (userinfo) h['X-Userinfo'] = userinfo;
+  const deviceIds = deviceIdListHeader();
+  if (deviceIds) h['X-Device-Id-List'] = deviceIds;
+  return h;
 }
 
 /** @returns {Record<string, string>} */
@@ -7221,7 +7270,8 @@ function buildHeaders(auth, model, conversationId, { flow = 'chat', legacy = LEG
     'X-Conversation-ID': conversationId || trace(),
     'X-Conversation-Request-ID': messageId,
     'X-Conversation-Message-ID': messageId,
-    'X-Request-Trace-Id': traceId,
+    // 官方 CLI 的链路追踪头叫 X-Trace-ID（旧实现写成 X-Request-Trace-Id，上游不认）。
+    'X-Trace-ID': traceId,
     traceparent: `00-${traceId}-${spanId}-01`,
     b3: `${traceId}-${spanId}-1-${parentSpanId}`,
     'X-B3-TraceId': traceId,
@@ -7264,13 +7314,15 @@ function buildChatHeaders(auth, model, conversationId) {
   });
   if (auth.source !== 'plugin' || PLUGIN_IDENTITY === 'vscode') return base;
   const region = auth.region === 'global' ? 'global' : 'cn';
-  const origin = loginRegionConfig(region).origin;
   const version = pluginClientVersion(region);
+  /*
+   * 官方桌面端即便用插件 OAuth 凭据，聊天也走内置 CLI（主进程 Node 网络栈），
+   * 不带浏览器的 Origin / Referer —— 旧实现在这里加了这两个头，反而是「非官方」
+   * 指纹。只保留登录/刷新端点自己的 Origin（见 loginHeaders）。
+   */
   const h = {
     ...base,
     'User-Agent': pluginUserAgent(region),
-    Origin: origin,
-    Referer: `${origin}/`,
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
     'X-IDE-Version': version,
@@ -8008,7 +8060,7 @@ function buildSearchHeaders(auth, conversationId) {
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
     'X-IDE-Version': version,
-    'X-Request-Trace-Id': traceId,
+    'X-Trace-ID': traceId,
     traceparent: `00-${traceId}-${traceId.slice(0, 16)}-01`,
     ...deviceTokenHeaders(),
   };

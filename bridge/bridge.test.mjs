@@ -153,6 +153,9 @@ async function startBridge(env = {}, opts = {}) {
     'WORKBUDDY_TURING_PRODUCT_NAME',
     'WORKBUDDY_TURING_PRODUCT_VERSION',
     'WORKBUDDY_LOGIN_UA',
+    // QIMEI36 可选注入：不能继承宿主环境，否则拦截测试的结果会漂移。
+    'CODEBUDDY_QIMEI36',
+    'WORKBUDDY_QIMEI36',
   ]) delete inherited[key];
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     lastError = null;
@@ -4164,6 +4167,150 @@ test('桥：未设版本 env 时从 Turing SDK 布局的 product.json 反推桌�
     stub.close();
     rmSync(bridge.dir, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('桥：官方 5.13.2 聊天身份头齐全（X-Userinfo / X-Private-Data / Agent 头 / X-Trace-ID）', { timeout: 90_000 }, async () => {
+  /*
+   * 2026-12-29 拆本机官方 WorkBuddy 5.13.2（app.asar.unpacked/cli 聊天引擎 +
+   * app-server 出站头）对照出的遗漏项：官方每个模型请求都有下列头，桥此前没发。
+   * 这里用打桩上游拦截真实出站请求，钉住名称、取值与链路 ID 的一致性。
+   */
+  const stub = await startStubUpstream(['id-model']);
+  const bridge = await startBridge(
+    {
+      CODEBUDDY_ENDPOINT: stub.base,
+      WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+      WORKBUDDY_IDENTITY: 'official',
+      WORKBUDDY_APP_VERSION: '5.13.2',
+      WORKBUDDY_CLI_VERSION: '2.185.0',
+    },
+    { auth: authFileFor('identity-uid-9', 'www.codebuddy.cn', { enterprise_id: 'ent-verify-1' }) },
+  );
+  try {
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'id-model', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    const h = stub.seen.at(-1).headers;
+    assert.equal(h['x-private-data'], 'true');
+    assert.equal(h['x-agent-runtime'], 'local-agent');
+    assert.equal(h['x-agent-type'], 'main');
+    assert.equal(h['x-agent-core'], 'agent-cli');
+    assert.equal(h['x-feature-module'], '', '官方无归属功能模块时发空值头，而不是省略');
+    assert.equal(h['x-custom-channel-id'], 'unknown');
+
+    const traceId = String(h['x-trace-id'] || '');
+    assert.match(traceId, /^[0-9a-f]{32}$/, '官方链路头名是 X-Trace-ID');
+    assert.equal(h['x-b3-traceid'], traceId, 'X-Trace-ID 必须与 B3 trace id 同值');
+    assert.match(h.traceparent || '', new RegExp(`^00-${traceId}-[0-9a-f]{16}-01$`));
+    assert.equal(h['x-request-trace-id'], undefined, '不应再发非官方的 X-Request-Trace-Id');
+
+    const userinfo = JSON.parse(Buffer.from(String(h['x-userinfo'] || ''), 'base64').toString('utf8'));
+    assert.deepEqual(userinfo, { uin: 'identity-uid-9', owner_uin: 'ent-verify-1' },
+      'X-Userinfo 必须是 base64(JSON{uin, owner_uin})');
+
+    assert.equal(h['x-device-id-list'], undefined, '没有 qimei36 时按官方 fallback 省略 X-Device-Id-List');
+    assert.equal(h['origin'], undefined, '官方主进程/CLI 聊天请求不带 Origin');
+    assert.equal(h['referer'], undefined, '官方主进程/CLI 聊天请求不带 Referer');
+  } finally {
+    await bridge.stop();
+    stub.close();
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：插件来源聊天不带 Origin/Referer；CODEBUDDY_QIMEI36 存在时才发 X-Device-Id-List', { timeout: 120_000 }, async () => {
+  /*
+   * 插件 OAuth 凭据在官方桌面端里也走内置 CLI 发聊天请求，没有浏览器 Origin/Referer；
+   * 旧桥在插件路径上额外加了这两个头。同时验证 QIMEI36 注入路径：官方代码拿不到
+   * qimei36 就省略 X-Device-Id-List，能拿到（这里通过 CODEBUDDY_QIMEI36）才下发。
+   */
+  const credentialRoot = mkdtempSync(join(tmpdir(), 'wb-hdr-plugin-cred-'));
+  // 个人号（无 enterprise_id）：覆盖 X-Userinfo 只带 uin 的形态；企业号形态见上一条用例。
+  const accessToken = fakeJwt('plugin-uid-7');
+  const seen = [];
+  const upstream = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = (obj) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (path === '/v2/plugin/auth/state') {
+      return send({ code: 0, data: { state: 'state-hdr', authUrl: 'http://127.0.0.1/login?state=state-hdr' } });
+    }
+    if (path === '/v2/plugin/auth/token' && req.method === 'GET') {
+      return send({ code: 0, data: { accessToken, refreshToken: 'refresh-hdr', expiresIn: 86_400, domain: 'www.codebuddy.cn' } });
+    }
+    if (path === '/v2/plugin/login/account') {
+      return send({ code: 0, data: { uid: 'plugin-uid-7' } });
+    }
+    if (path === '/v2/chat/completions') {
+      req.resume();
+      seen.push({ headers: req.headers });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+      res.end('data: [DONE]\n\n');
+      return undefined;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}`;
+  const bridge = await startBridge({
+    CODEBUDDY_ENDPOINT: upstreamBase,
+    WORKBUDDY_BILLING_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_BASE: upstreamBase,
+    WORKBUDDY_LOGIN_ORIGIN: 'http://127.0.0.1',
+    WORKBUDDY_LOGIN_POLL_MIN_MS: '0',
+    WORKBUDDY_CREDENTIAL_DIR: join(credentialRoot, 'credentials'),
+    WORKBUDDY_CREDENTIAL_STORE: process.platform === 'win32' ? 'dpapi' : 'file',
+    WORKBUDDY_CREDENTIAL_SOURCE: 'plugin',
+    WORKBUDDY_IDENTITY: 'official',
+    WORKBUDDY_SKIP_MODEL_PREFLIGHT: '1',
+    CODEBUDDY_QIMEI36: 'qimei36-probe-1',
+  });
+  try {
+    const device = await (await fetch(`${bridge.baseUrl}/v1/auth/device`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ region: 'cn' }),
+    })).json();
+    assert.equal(device.ok, true);
+    const poll = await (await fetch(`${bridge.baseUrl}/v1/auth/device?state=${encodeURIComponent(device.state)}`, { headers: auth })).json();
+    assert.equal(poll.status, 'ready');
+
+    const res = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'id-model', messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+
+    assert.equal(seen.length, 1, `应恰好命中一条聊天请求；bridge 输出=${bridge.out().slice(-600)}`);
+    const h = seen[0].headers;
+    assert.equal(h['origin'], undefined, '插件来源聊天也不应带 Origin');
+    assert.equal(h['referer'], undefined, '插件来源聊天也不应带 Referer');
+    assert.equal(h['x-agent-core'], 'agent-cli');
+    assert.equal(h['x-private-data'], 'true');
+    assert.equal(h['x-custom-channel-id'], 'unknown');
+    assert.match(String(h['x-trace-id'] || ''), /^[0-9a-f]{32}$/);
+    const userinfo = JSON.parse(Buffer.from(String(h['x-userinfo'] || ''), 'base64').toString('utf8'));
+    assert.deepEqual(userinfo, { uin: 'plugin-uid-7' }, '个人号 X-Userinfo 只带 uin');
+    assert.equal(h['x-device-id-list'], JSON.stringify({ qimei36: 'qimei36-probe-1' }));
+  } finally {
+    await bridge.stop();
+    try { await new Promise((r) => upstream.close(r)); } catch { /* 忽略 */ }
+    rmSync(credentialRoot, { recursive: true, force: true });
   }
 });
 
