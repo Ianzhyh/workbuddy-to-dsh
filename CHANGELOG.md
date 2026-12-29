@@ -17,6 +17,22 @@
 
 只支持最近 2 个 minor 版本。
 
+## [1.31.3] - 2026-12-29
+
+### Fixed
+
+- **修复 WorkBuddy 5.13.2 国内版会话被上游异步吊销（401 / 12153 自动退登，Discussion #54）**：
+  - **Turing 设备令牌宿主进程对齐**：`TuringShieldSDK.dll` 会读取宿主 exe 的 PE 版本信息写入 `X-Device-Token` 密文字段；Windows 上自动发现同版本目录的官方 `WorkBuddy-app.exe` 并搭配 `ELECTRON_RUN_AS_NODE=1` 拉起取票 worker，避免密文暴露 `Node.js` / `DeepSeek Harness`。同时对齐 `configure` 参数与 `includesOutdatedMessage: false`，主动刷新提前至 4 分钟并增加 5 分钟硬作废（`WORKBUDDY_DEVICE_TOKEN_MAX_AGE_MS`，绝不发送过期 `v3:` 令牌）。
+  - **对齐官方 5.13.2 入口、会话在场与协议头/请求体**：国内版默认主入口与计费入口统一切至 `https://www.workbuddy.cn`；修正 `X-Client-Platform`（`win32 → windows`、`darwin → macos`）、`X-Product: SaaS`、`X-Client-Product`、`X-Stainless-*`、`X-Auth-Method: bearer`、`X-Userinfo`、W3C `baggage`、HTTPS 对话请求体 `Content-Encoding: gzip`（遇 415/400 自动降级明文）、RFC 9562 UUIDv7 轮次跟踪与 `extra_vars.harnessMetadata` / `cache_retention` / `reasoning_summary`；补齐登录设备头与官方会话在场心跳（`/v2/plugin/auth/sessions/report` + `/heartbeat`），刷新头对齐 `X-Auth-Refresh-Source: plugin` 并绝不把 `refreshToken` 放进 `Authorization`。
+  - **修复 `403 code 11140` 误触发令牌刷新与风控后持续轮询**：`callUpstream` / 搜索 / 目录 / 拥堵接口遇 `403 code 11140`（账号风控/内容审核）不再空耗一次性 RT 刷新或原样重发，也不会在刷新回调中擦除 `account-restricted` 状态；账号进入 `credential-rejected` 或 `account-restricted` 后自动暂停 `/v2/chat/busy`、`/v3/config`、会话心跳、自动签到与后台保险箱续期；修复自动签到遇已跳过账号时每轮对话重复扫盘问题，并增加多号签到错峰间隔（`WORKBUDDY_CHECKIN_ACCOUNT_GAP_MS`）；池内故障转移换号按目标账号隔离 `X-Conversation-ID` 与轮次状态；扩展 DSH 系统提示词渠道指纹改写。
+- **修复账号切换与凭据来源偏好边界问题（PR #53 后续）**：
+  - 修复 env 锁定 `WORKBUDDY_CREDENTIAL_SOURCE` 与桥停机状态下切换纯桌面/插件账号的边界与回滚逻辑；`/api/login/source` 重复设同一来源改为幂等。
+
+### Added
+
+- **对话页积分胶囊支持账号池全池视图**：
+  - DSH 插件对话页顶部积分胶囊在多号协同（`mode=dispatch`）下展示账号池可用总积分与按号分色条，悬停色段显示对应账号余量，并支持 `?brief=1` 低开销轮询。
+
 ## [1.31.2] - 2026-12-28
 
 ### Changed
