@@ -17,6 +17,17 @@
 
 只支持最近 2 个 minor 版本。
 
+## [Unreleased]
+
+### Added
+
+- **macOS 原生菜单栏托盘（对齐 Windows 托盘功能）**：新增 `tools/tray-macos.swift`（`NSStatusItem`，零 npm 依赖），由 `tools/launch-tray.mjs` 按需 `swiftc` 编译（源码即交付物，仓库不带预编译二进制；编译缓存于 `build/`，`pgrep` 防重复启动）。菜单项与 `tray-manager.ps1` 同口径：服务状态实时回读（控制台/桥分列 ●/○）、打开控制台、查看日志、检测更新、开机自启动开关（复用 `lib/autostart.mjs`，与设置页同一 LaunchAgent 口径）、重启/停止服务、退出托盘；所有动作经 `tools/tray-actions.mjs` 下发，两个托盘共享行为。附 `WORKBUDDY_TRAY_SELFTEST=1` 自检模式（CI/装机验证）。未装 Xcode Command Line Tools 时优雅回退并提示 SwiftBar。
+- **macOS Intel 真机验证记录**：桌面端登录态复用（`ELECTRON_RUN_AS_NODE` 取 `atRestSecretKey` + AES-GCM 信封按 keyId 解密 accessToken/refreshToken）与 Turing 设备 SDK（`turing_sdk.node` darwin-x64 加载、variant=domestic）均实测可用（WorkBuddy 5.13.2）。
+
+### Changed
+
+- `tools/launch-tray.mjs`：Windows-only → Windows / macOS 双平台分发（macOS：编译缓存 + 防重复启动 + swiftc 缺失优雅回退）；`tools/tray-start.mjs` 在 macOS 上自动拉起托盘并更新提示语；README 平台矩阵同步更新。
+
 ## [1.31.3] - 2026-12-29
 
 ### Fixed

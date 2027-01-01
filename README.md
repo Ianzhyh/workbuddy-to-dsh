@@ -263,12 +263,14 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 | Node.js | **18 或更高**（开发验证于 22.22.2）。无 npm 依赖，无需 `npm install`。对话导入的会话日志读写依赖 `node:zlib` 的 zstd，需 **Node.js 22.15+**；低版本仅该功能给出明确错误，其它功能可用 |
 | WorkBuddy 桌面端 | **已安装且已登录**，进程可用（模型由它铸造的令牌驱动）；**或者**不装桌面端，用 dsh 插件里的「插件登录」完成一次浏览器授权（凭据由插件加密保管，见 [dsh-plugin/README](dsh-plugin/README.md)） |
 | DeepSeek Harness | 可选。只有要接入 dsh 时才需要；桥本身对任意 OpenAI 客户端都可用 |
-| 操作系统 | **Windows**（主力环境完整验证）；**macOS / Linux** 已实现路径探测、钥匙串/密钥环、开机自启与启动脚本并通过 GitHub CI 矩阵测试（作者主力为 Windows，未在这两套系统做实机长测，**欢迎提交 PR 协助打磨体验**） |
+| 操作系统 | **Windows**（主力环境完整验证）；**macOS / Linux** 已实现路径探测、钥匙串/密钥环、开机自启、菜单栏托盘与启动脚本并通过 GitHub CI 矩阵测试（macOS 关键路径已于 2027-01 在 Intel 真机验证，见下；Linux 仍以 CI 矩阵为准，**欢迎提交 PR 协助打磨体验**） |
 
-> **复用桌面端登录态目前只支持 Windows**：解密的密钥**不在本包里**，每次由 WorkBuddy 客户端
-> 自己的 Electron 原生绑定现取，这条路只在 Windows 上验过。插件包已移除 `os: ["win32"]`
-> 限制（兼容 `dsh-go` / Android PRoot / macOS / Linux 安装）；非 Windows 上请使用「插件登录」
-> 完成浏览器授权，凭据由本机加密落盘保管。
+> **复用桌面端登录态：Windows 完整验证，macOS 已实机跑通**：解密的密钥**不在本包里**，每次由
+> WorkBuddy 客户端自己的 Electron 原生绑定现取。这条路在 Windows 上长期验证；2027-01 在
+> **Intel Mac 真机（WorkBuddy 5.13.2）** 实测 `ELECTRON_RUN_AS_NODE` 取钥与信封解密可用
+> （候选探测命中 `Contents/MacOS/Electron`，accessToken / refreshToken 均按 keyId 匹配解密成功），
+> Turing 设备 SDK 亦在 darwin-x64 加载成功。其余平台请使用「插件登录」完成浏览器授权，
+> 凭据由本机加密落盘保管。
 >
 > **插件登录不依赖这个二进制**。Windows 用 DPAPI 加密落盘；macOS / Linux 默认用
 > 文件密钥 + AES-GCM 落盘（桥重启、更新插件都不需要重登）。容器部署请把
@@ -286,10 +288,10 @@ WorkBuddy 的上游后端本身就讲 OpenAI 协议，官方只是没有开放�
 | 平台 | 启动入口 | 开机自启 & 凭据保护 |
 |---|---|---|
 | **Windows** | 双击根目录 `启动.cmd` | 静默后台启动控制台 + 系统托盘 · HKCU Run 注册表 · DPAPI 加密 |
-| **macOS** | 双击根目录 `启动.command`（或 `bash scripts/start.sh`） | `LaunchAgent`（`~/Library/LaunchAgents/io.workbuddy.bridge.plist`） · 钥匙串 Keychain · 可选 SwiftBar 菜单栏（`tools/swiftbar/workbuddy-bridge.5s.sh`） |
+| **macOS** | 双击根目录 `启动.command`（或 `bash scripts/start.sh`） | 静默后台启动控制台 + **原生菜单栏托盘**（`tools/tray-macos.swift`，`launch-tray.mjs` 按需 swiftc 编译） · `LaunchAgent`（`~/Library/LaunchAgents/io.workbuddy.bridge.plist`） · 钥匙串 Keychain · 无 swiftc 时可选 SwiftBar（`tools/swiftbar/workbuddy-bridge.5s.sh`） |
 | **Linux** | 运行根目录 `./启动.sh`（或 `bash scripts/start.sh`） | `systemd --user` + XDG `.desktop` · `secret-tool` Secret Service / `0600` 密钥文件 |
 
-> **实机说明（诚挚欢迎 PR）：** 维护者主力环境为 Windows，macOS 与 Linux 的启动器、LaunchAgent / systemd、Keychain / Secret Service 及客户端探测已对齐并在 CI 矩阵通过测试，但**尚未在作者真机上长测**。如果你在 macOS / Linux 使用时发现更顺手的细节，**非常欢迎直接提 Pull Request**！
+> **实机说明（诚挚欢迎 PR）：** 维护者主力环境为 Windows，macOS 与 Linux 的启动器、LaunchAgent / systemd、Keychain / Secret Service 及客户端探测已对齐并在 CI 矩阵通过测试，但**尚未在作者真机上长测**。（2027-01 更新：Intel Mac 真机已验证桌面凭据复用、Turing SDK 加载、LaunchAgent 与原生菜单栏托盘，见 CHANGELOG。）如果你在 macOS / Linux 使用时发现更顺手的细节，**非常欢迎直接提 Pull Request**！
 
 > **首次使用**：桥起来之后，去「客户端接入」页签拿到 Base URL 与令牌（或直接使用「一键接入」）填进你的客户端即可
 > —— 见下方[接入你的客户端](#接入你的客户端)。

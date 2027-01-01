@@ -62,7 +62,7 @@ if (!alreadyRunning) {
   }
 }
 
-if (process.platform === 'win32') {
+if (process.platform === 'win32' || process.platform === 'darwin') {
   launch('launch-tray.mjs');
 }
 
@@ -82,8 +82,10 @@ if (process.platform === 'win32') {
   console.log('     双击图标 = 打开控制台');
   console.log('     右键图标 = 检测更新 / 开机自动启动 / 重启或停止服务 / 退出托盘');
 } else if (process.platform === 'darwin') {
-  console.log('[OK] 后台服务已常驻运行。可在「设置 → 开机自启动」开启 macOS LaunchAgent 登录自启。');
-  console.log('     如装有 SwiftBar/xbar，可将 tools/swiftbar/workbuddy-bridge.5s.sh 放进插件目录获得顶部状态栏图标。');
+  console.log('[OK] 菜单栏托盘已就绪：屏幕右上角状态栏找 WorkBuddy 图标，点开即用');
+  console.log('     （服务状态 / 打开控制台 / 日志 / 检测更新 / 开机自启动 / 重启或停止服务）');
+  console.log('     若未装 Xcode Command Line Tools 导致托盘未出现：`xcode-select --install` 后重跑，');
+  console.log('     或改用 SwiftBar —— 把 tools/swiftbar/workbuddy-bridge.5s.sh 放进 SwiftBar 插件目录。');
 } else {
   console.log('[OK] 后台服务已常驻运行。可在「设置 → 开机自启动」开启 systemd/XDG 自启。');
   console.log('     管理命令：./启动.sh status | stop | restart | logs');
