@@ -41,12 +41,16 @@ if (process.platform === 'darwin') {
     process.exit(0);
   }
   const nodeExe = resolveStableNode();
+  /* 与 tray-macos.swift 同口径：剥离会话沙箱 shim 触发变量（NODE_OPTIONS=
+     --require=…/node-language-shim.cjs），否则托盘 detached 后其 node 子进程
+     的 broker 握手必然失败，托盘菜单全部点不动。 */
+  const { NODE_OPTIONS, CODEBUDDY_BROKERED_FS_HOOK_ENABLED, ...sessionEnv } = process.env;
   const tray = spawn(bin, [], {
     cwd: ROOT,
     detached: true,
     stdio: 'ignore',
     env: {
-      ...process.env,
+      ...sessionEnv,
       WORKBUDDY_TRAY_ROOT: ROOT,
       WORKBUDDY_NODE_BIN: nodeExe,
     },

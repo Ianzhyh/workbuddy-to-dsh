@@ -24,6 +24,10 @@
 - **macOS 原生菜单栏托盘（对齐 Windows 托盘功能）**：新增 `tools/tray-macos.swift`（`NSStatusItem`，零 npm 依赖），由 `tools/launch-tray.mjs` 按需 `swiftc` 编译（源码即交付物，仓库不带预编译二进制；编译缓存于 `build/`，`pgrep` 防重复启动）。菜单项与 `tray-manager.ps1` 同口径：服务状态实时回读（控制台/桥分列 ●/○）、打开控制台、查看日志、检测更新、开机自启动开关（复用 `lib/autostart.mjs`，与设置页同一 LaunchAgent 口径）、重启/停止服务、退出托盘；所有动作经 `tools/tray-actions.mjs` 下发，两个托盘共享行为。附 `WORKBUDDY_TRAY_SELFTEST=1` 自检模式（CI/装机验证）。未装 Xcode Command Line Tools 时优雅回退并提示 SwiftBar。
 - **macOS Intel 真机验证记录**：桌面端登录态复用（`ELECTRON_RUN_AS_NODE` 取 `atRestSecretKey` + AES-GCM 信封按 keyId 解密 accessToken/refreshToken）与 Turing 设备 SDK（`turing_sdk.node` darwin-x64 加载、variant=domestic）均实测可用（WorkBuddy 5.13.2）。
 
+### Fixed
+
+- **macOS 托盘菜单点不动（WorkBuddy / CodeBuddy 会话内启动时）**：托盘派生的 node 子进程继承会话注入的 `NODE_OPTIONS=--require=…/node-language-shim.cjs`（沙箱 shim），托盘 detached 后 broker 握手必然失败（"execution attempt 不存在或已关闭"），动作全部静默崩溃。修复：`launch-tray.mjs` 派生托盘、托盘派生 node 子进程时剥离 `NODE_OPTIONS` / `CODEBUDDY_BROKERED_FS_HOOK_ENABLED`；「打开控制台」「查看日志」改为系统 `open` 直开（零 node 依赖，控制台未启动时给出明确通知）；自检模式新增 `nodeWorks` 探针。`tools/tray-macos.swift` 同步进 vendor 与 npm `files`（launch-tray 随插件分发，编译源码必须同行）。
+
 ### Changed
 
 - `tools/launch-tray.mjs`：Windows-only → Windows / macOS 双平台分发（macOS：编译缓存 + 防重复启动 + swiftc 缺失优雅回退）；`tools/tray-start.mjs` 在 macOS 上自动拉起托盘并更新提示语；README 平台矩阵同步更新。

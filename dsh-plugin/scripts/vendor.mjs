@@ -41,6 +41,11 @@ const ENTRIES = [
    */
   ['tools/bridge-multi.mjs', 'tools/bridge-multi.mjs'],
   ['tools/launch-tray.mjs', 'tools/launch-tray.mjs'],
+  /*
+   * launch-tray.mjs（macOS 分支）按需 swiftc 编译 tools/tray-macos.swift，
+   * 源码不随 vendor 的话独立包在 macOS 上一键启动就编译失败（优雅回退 SwiftBar）。
+   */
+  ['tools/tray-macos.swift', 'tools/tray-macos.swift'],
   ['tools/tray-host.mjs', 'tools/tray-host.mjs'],
   ['tools/tray-manager.ps1', 'tools/tray-manager.ps1'],
   ['tools/tray-actions.mjs', 'tools/tray-actions.mjs'],

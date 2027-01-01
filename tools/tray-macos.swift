@@ -91,6 +91,41 @@ func resolveNodePath() -> String {
 
 let nodePath = resolveNodePath()
 
+// MARK: - 环境清洗
+//
+// WorkBuddy / CodeBuddy 会话环境带 `NODE_OPTIONS=--require=…/node-language-shim.cjs`
+// （沙箱 shim）。托盘是 detached 派生的，shim 的 broker 握手在此场景下必然失败
+// （"execution attempt 不存在或已关闭"），继承该环境的 node 子进程会在模块加载
+// 阶段全部崩溃 —— 表现就是托盘菜单点了没反应。派生 node 一律用清洗后的环境。
+
+let shimTriggerEnvKeys = ["NODE_OPTIONS", "CODEBUDDY_BROKERED_FS_HOOK_ENABLED"]
+
+func sanitizedEnvironment() -> [String: String] {
+    var clean = processEnv
+    for key in shimTriggerEnvKeys { clean.removeValue(forKey: key) }
+    return clean
+}
+
+let cleanEnv = sanitizedEnvironment()
+
+/// 验证 node 在清洗环境下确实能跑（个别安装形态的 shim 不走 NODE_OPTIONS，探针兜底）。
+func nodeWorks() -> Bool {
+    guard !nodePath.isEmpty else { return false }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: nodePath)
+    process.arguments = ["-e", "process.stdout.write('OK')"]
+    process.environment = cleanEnv
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return false }
+    let deadline = Date().addingTimeInterval(5)
+    while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+    if process.isRunning { process.terminate(); return false }
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return out.trimmingCharacters(in: .whitespacesAndNewlines) == "OK"
+}
+
 // MARK: - 进程执行助手
 
 /// 后台执行 tray-actions.mjs 动作；输出写入 dashboard/tray-macos.log。
@@ -101,6 +136,7 @@ func runActionAsync(_ action: String, extraArgs: [String] = []) {
         process.executableURL = URL(fileURLWithPath: nodePath)
         process.arguments = [ROOT + "/tools/tray-actions.mjs", action] + extraArgs
         process.currentDirectoryURL = URL(fileURLWithPath: ROOT)
+        process.environment = cleanEnv
         let logPath = ROOT + "/dashboard/tray-macos.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         if let handle = FileHandle(forWritingAtPath: logPath) {
@@ -120,6 +156,7 @@ func runNodeSync(_ script: String, timeout: TimeInterval) -> String? {
     process.executableURL = URL(fileURLWithPath: nodePath)
     process.arguments = ["--input-type=module", "-e", script]
     process.currentDirectoryURL = URL(fileURLWithPath: ROOT)
+    process.environment = cleanEnv
     let outPipe = Pipe()
     let errPipe = Pipe()
     process.standardOutput = outPipe
@@ -205,6 +242,7 @@ func handleAction(_ action: String, successTitle: String, successBody: String) {
         process.executableURL = URL(fileURLWithPath: nodePath)
         process.arguments = [ROOT + "/tools/tray-actions.mjs", action]
         process.currentDirectoryURL = URL(fileURLWithPath: ROOT)
+        process.environment = cleanEnv
         let logPath = ROOT + "/dashboard/tray-macos.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         let outPipe = Pipe()
@@ -240,6 +278,7 @@ func handleCheckUpdate() {
         process.executableURL = URL(fileURLWithPath: nodePath)
         process.arguments = [ROOT + "/tools/tray-actions.mjs", "check-update"]
         process.currentDirectoryURL = URL(fileURLWithPath: ROOT)
+        process.environment = cleanEnv
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
@@ -360,12 +399,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autostartMenuItem?.title = "开机自启动：\(state)"
     }
 
+    /// 系统级打开（零 node 依赖，控制台/日志永不因环境问题失灵）。
+    func openInDefaultApp(_ target: String, textMode: Bool = false) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = textMode ? ["-t", target] : [target]
+        do { try process.run() } catch {
+            notify("WorkBuddy Bridge", "打开失败：\(error.localizedDescription)")
+        }
+    }
+
     @objc func openConsole() {
-        runActionAsync("open")
+        guard probePort(dashboardPort) else {
+            notify("打开控制台", "控制台服务未启动 —— 请先运行根目录 启动.command")
+            return
+        }
+        openInDefaultApp(dashboardURL)
     }
 
     @objc func openLog() {
-        runActionAsync("log")
+        let logPath = ROOT + "/dashboard/server.log"
+        guard FileManager.default.fileExists(atPath: logPath) else {
+            notify("查看日志", "日志文件还不存在：dashboard/server.log")
+            return
+        }
+        openInDefaultApp(logPath, textMode: true)
     }
 
     @objc func checkUpdate() {
@@ -412,9 +470,11 @@ func runSelfTest() -> Never {
     let consoleUp = probePort(dashboardPort)
     let bridgeUp = probePort(bridgePort)
     let autostart = readAutostartSync()
+    let nodeOk = nodeWorks()
     let parts = [
         "\"root\":\"\(ROOT.replacingOccurrences(of: "\"", with: ""))\"",
         "\"node\":\"\(nodePath.replacingOccurrences(of: "\"", with: ""))\"",
+        "\"nodeWorks\":\(nodeOk)",
         "\"dashboardPort\":\(dashboardPort)",
         "\"bridgePort\":\(bridgePort)",
         "\"dashboardUp\":\(consoleUp)",
@@ -423,7 +483,7 @@ func runSelfTest() -> Never {
         "\"autostartEnabled\":\(autostart.enabled)",
     ]
     FileHandle.standardOutput.write(Data("{\(parts.joined(separator: ","))}\n".utf8))
-    exit(nodePath.isEmpty ? 1 : 0)
+    exit(nodeOk ? 0 : 1)
 }
 
 if envValue("WORKBUDDY_TRAY_SELFTEST") != nil {

@@ -50,6 +50,7 @@
     "tools/bridge-multi.mjs",
     "tools/launch-detached.mjs",
     "tools/launch-tray.mjs",
+    "tools/tray-macos.swift",
     "tools/tray-host.mjs",
     "tools/autostart.mjs",
     "tools/tray-start.mjs",
