@@ -897,15 +897,15 @@ docs/                      架构、配置、排错、安全、接入链路审�
       </a>
     </td>
     <td align="center" valign="top" width="120">
-      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56）">
-        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
-        <sub><b>@fanyinghao</b></sub>
-      </a>
-    </td>
-    <td align="center" valign="top" width="120">
       <a href="https://github.com/lenychang520" title="lenychang520: PR #2：补齐 `imageRequestPricing` / `imageRequestTarget`，修复 compact 崩溃（+175/−2）">
         <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
         <sub><b>@lenychang520</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56）">
+        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
+        <sub><b>@fanyinghao</b></sub>
       </a>
     </td>
     <td align="center" valign="top" width="120">
@@ -938,8 +938,8 @@ docs/                      架构、配置、排错、安全、接入链路审�
 | [@Ianzhyh](https://github.com/Ianzhyh) | 项目作者与维护者（协议转换、AtRest 桥、控制台、DSH 插件与多号协同池） |
 | [@BOIEN227](https://github.com/BOIEN227) | PR #38 / #40：Windows 系统托盘、静默后台启动、开机自启与上游更新提醒设计 |
 | [@CherishLJ](https://github.com/CherishLJ) | PR #22 / #23：企业/教育账号配额接口对齐与链路加固（+406/−17） |
-| [@fanyinghao](https://github.com/fanyinghao) | PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56） |
 | [@lenychang520](https://github.com/lenychang520) | PR #2：补齐 `imageRequestPricing` / `imageRequestTarget`，修复 compact 崩溃（+175/−2） |
+| [@fanyinghao](https://github.com/fanyinghao) | PR #31：超过 64 字符的 MCP 工具名跨三协议可逆别名映射（+416/−56） |
 | [@liugangnhm](https://github.com/liugangnhm) | PR #19（经 PR #20 并入）：Claude Code 的 `[1m]` 后缀与 1M beta 头 |
 | [@secretZZy](https://github.com/secretZZy) | PR #29：README 标点与排版清理 |
 | [@sti-233](https://github.com/sti-233) | PR #41：识别 WorkBuddy 5.12.3+ `WorkBuddy-app.exe` 与 `versions/` 布局修复 AtRest 密钥获取 |

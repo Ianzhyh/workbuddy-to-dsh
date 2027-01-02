@@ -320,15 +320,15 @@ Many of the fixes in this project came from users who did not just report sympto
       </a>
     </td>
     <td align="center" valign="top" width="120">
-      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31: Reversible aliasing for &gt;64-char MCP tool names across all three APIs">
-        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
-        <sub><b>@fanyinghao</b></sub>
-      </a>
-    </td>
-    <td align="center" valign="top" width="120">
       <a href="https://github.com/lenychang520" title="lenychang520: PR #2: Add `imageRequestPricing` / `imageRequestTarget`, fix compact crash">
         <img src="https://github.com/lenychang520.png?size=96&amp;s=96" width="54" height="54" alt="@lenychang520" style="border-radius: 50%;" /><br />
         <sub><b>@lenychang520</b></sub>
+      </a>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/fanyinghao" title="fanyinghao: PR #31: Reversible aliasing for &gt;64-char MCP tool names across all three APIs">
+        <img src="https://github.com/fanyinghao.png?size=96&amp;s=96" width="54" height="54" alt="@fanyinghao" style="border-radius: 50%;" /><br />
+        <sub><b>@fanyinghao</b></sub>
       </a>
     </td>
     <td align="center" valign="top" width="120">
@@ -361,8 +361,8 @@ Many of the fixes in this project came from users who did not just report sympto
 | [@Ianzhyh](https://github.com/Ianzhyh) | Creator & maintainer (bridge, AtRest decryption, Web Console, DSH plugin, collaborative pool) |
 | [@BOIEN227](https://github.com/BOIEN227) | PR #38 / #40: Windows system tray, silent launcher, autostart, and update notifications |
 | [@CherishLJ](https://github.com/CherishLJ) | PR #22 / #23: Enterprise/edu account quota endpoint support and hardening |
-| [@fanyinghao](https://github.com/fanyinghao) | PR #31: Reversible aliasing for >64-char MCP tool names across all three APIs |
 | [@lenychang520](https://github.com/lenychang520) | PR #2: Add `imageRequestPricing` / `imageRequestTarget`, fix compact crash |
+| [@fanyinghao](https://github.com/fanyinghao) | PR #31: Reversible aliasing for >64-char MCP tool names across all three APIs |
 | [@liugangnhm](https://github.com/liugangnhm) | PR #19 (via PR #20): Claude Code `[1m]` suffix and 1M context beta header |
 | [@secretZZy](https://github.com/secretZZy) | PR #29: README punctuation cleanup |
 | [@sti-233](https://github.com/sti-233) | PR #41: Detect WorkBuddy 5.12.3+ `WorkBuddy-app.exe` and `versions/` layout for AtRest key extraction |
