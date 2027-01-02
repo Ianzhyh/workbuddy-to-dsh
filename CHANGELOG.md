@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- **一键启动误报"未找到 Node.js"（没装系统 Node 的机器）**：`启动.command` / `启动.sh` 的 `find_node` 候选列表不认识 WorkBuddy / CodeBuddy 会话自带的版本化 Node（`~/.workbuddy/binaries/node/platforms/<plat>/versions/<ver>/bin/node`），这类机器上桥/控制台明明在正常运行，一键启动却误报并拒绝执行。修复：候选追加会话自带 Node 扫描（多版本取字典序最新）与 `WORKBUDDY_NODE_PATH` 显式覆盖（与 `lib/node-runtime.mjs` 同口径）。
 - **macOS 托盘开机自启动开关静默失败**：托盘调 `setAutostart` 未传 `root`，darwin 分支缺 root 时静默返回"缺少项目目录"（enabled 恒为 false、LaunchAgent plist 不落盘），且返回对象里的 error 字段被托盘吞掉。修复：托盘传入 root；开关结果与 error 字段上抛到系统通知。
 - **macOS 托盘菜单点不动（WorkBuddy / CodeBuddy 会话内启动时）**：托盘派生的 node 子进程继承会话注入的 `NODE_OPTIONS=--require=…/node-language-shim.cjs`（沙箱 shim），托盘 detached 后 broker 握手必然失败（"execution attempt 不存在或已关闭"），动作全部静默崩溃。修复：`launch-tray.mjs` 派生托盘、托盘派生 node 子进程时剥离 `NODE_OPTIONS` / `CODEBUDDY_BROKERED_FS_HOOK_ENABLED`；「打开控制台」「查看日志」改为系统 `open` 直开（零 node 依赖，控制台未启动时给出明确通知）；自检模式新增 `nodeWorks` 探针。`tools/tray-macos.swift` 同步进 vendor 与 npm `files`（launch-tray 随插件分发，编译源码必须同行）。
 
