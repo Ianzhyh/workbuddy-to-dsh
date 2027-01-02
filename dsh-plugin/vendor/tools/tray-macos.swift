@@ -219,16 +219,23 @@ func readAutostartSync() -> (supported: Bool, enabled: Bool) {
     return (obj["supported"] as? Bool ?? false, obj["enabled"] as? Bool ?? false)
 }
 
-func setAutostartSync(_ enabled: Bool) -> Bool {
+func setAutostartSync(_ enabled: Bool) -> (ok: Bool, error: String) {
     let flag = enabled ? "true" : "false"
-    let script = "import { setAutostart, readAutostart } from '\(autostartLibURL)';"
-        + " await setAutostart(\(flag));"
-        + " console.log(JSON.stringify(readAutostart()));"
+    // setAutostart 必须带 root（lib/autostart.mjs 在 darwin 分支缺 root 时静默返回
+    // "缺少项目目录"，enabled 恒为 false）——这里把托盘的 ROOT 传进去。
+    let escapedRoot = ROOT
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "'", with: "\\'")
+    let script = "import { setAutostart } from '\(autostartLibURL)';"
+        + " const r = await setAutostart(\(flag), { root: '\(escapedRoot)' });"
+        + " console.log(JSON.stringify({ enabled: r.enabled === true, error: r.error || '' }));"
     guard let out = runNodeSync(script, timeout: 10), let data = out.data(using: .utf8),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        return false
+        return (false, "node 执行失败，详见 dashboard/tray-macos.log")
     }
-    return obj["enabled"] as? Bool ?? false
+    let error = obj["error"] as? String ?? ""
+    if !error.isEmpty { return (false, error) }
+    return (obj["enabled"] as? Bool ?? false, "")
 }
 
 // MARK: - 服务状态探测（与 Windows 托盘同口径：打开菜单时实时回读）
@@ -835,13 +842,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let target = !current.enabled
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = setAutostartSync(target)
+            let outcome = setAutostartSync(target)
             DispatchQueue.main.async {
-                if ok {
+                if outcome.ok {
                     self?.autostartMenuItem?.title = "开机自启动：\(target ? "已开启" : "已关闭")"
                     notify("开机自启动", target ? "已开启：登录后自动启动服务" : "已关闭")
                 } else {
-                    notify("开机自启动", "设置失败，详见 dashboard/tray-macos.log")
+                    notify("开机自启动", "设置失败：\(outcome.error)")
                 }
             }
         }
